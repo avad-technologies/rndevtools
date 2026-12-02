@@ -130,6 +130,76 @@ describe('Metro launch', () => {
 		});
 	}
 
+	async function declareProjectEnv(envNames: readonly string[]) {
+		await writeFile(
+			path.join(root, '.rndevtools.json'),
+			JSON.stringify({ lane: { envNames } })
+		);
+	}
+
+	it('loads only declared app variables and keeps backend overrides above them', async () => {
+		await declareProjectEnv([
+			'EXAMPLE_VARIANT',
+			'EXPO_PUBLIC_API_URL',
+			'EXPO_PUBLIC_FLAVOR',
+		]);
+		await writeFile(
+			path.join(root, '.env.local'),
+			[
+				'EXAMPLE_VARIANT=development',
+				'EXPO_PUBLIC_API_URL=https://preview.example.com',
+				'EXPO_PUBLIC_FLAVOR=worktree',
+				'EXAMPLE_AUTH_TOKEN=upload-credential',
+				'EXPO_PUBLIC_UNDECLARED=ignored',
+			].join('\n')
+		);
+		const { metro, spawned } = supervisor({
+			PATH: nodeBin,
+			EXAMPLE_VARIANT: 'production',
+			EXPO_PUBLIC_UNDECLARED: 'inherited',
+		});
+		await launch(metro, {
+			metroEnv: { EXPO_PUBLIC_FLAVOR: 'pinned' },
+			laneEnv: { EXPO_PUBLIC_API_URL: 'http://127.0.0.1:54321' },
+		});
+		const env = spawned[0]?.options.env;
+		expect(env).toMatchObject({
+			EXAMPLE_VARIANT: 'development',
+			EXPO_PUBLIC_FLAVOR: 'pinned',
+			EXPO_PUBLIC_API_URL: 'http://127.0.0.1:54321',
+			EXPO_NO_DOTENV: '1',
+		});
+		expect(env).not.toHaveProperty('EXAMPLE_AUTH_TOKEN');
+		expect(env).not.toHaveProperty('EXPO_PUBLIC_UNDECLARED');
+	});
+
+	it('preflights a missing dotenv file or declared variable before spawning', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		const input = { worktreePath: root };
+		await expect(metro.checkStart(input)).rejects.toThrow(
+			'Populate the app worktree’s .env.local'
+		);
+		await writeFile(path.join(root, '.env.local'), 'EXAMPLE_VARIANT=\n');
+		await expect(metro.checkStart(input)).rejects.toThrow(
+			'App .env.local is missing lane variables: EXAMPLE_VARIANT'
+		);
+		expect(spawned).toHaveLength(0);
+	});
+
+	it('rejects an upload credential even if the app lists it', async () => {
+		await declareProjectEnv(['EXAMPLE_AUTH_TOKEN']);
+		await writeFile(
+			path.join(root, '.env.local'),
+			'EXAMPLE_AUTH_TOKEN=credential'
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await expect(launch(metro)).rejects.toThrow(
+			'Lane variable EXAMPLE_AUTH_TOKEN cannot be loaded from .env.local'
+		);
+		expect(spawned).toHaveLength(0);
+	});
+
 	it.each([
 		['exit 17', 17, null],
 		['kill -TERM $$', null, 'SIGTERM'],
