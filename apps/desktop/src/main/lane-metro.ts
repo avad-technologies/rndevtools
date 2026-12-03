@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync } from 'node:fs';
 import { appendFile, open, realpath, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import path from 'node:path';
+import { parseEnv } from 'node:util';
 import {
 	MAX_METRO_ENV_VALUE_LENGTH,
 	METRO_ENV_NAME,
@@ -15,7 +16,12 @@ import {
 	resolveToolPath,
 	type ToolPathResolver,
 } from './lane-tool-path';
+import { readWorktreeLaneConfig } from './lane-worktree';
 import { runSimulatorCommand } from './simulator-command-runner';
+import {
+	readBoundedText,
+	STATIC_READ_LIMIT_BYTES,
+} from './supabase/bounded-read';
 
 const METRO_PROBE_TIMEOUT_MS = 750;
 const METRO_LOG_TAIL_BYTES = 256 * 1024;
@@ -39,7 +45,8 @@ const MAX_LANE_ENV_ENTRIES = 32;
  * EXPO_PUBLIC_* into every lane's dev bundle, and SUPABASE_*, PG* and
  * RNDEVTOOLS_* would point a worktree's tooling at whatever backend or agent
  * session the desktop happened to be launched from. A lane gets such values
- * only from its environment's metroEnv or its own laneEnv. The variables of
+ * only from its app's declared envNames, its environment's metroEnv, or its own
+ * laneEnv. The variables of
  * that agent session itself, and whatever the desktop's
  * RNDEVTOOLS_CHILD_ENV_STRIP names, go too (see agent-harness-env.ts).
  */
@@ -54,6 +61,7 @@ const STRIPPED_INHERITED_ENV = /^(?:EXPO_PUBLIC_|SUPABASE_|PG|RNDEVTOOLS_)/;
 const SECRET_ENV_NAME =
 	/(?:SECRET|SERVICE_ROLE|PASSWORD|PASSWD|PRIVATE_KEY|ROOT_KEY|DB_URL|DATABASE_URL)/;
 const SECRET_ENV_VALUE = /sb_secret_|:\/\/[^/\s:@]+:[^/\s@]+@/;
+const PROJECT_CREDENTIAL_NAME = /(?:^|_)(?:ACCESS_TOKEN|AUTH_TOKEN)(?:_|$)/;
 
 export type MetroLaunchInput = {
 	worktreePath: string;
@@ -260,17 +268,55 @@ function checkedLaneEnv(
 	return Object.fromEntries(Object.entries(laneEnv ?? {}));
 }
 
+/** Explicit app inputs from the current worktree, used only at Metro spawn. */
+async function readProjectMetroEnv(
+	appDirectory: string,
+	stripped: (name: string) => boolean
+): Promise<Record<string, string>> {
+	const { envNames } = await readWorktreeLaneConfig(appDirectory);
+	if (!envNames) return {};
+	for (const name of envNames) {
+		if (stripped(name) || PROJECT_CREDENTIAL_NAME.test(name)) {
+			throw new Error(
+				`Lane variable ${name} cannot be loaded from .env.local.`
+			);
+		}
+	}
+	const file = await readBoundedText(
+		path.join(appDirectory, '.env.local'),
+		STATIC_READ_LIMIT_BYTES,
+		{ noFollow: true }
+	);
+	if (file.status !== 'ok') {
+		throw new Error(
+			'Populate the app worktree’s .env.local with its declared lane variables. RN Devtools requires a regular file of at most 256 KiB.'
+		);
+	}
+	const parsed = parseEnv(file.text);
+	const entries = envNames.map((name) => [name, parsed[name] ?? ''] as const);
+	const missing = entries
+		.filter(([, value]) => !value.trim())
+		.map(([name]) => name);
+	if (missing.length > 0) {
+		throw new Error(
+			`App .env.local is missing lane variables: ${missing.join(', ')}.`
+		);
+	}
+	return checkedLaneEnv(Object.fromEntries(entries));
+}
+
 /**
  * Metro's environment, in this order: the desktop's own environment without
  * the variables a lane must not inherit (STRIPPED_INHERITED_ENV and
- * `stripped`), its PATH replaced by `toolPath` when there is one, then the
- * environment's metroEnv, then the lane's checked laneEnv, then the fixed
+ * `stripped`), the app's declared variables, the environment's metroEnv,
+ * the lane's checked laneEnv, then the fixed
  * keys every lane needs, which nothing overrides. CI is omitted from all
  * layers so development watchers stay enabled. Node is resolved against
  * the resulting PATH before launch.
  */
 function metroEnvironment(
 	inherited: NodeJS.ProcessEnv,
+	projectEnv: Record<string, string>,
 	metroEnv: MetroEnvironmentInput['metroEnv'],
 	laneEnv: Record<string, string>,
 	stripped: (name: string) => boolean
@@ -287,6 +333,7 @@ function metroEnvironment(
 	}
 	const environment: NodeJS.ProcessEnv = {
 		...base,
+		...projectEnv,
 		...metroEnv,
 		...laneEnv,
 		NODE_ENV: 'development',
@@ -327,7 +374,14 @@ async function resolveMetroEnvironment(
 	// Validate before asking the login shell to run its startup files.
 	const laneEnv = checkedLaneEnv(input.laneEnv);
 	const stripped = childEnvironmentStrip(inherited);
-	const env = metroEnvironment(inherited, input.metroEnv, laneEnv, stripped);
+	const projectEnv = await readProjectMetroEnv(input.worktreePath, stripped);
+	const env = metroEnvironment(
+		inherited,
+		projectEnv,
+		input.metroEnv,
+		laneEnv,
+		stripped
+	);
 	const explicitPath = laneEnv.PATH ?? input.metroEnv?.PATH;
 	const searchPath = explicitPath ?? env.PATH;
 	const projectNode =

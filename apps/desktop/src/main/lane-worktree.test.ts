@@ -6,6 +6,7 @@ import {
 	createWorktreeInspector,
 	parseWorktreeList,
 	readExpoIdentity,
+	readWorktreeLaneConfig,
 } from './lane-worktree';
 import {
 	SimulatorCommandError,
@@ -191,6 +192,49 @@ describe('readExpoIdentity', () => {
 			scheme: 'exampleapp',
 			bundleIdentifier: 'com.example.app',
 		});
+	});
+
+	it('uses the app’s lane-specific iOS dev client and variable names', async () => {
+		await writeFile(
+			path.join(root, 'app.json'),
+			JSON.stringify({
+				expo: {
+					slug: 'example',
+					scheme: 'exampleapp',
+					ios: { bundleIdentifier: 'com.example.app' },
+				},
+			})
+		);
+		await writeFile(
+			path.join(root, '.rndevtools.json'),
+			JSON.stringify({
+				lane: {
+					envNames: ['EXAMPLE_VARIANT', 'EXPO_PUBLIC_API_URL'],
+					ios: {
+						scheme: 'exampleappdev',
+						bundleIdentifier: 'com.example.app.dev',
+					},
+				},
+			})
+		);
+		expect(await readExpoIdentity(root)).toEqual({
+			scheme: 'exampleappdev',
+			bundleIdentifier: 'com.example.app.dev',
+		});
+		expect((await readWorktreeLaneConfig(root)).envNames).toEqual([
+			'EXAMPLE_VARIANT',
+			'EXPO_PUBLIC_API_URL',
+		]);
+	});
+
+	it('reports an incomplete lane identity before falling back to the static app', async () => {
+		await writeFile(
+			path.join(root, '.rndevtools.json'),
+			JSON.stringify({ lane: { ios: { scheme: 'exampleappdev' } } })
+		);
+		await expect(readExpoIdentity(root)).rejects.toThrow(
+			'Invalid .rndevtools.json'
+		);
 	});
 
 	it('falls back to exp+slug when no scheme is declared and takes the first of several', async () => {
