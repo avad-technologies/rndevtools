@@ -4963,6 +4963,40 @@ describe('LaneService', () => {
 					expect(spawnedEnv).toHaveLength(1);
 				});
 
+				it("drops a held-back launch when a refused lane up stops a required lane's Metro, and applies nothing an older late answer brings", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const started = await up({ worktreePath: app, backend: 'required' });
+					expect(started.backend).toMatchObject({
+						status: 'starting',
+						launch: 'deferred',
+					});
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(lanes.getState().lanes[0]?.metro).toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).not.toHaveProperty(
+						'launch'
+					);
+					// The first lane up's answer comes now. It belongs to an older ask,
+					// so the lane keeps what the refused lane up said of its Metro.
+					late.resolve(ready());
+					await new Promise((resolve) => setTimeout(resolve, 50));
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'The lane requires its local backend, so its Metro was stopped.'
+					);
+					// A later lane up that asks for no launch opens no dev client.
+					await up({ worktreePath: app, backend: 'auto', launch: false });
+					expect(kinds()).not.toContain('url.open');
+				});
+
 				it("restarts Metro without the backend's values once a restart's late attach yields, and reopens the dev client", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({ worktreePath: app });
