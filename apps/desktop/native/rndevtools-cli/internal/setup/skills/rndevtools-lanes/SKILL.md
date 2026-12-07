@@ -248,16 +248,22 @@ Devtools never stores or echoes the values. Expo's development bundle reads
 ones the app sees. A listed name the local backend sets stays the app's:
 under `auto` the lane gets nothing from the backend, and `lane.backend` says
 `skipped` with reason `dotenv-shadowed`; a `--backend required` start is
-refused. When a listed name or the file cannot be used,
-`lane --operation up` fails, normally before the Simulator boots, with an
-error that says what to change:
+refused. When the app comes to list such a name while its lane runs, the
+next `lane --operation up` or Metro restart restarts Metro without the
+backend's values, and a `required` lane's Metro stops. When a listed name or
+the file cannot be used, `lane --operation up` fails, normally before the
+Simulator boots, with an error that says what to change. The app's `.env`
+files hold the user's values: never edit, copy, or replace one, whatever an
+error says, and never take a name out of `lane.envNames` the app may need
+without asking the user.
 
 | Error starts with | Do |
 | --- | --- |
-| `.rndevtools.json lane.envNames lists <NAME>, which ...` | Remove the name from `lane.envNames`: RN Devtools sets it or keeps it out of every lane's Metro, Expo refuses it, it names a credential, or the lane's environment sets it. For a name the local backend sets (a `--backend required` start), remove it from `lane.envNames` and from the app's `.env` files to use the backend, or start the lane with `--backend auto` or `--backend off` to keep the app's own value. |
+| `.rndevtools.json lane.envNames lists <NAME>, which ...` | The name can never reach the lane's Metro from `.env.local`: RN Devtools sets it or keeps it out of every lane's Metro, Expo, Expo CLI or Node never take it from an `.env` file, it names a credential, or the lane's environment sets it. Tell the user, and remove it from `lane.envNames` once they agree. For a name the local backend sets (a `--backend required` start), start the lane with `--backend auto` or `--backend off` to keep the app's own value; to use the backend instead, ask the user to take the name out of `lane.envNames` and its value out of the app's `.env` files. |
+| `This lane requires its local backend` | The backend cannot serve the lane, for the reason the rest of the error gives. Where it names `lane.envNames`, the app sets that name itself: start the lane with `--backend auto` or `--backend off` to keep the app's value, or ask the user whether to use the backend instead, as above. |
 | `Populate the app worktree's .env.local` | The app directory has no `.env.local`. Ask the user for it, or where this worktree's copy comes from; never invent values. |
 | `The app worktree's .env.local` | It is a symlink, not a regular file, larger than 256 KiB, or unreadable. Tell the user what the error says. Do not copy, move, replace, or edit the file yourself: it holds the user's values. |
-| `App .env.local is missing lane variables` | Ask the user for each missing value, or remove its name from `lane.envNames`. Never invent a value or copy one from another file. A blank value counts as missing. |
+| `App .env.local is missing lane variables` | Ask the user for each missing value, or whether the app still needs the name; remove it from `lane.envNames` only if they say it does not. Never invent a value or copy one from another file. A blank value counts as missing. |
 | `Lane variable <NAME> ...` | Tell the user which variable to fix in `.env.local`: text of at most 1,024 characters, with no control character other than a tab or a line break, no secret key, and no URL with a password. Never echo the value. |
 | `The app worktree's .rndevtools.json` or `Invalid .rndevtools.json` | Fix the file: a regular file of at most 16 KiB, not a symlink; names of capital letters, digits and underscores; `lane.ios` with both `scheme` and `bundleIdentifier`. For a symlink or a file that cannot be read, tell the user. |
 

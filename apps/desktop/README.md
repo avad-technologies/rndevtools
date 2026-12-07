@@ -168,8 +168,12 @@ the lane reported another. A listed name that the local backend sets (see
 app's. With `--backend auto` the backend gives that lane none of its values
 and starts no stack for it, and the lane's `backend` reads `skipped` with
 reason `dotenv-shadowed`. With `--backend required` the start is refused
-before the Simulator boots. To use the local backend, remove the name from
-`lane.envNames` and from the app's `.env` files.
+before the Simulator boots. When the app comes to list such a name while
+its lane runs, the next lane up or Metro restart restarts Metro without the
+backend's values (a `required` lane's Metro stops instead), and a lane the
+desktop restored after a restart says `needs-restart` until then. To use the
+local backend, remove the name from `lane.envNames` and from the app's `.env`
+files.
 
 A value is refused when it is longer than 1,024 characters, holds a control
 character other than a tab or a line break, or holds a Supabase secret key
