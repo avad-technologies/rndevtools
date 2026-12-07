@@ -4172,9 +4172,12 @@ describe('LaneService', () => {
 	describe('local backends', () => {
 		let backends: FakeBackends;
 		let lanes: LaneService;
+		/** Why each Metro the lane service stopped was stopped. */
+		let metroStops: string[];
 
 		beforeEach(async () => {
 			backends = new FakeBackends();
+			metroStops = [];
 			// Every spawn gets its own PID and answers at once, so a restart
 			// is visible as a new Metro on the same port. Under a malformed
 			// strip list it refuses, as the real supervisor's start does.
@@ -4190,6 +4193,9 @@ describe('LaneService', () => {
 				worktrees,
 				now: () => now,
 				backends,
+				onMetroStop: async (_lane, reason) => {
+					metroStops.push(reason);
+				},
 			});
 			await lanes.start();
 		});
@@ -4224,6 +4230,9 @@ describe('LaneService', () => {
 				worktrees,
 				now: () => now,
 				backends,
+				onMetroStop: async (_lane, reason) => {
+					metroStops.push(reason);
+				},
 			});
 			await lanes.start();
 		}
@@ -4825,6 +4834,9 @@ describe('LaneService', () => {
 					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
 						'The lane requires its local backend, so its Metro was stopped.'
 					);
+					expect(metroStops).toEqual([
+						'Required backend yielded to a name the app lists',
+					]);
 				});
 
 				it("stops a required lane's Metro when a lane up finds its app lists a name the backend sets, and refuses that lane up", async () => {
@@ -4867,6 +4879,9 @@ describe('LaneService', () => {
 					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
 						'The lane requires its local backend, so its Metro was stopped.'
 					);
+					expect(metroStops).toEqual([
+						'Required backend yielded to a name the app lists',
+					]);
 					// The next lane up is refused the same way, and starts no Metro.
 					const again = await up({ worktreePath: app, launch: false });
 					expect(again.error).toBe(refused.error);
@@ -4999,6 +5014,42 @@ describe('LaneService', () => {
 						[URL_NAME]: 'https://example.supabase.co',
 					});
 					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+				});
+
+				it("stops a required lane's Metro when its late attach yields, and says why it stopped", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(receipt.backend?.status).toBe('starting');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					late.resolve({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.metro).toBe('stopped')
+					);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						receipt.lane?.metroPid,
+					]);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(metroStops).toEqual([
+						'Required backend yielded to a name the app lists',
+					]);
 				});
 
 				it("says why a late attach that yields could not restart Metro without the backend's values", async () => {
@@ -5758,6 +5809,7 @@ describe('LaneService', () => {
 				appEnvNames: [],
 				warnings: [],
 			});
+			expect(metroStops).toEqual(['Required backend failed to attach']);
 		});
 
 		it("kills a required lane's Metro that outlives its SIGTERM once its late attach fails, and the lane stays stopped", async () => {

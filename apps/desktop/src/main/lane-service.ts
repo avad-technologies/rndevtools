@@ -132,6 +132,10 @@ const METRO_SHUTDOWN_GRACE_MS =
 	2 * METRO_OWNERSHIP_PROOF_TIMEOUT_MS +
 	1_000;
 const MAX_BACKEND_REASON_LENGTH = 1_024;
+/** Why a `required` lane's Metro stopped, for that stop's diagnostics. */
+const BACKEND_FAILED_METRO_STOP = 'Required backend failed to attach';
+const BACKEND_YIELDED_METRO_STOP =
+	'Required backend yielded to a name the app lists';
 
 export type LaneSimulatorPort = {
 	getState: () => SimulatorState;
@@ -2883,7 +2887,11 @@ export class LaneService {
 		if (record.policy === 'required') {
 			record.deferredLaunch = false;
 			record.deferredRestart = false;
-			await this.#stopMetroWithoutBackend(lane, record);
+			await this.#stopMetroWithoutBackend(
+				lane,
+				record,
+				BACKEND_YIELDED_METRO_STOP
+			);
 			this.#touch();
 			return;
 		}
@@ -2920,7 +2928,11 @@ export class LaneService {
 		this.#yieldBackend(lane.id);
 		record.deferredLaunch = false;
 		record.deferredRestart = false;
-		await this.#stopMetroWithoutBackend(lane, record);
+		await this.#stopMetroWithoutBackend(
+			lane,
+			record,
+			BACKEND_YIELDED_METRO_STOP
+		);
 		this.#touch();
 	}
 
@@ -4048,7 +4060,13 @@ export class LaneService {
 		} else if (policy === 'required') {
 			record.deferredLaunch = false;
 			record.deferredRestart = false;
-			await this.#stopMetroWithoutBackend(lane, record);
+			await this.#stopMetroWithoutBackend(
+				lane,
+				record,
+				isYieldedSummary(read.summary)
+					? BACKEND_YIELDED_METRO_STOP
+					: BACKEND_FAILED_METRO_STOP
+			);
 		} else if (
 			isYieldedSummary(read.summary) &&
 			this.#isMetroRunning(lane) &&
@@ -4107,8 +4125,9 @@ export class LaneService {
 	}
 
 	/**
-	 * Stops a `required` lane's Metro once its backend failed to attach, as a
-	 * lane stop does: SIGTERM, then a proven SIGKILL for one that outlives
+	 * Stops a `required` lane's Metro once its backend failed to attach or
+	 * yielded to a name the app lists (`cause`, for the stop's diagnostics),
+	 * as a lane stop does: SIGTERM, then a proven SIGKILL for one that outlives
 	 * it, until it is gone. From the first signal it serves the lane no more,
 	 * so nothing reads the lane as ready meanwhile, nor after a stop that
 	 * failed. The lane stays listed with the reason, holding its device,
@@ -4116,7 +4135,8 @@ export class LaneService {
 	 */
 	async #stopMetroWithoutBackend(
 		lane: Lane,
-		record: LaneBackendRecord
+		record: LaneBackendRecord,
+		cause: string
 	): Promise<void> {
 		const why = record.summary.reasonText
 			? ` ${record.summary.reasonText}`
@@ -4126,7 +4146,7 @@ export class LaneService {
 		this.#unverifyMetro(lane.id, pid);
 		let failure: unknown;
 		try {
-			await this.#recordMetroStop(lane, 'Required backend failed to attach');
+			await this.#recordMetroStop(lane, cause);
 			if (!(await this.#trackMetroWork(this.#stopMetroUntilGone(lane, pid)))) {
 				failure = new Error('It did not exit after SIGTERM and SIGKILL.');
 			}
