@@ -15,6 +15,7 @@ import {
 	type SupabaseOperation,
 	type SupabaseOperationReceipt,
 	type SupabaseState,
+	sanitizeSupabaseDisplayText,
 	supabaseDesktopError,
 	supabaseErrorSchema,
 } from '../../shared/supabase-protocol';
@@ -42,6 +43,9 @@ export function laneBackendAppEnvNames(
 		: [];
 }
 
+/** The lane wire's bound on a lane backend's reasonText. */
+const LANE_BACKEND_REASON_LENGTH = 1_024;
+
 /**
  * A lane's backend when its app lists, in lane.envNames, `names` the
  * backend maps. Metro takes those from the app's .env.local, and Expo's dev
@@ -62,10 +66,13 @@ export function laneBackendYieldedSummary(
 		policy,
 		status: 'skipped',
 		reason: 'dotenv-shadowed',
-		reasonText:
+		// Bounded as the lane wire bounds it, whatever names a port sends.
+		reasonText: sanitizeSupabaseDisplayText(
 			policy === 'required'
 				? `${lists}, so a required lane gets none of its values. To keep the app's ${values}, start the lane with backend auto or off; to use the local backend, ${remove}.`
 				: `${lists}, so the lane keeps the app's ${values} from .env.local and gets none from the backend. To use the local backend, ${remove}.`,
+			LANE_BACKEND_REASON_LENGTH
+		),
 		appEnvNames: [],
 		warnings: ['dotenv-shadowed'],
 	};

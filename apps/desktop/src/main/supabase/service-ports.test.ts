@@ -361,6 +361,18 @@ describe('laneBackendYieldedSummary', () => {
 		}
 	});
 
+	it('bounds its text as the lane wire does, however many names a port sends', () => {
+		const many = Array.from(
+			{ length: 16 },
+			(_, index) => `EXPO_PUBLIC_${String(index % 10).repeat(52)}`
+		);
+		for (const policy of ['auto', 'required'] as const) {
+			const yielded = laneBackendYieldedSummary(policy, many);
+			expect(laneBackendSummarySchema.safeParse(yielded).success).toBe(true);
+			expect(Array.from(yielded.reasonText ?? '')).toHaveLength(1_024);
+		}
+	});
+
 	it("tells a required lane how to keep the app's values or use the backend", () => {
 		expect(
 			laneBackendYieldedSummary('required', ['EXPO_PUBLIC_SUPABASE_URL'])
