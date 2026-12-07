@@ -2108,7 +2108,10 @@ export class LaneService {
 				const owned = declared.filter((name) => backendEnvNames.includes(name));
 				const [first] = owned;
 				if (first !== undefined) {
-					await this.#stopYieldedRequiredMetro(current, owned);
+					await this.#stopYieldedRequiredMetro(
+						current,
+						laneBackendYieldedSummary('required', owned)
+					);
 					throw new Error(backendOwnedNameProblem(first));
 				}
 			}
@@ -2160,10 +2163,21 @@ export class LaneService {
 				: undefined;
 		} catch (error) {
 			// A required backend that cannot serve the lane fails this lane up;
-			// the lane itself keeps running as it was.
+			// the lane itself keeps running as it was. But a lane that runs
+			// `required` and whose app came to list a name the backend sets
+			// after the check before boot read the names: its Metro stops, as
+			// there.
 			if (error instanceof LaneBackendError) {
-				this.#recordBackend(lane.id, policy, error.summary);
-				this.#touch();
+				const current = this.#store.get(lane.id);
+				const stopped =
+					metroAlive &&
+					current !== undefined &&
+					isYieldedSummary(error.summary) &&
+					(await this.#stopYieldedRequiredMetro(current, error.summary));
+				if (!stopped) {
+					this.#recordBackend(lane.id, policy, error.summary);
+					this.#touch();
+				}
 			}
 			throw error;
 		}
@@ -2907,23 +2921,20 @@ export class LaneService {
 	}
 
 	/**
-	 * A lane up refused for a lane that runs `required` once its app lists
-	 * `names` its backend sets: such a lane cannot run, so its Metro stops,
-	 * as at a Metro restart (#restartYieldedMetro), the lane's backend says
-	 * why, and the port lets go of the lane. A lane only asked to turn
-	 * `required` keeps its Metro as it was.
+	 * A lane up refused for a lane that runs `required` once its app lists a
+	 * name its backend sets (`summary`, the yield): such a lane cannot run,
+	 * so its Metro stops, as at a Metro restart (#restartYieldedMetro), the
+	 * lane's backend says why, and the port lets go of the lane. A lane only
+	 * asked to turn `required` keeps its Metro as it was. Says whether it
+	 * stopped the lane's Metro.
 	 */
 	async #stopYieldedRequiredMetro(
 		lane: Lane,
-		names: readonly string[]
-	): Promise<void> {
+		summary: LaneBackendSummary
+	): Promise<boolean> {
 		const previous = this.#backendRecords.get(lane.id);
-		if ((previous?.policy ?? lane.backendPolicy) !== 'required') return;
-		const record = this.#recordBackend(
-			lane.id,
-			'required',
-			laneBackendYieldedSummary('required', names)
-		);
+		if ((previous?.policy ?? lane.backendPolicy) !== 'required') return false;
+		const record = this.#recordBackend(lane.id, 'required', summary);
 		this.#yieldBackend(lane.id);
 		record.deferredLaunch = false;
 		record.deferredRestart = false;
@@ -2933,6 +2944,7 @@ export class LaneService {
 			BACKEND_YIELDED_METRO_STOP
 		);
 		this.#touch();
+		return true;
 	}
 
 	/**

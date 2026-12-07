@@ -5670,6 +5670,29 @@ describe('agent command router', () => {
 				recovery: expect.stringContaining('backend auto'),
 			});
 			expect(operations[2]).toMatchObject({ backend: 'required' });
+
+			// The app lists a name the backend sets: the user decides, so the
+			// recovery asks them and offers no switch of the lane's backend.
+			backend = {
+				policy: 'required',
+				status: 'skipped',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+				warnings: ['dotenv-shadowed'],
+				reasonText:
+					'.rndevtools.json lane.envNames lists EXAMPLE_API_URL, which the local backend sets.',
+			};
+			await expect(
+				handler({ ...up, backend: 'required' }, context)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery: expect.stringContaining('Ask the user whether'),
+			});
+			await expect(
+				handler({ ...up, backend: 'required' }, context)
+			).rejects.toMatchObject({
+				recovery: expect.not.stringContaining('to start the lane without it'),
+			});
 		});
 	});
 });

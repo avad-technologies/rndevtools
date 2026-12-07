@@ -4920,6 +4920,49 @@ describe('LaneService', () => {
 					});
 				});
 
+				it("stops a required lane's Metro when its lane up's ensure finds a name the check before boot did not see", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					// As when the app comes to list the name after the check before
+					// boot read lane.envNames: that check refuses no name.
+					backends.appEnvNames = () => [];
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(backends.ensured).toHaveLength(2);
+					expect(backends.yielded).toEqual([started.lane?.id]);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(lanes.getState().lanes[0]?.metro).toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'The lane requires its local backend, so its Metro was stopped.'
+					);
+					expect(metroStops).toEqual([
+						'Required backend yielded to a name the app lists',
+					]);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
 				it("restarts Metro without the backend's values once a restart's late attach yields, and reopens the dev client", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({ worktreePath: app });

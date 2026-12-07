@@ -1624,6 +1624,13 @@ function supabaseDoctor(
 }
 
 /**
+ * For a required lane whose app lists a name the local backend sets: the
+ * app's own value may point at a hosted project, so the user decides.
+ */
+const LANE_BACKEND_YIELD_RECOVERY =
+	"The app sets that name itself in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's value, or to use the local backend, which needs the name out of lane.envNames and its value out of the app's .env files. Switch the backend only on their word, and leave the .env files to them.";
+
+/**
  * What lane up says about the worktree's local Supabase: the job to follow
  * while it is still starting, and why a lane that required it failed.
  * `asked` is how the lane up asked for its launch (see laneReceiptResult).
@@ -1646,8 +1653,11 @@ function laneUpResult(receipt: LaneOperationReceipt, asked: LaneLaunchAsk) {
 				? `Lane ${receipt.lane.id} did not ${laneVerb(asked)}: ${failure}`
 				: failure,
 			retryable: true,
+			// A name the app lists that the backend sets is the user's call.
 			recovery:
-				'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
+				backend.reason === 'dotenv-shadowed'
+					? LANE_BACKEND_YIELD_RECOVERY
+					: 'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
 		});
 	}
 	const result = laneReceiptResult(receipt, asked);
