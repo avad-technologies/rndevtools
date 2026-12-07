@@ -4771,6 +4771,28 @@ describe('LaneService', () => {
 					expect(opens()).toBe(2);
 				});
 
+				it("opens a held-back dev client once a restart has dropped the backend's values", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const started = await up({ worktreePath: app });
+					expect(started.backend).toMatchObject({ launch: 'deferred' });
+					expect(kinds()).not.toContain('url.open');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					await lanes.restartMetro(started.lane?.id as string, 'operator');
+					expect(kinds().filter((kind) => kind === 'url.open')).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.backend).not.toHaveProperty(
+						'launch'
+					);
+				});
+
 				it("stops a required lane's Metro when a restart finds its app lists a name the backend sets", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({
@@ -5640,6 +5662,23 @@ describe('LaneService', () => {
 			expect(stopped.completed).toBe(true);
 			expect(backends.detached).toEqual([started.lane?.id]);
 			expect(lanes.getState().lanes).toEqual([]);
+		});
+
+		it('drops a late attach that a later lane up superseded', async () => {
+			const first = deferred<LaneBackendLateAttach>();
+			backends.answers.push(starting(first.promise));
+			await up({ launch: false });
+			const second = deferred<LaneBackendLateAttach>();
+			backends.answers.push(starting(second.promise));
+			await up({ launch: false });
+			first.resolve(ready());
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(metro.started).toHaveLength(1);
+			second.resolve(ready(MOVED_API_URL));
+			await eventually(() => expect(metro.started).toHaveLength(2));
+			expect(metro.started[1]).toMatchObject({
+				laneEnv: backendEnv(MOVED_API_URL),
+			});
 		});
 
 		it('drops a late attach for a lane that stopped meanwhile', async () => {
