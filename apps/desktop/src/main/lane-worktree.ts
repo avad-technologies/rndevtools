@@ -60,7 +60,7 @@ export async function readWorktreeLaneConfig(
 	if (file.status === 'missing') return {};
 	if (file.status !== 'ok') {
 		throw new Error(
-			`Read ${LANE_CONFIG_FILE} as a regular file of at most 16 KiB.`
+			`Read ${LANE_CONFIG_FILE} as a regular file of at most 16 KiB, not a symlink.`
 		);
 	}
 	try {

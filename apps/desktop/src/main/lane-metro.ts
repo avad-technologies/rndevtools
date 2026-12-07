@@ -459,19 +459,26 @@ async function readProjectMetroEnv(
 		STATIC_READ_LIMIT_BYTES,
 		{ noFollow: true }
 	);
-	if (file.status !== 'ok') {
+	if (file.status === 'missing') {
 		throw new Error(
-			'Populate the app worktree’s .env.local with its declared lane variables. RN Devtools requires a regular file of at most 256 KiB.'
+			'Populate the app worktree’s .env.local with the variables .rndevtools.json lists in lane.envNames.'
 		);
 	}
-	const parsed = parseEnv(file.text);
+	if (file.status !== 'ok') {
+		throw new Error(
+			'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.'
+		);
+	}
+	// An editor may save the file with a byte order mark, which would
+	// otherwise become part of the first name, as Expo's own loader does not.
+	const parsed = parseEnv(file.text.replace(/^\uFEFF/, ''));
 	const entries = envNames.map((name) => [name, parsed[name] ?? ''] as const);
 	const missing = entries
 		.filter(([, value]) => !value.trim())
 		.map(([name]) => name);
 	if (missing.length > 0) {
 		throw new Error(
-			`App .env.local is missing lane variables: ${missing.join(', ')}.`
+			`App .env.local is missing lane variables: ${missing.join(', ')}. Set them there, or remove them from lane.envNames in .rndevtools.json.`
 		);
 	}
 	return checkedLaneEnv(Object.fromEntries(entries));

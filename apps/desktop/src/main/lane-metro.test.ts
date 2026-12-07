@@ -229,15 +229,44 @@ describe('Metro launch', () => {
 	it('preflights a missing dotenv file or declared variable before spawning', async () => {
 		await declareProjectEnv(['EXAMPLE_VARIANT']);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
-		const input = { worktreePath: root };
-		await expect(metro.checkStart(input)).rejects.toThrow(
-			'Populate the app worktree’s .env.local'
+		const refusal = () =>
+			metro.checkStart({ worktreePath: root }).then(
+				() => undefined,
+				(caught: unknown) => (caught as Error).message
+			);
+		expect(await refusal()).toBe(
+			'Populate the app worktree’s .env.local with the variables .rndevtools.json lists in lane.envNames.'
 		);
 		await writeFile(path.join(root, '.env.local'), 'EXAMPLE_VARIANT=\n');
-		await expect(metro.checkStart(input)).rejects.toThrow(
-			'App .env.local is missing lane variables: EXAMPLE_VARIANT'
+		expect(await refusal()).toBe(
+			'App .env.local is missing lane variables: EXAMPLE_VARIANT. Set them there, or remove them from lane.envNames in .rndevtools.json.'
 		);
 		expect(spawned).toHaveLength(0);
+	});
+
+	it('tells a .env.local it may not read apart from a missing one', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		const elsewhere = path.join(root, 'shared.env');
+		await writeFile(elsewhere, 'EXAMPLE_VARIANT=development\n');
+		await symlink(elsewhere, path.join(root, '.env.local'));
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await expect(metro.checkStart({ worktreePath: root })).rejects.toThrow(
+			'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.'
+		);
+		expect(spawned).toHaveLength(0);
+	});
+
+	it('reads a .env.local an editor saved with a byte order mark', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		await writeFile(
+			path.join(root, '.env.local'),
+			'\uFEFFEXAMPLE_VARIANT=development\n'
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await launch(metro);
+		expect(spawned[0]?.options.env).toMatchObject({
+			EXAMPLE_VARIANT: 'development',
+		});
 	});
 
 	it('rejects an upload credential even if the app lists it', async () => {

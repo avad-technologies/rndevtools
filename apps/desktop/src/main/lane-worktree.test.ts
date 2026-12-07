@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -325,6 +325,18 @@ describe('readWorktreeLaneConfig', () => {
 			);
 			expect(record.safeParse(bundleIdentifier).success).toBe(false);
 		}
+	});
+
+	it('says a symlinked file is refused, not missing', async () => {
+		const elsewhere = path.join(root, 'shared.json');
+		await writeFile(
+			elsewhere,
+			JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } })
+		);
+		await symlink(elsewhere, path.join(root, '.rndevtools.json'));
+		await expect(readWorktreeLaneConfig(root)).rejects.toThrow(
+			'Read .rndevtools.json as a regular file of at most 16 KiB, not a symlink.'
+		);
 	});
 
 	it('reads a file an editor saved with a byte order mark', async () => {
