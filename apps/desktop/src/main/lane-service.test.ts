@@ -4735,7 +4735,7 @@ describe('LaneService', () => {
 						})
 					);
 					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
-						"Its Metro still has the local backend's values."
+						"Its Metro still has the local backend's values. Run `rndevtools lane --operation up"
 					);
 					expect(lanes.getState().lanes[0]?.metroPid).toBe(
 						started.lane?.metroPid
@@ -5005,6 +5005,49 @@ describe('LaneService', () => {
 					await up({ worktreePath: app, launch: false });
 					expect(metro.stopped).toEqual([]);
 					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("tells a restored required lane whose Metro still has the backend's values how to keep the app's values", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					await restart();
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							policy: 'required',
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'needs-restart',
+						})
+					);
+					// A lane up would be refused: the launch says what does work.
+					const launched = await lanes.runOperation({
+						actionId: 'op-launch-restored-required',
+						kind: 'lane.launch',
+						laneId: started.lane?.id as string,
+					});
+					expect(launched.completed).toBe(false);
+					expect(launched.error).toContain(
+						"Its Metro still has the local backend's values."
+					);
+					expect(launched.error).toContain(
+						'start the lane with backend auto or off'
+					);
+					expect(launched.error).not.toContain('to restart it without them');
 				});
 
 				it('tells the port to let go of a lane it yields to at a late attach', async () => {

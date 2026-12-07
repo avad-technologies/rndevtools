@@ -3581,9 +3581,15 @@ export class LaneService {
 				metroHasBackendEnv(current, record)
 			) {
 				// The app came to list a name the backend sets while the desktop
-				// was away; a restore never restarts the Metro it finds.
+				// was away; a restore never restarts the Metro it finds. A
+				// required lane's lane up is refused: its summary says what works.
 				record.metro = 'needs-restart';
-				record.note = `Its Metro still has the local backend's values. Run ${LANE_UP} to restart it without them.`;
+				record.note =
+					policy === 'required'
+						? backendReason(
+								`Its Metro still has the local backend's values. ${read.summary.reasonText ?? ''}`.trim()
+							)
+						: `Its Metro still has the local backend's values. Run ${LANE_UP} to restart it without them.`;
 			}
 			this.#touch();
 			return true;
