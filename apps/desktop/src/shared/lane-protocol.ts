@@ -132,6 +132,16 @@ export const laneSchemeSchema = z
 	.string()
 	.regex(/^[A-Za-z][A-Za-z0-9+.-]{0,63}$/);
 
+/**
+ * An iOS bundle identifier as a lane record holds it and simctl is given:
+ * letters, digits, dots and hyphens, starting with a letter or digit, at most
+ * 255 characters. Main reads a worktree's lane config against this before it
+ * starts anything, since a lane record refuses any other.
+ */
+export const laneBundleIdentifierSchema = z
+	.string()
+	.regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/);
+
 const laneMetroStatusSchema = z.enum(['starting', 'ready', 'stopped']);
 
 /**
@@ -183,10 +193,7 @@ export const laneSchema = z.strictObject({
 	metroPid: z.number().int().positive().optional(),
 	metro: laneMetroStatusSchema,
 	logPath: absolutePathSchema,
-	bundleIdentifier: z
-		.string()
-		.regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/)
-		.optional(),
+	bundleIdentifier: laneBundleIdentifierSchema.optional(),
 	scheme: laneSchemeSchema.optional(),
 	startedAt: timestampSchema,
 	/**

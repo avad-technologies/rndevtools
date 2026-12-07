@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { laneSchema } from '../shared/lane-protocol';
 import {
 	createWorktreeInspector,
 	parseWorktreeList,
@@ -280,5 +281,59 @@ describe('readExpoIdentity', () => {
 		expect(await readExpoIdentity(root)).toEqual({});
 		await writeFile(path.join(root, 'app.json'), '{ not json');
 		expect(await readExpoIdentity(root)).toEqual({});
+	});
+});
+
+describe('readWorktreeLaneConfig', () => {
+	let root: string;
+
+	beforeEach(async () => {
+		root = await mkdtemp(path.join(os.tmpdir(), 'rndevtools-lane-config-'));
+	});
+
+	afterEach(async () => {
+		await rm(root, { recursive: true, force: true });
+	});
+
+	const declare = (lane: unknown) =>
+		writeFile(path.join(root, '.rndevtools.json'), JSON.stringify({ lane }));
+
+	it('takes the bundle identifiers a lane record takes, and only those', async () => {
+		const record = laneSchema.shape.bundleIdentifier;
+		for (const bundleIdentifier of [
+			'com.example.app.development',
+			'ExampleApp',
+			`a${'b'.repeat(254)}`,
+		]) {
+			await declare({ ios: { scheme: 'exampleapp', bundleIdentifier } });
+			expect((await readWorktreeLaneConfig(root)).ios?.bundleIdentifier).toBe(
+				bundleIdentifier
+			);
+			expect(record.safeParse(bundleIdentifier).success).toBe(true);
+		}
+		// Refused here as a lane record refuses them, before anything boots.
+		for (const bundleIdentifier of [
+			'-example.app',
+			`a.${'b'.repeat(254)}`,
+			'.example.app',
+			'com.example app',
+			'',
+		]) {
+			await declare({ ios: { scheme: 'exampleapp', bundleIdentifier } });
+			await expect(readWorktreeLaneConfig(root)).rejects.toThrow(
+				'Invalid .rndevtools.json'
+			);
+			expect(record.safeParse(bundleIdentifier).success).toBe(false);
+		}
+	});
+
+	it('reads a file an editor saved with a byte order mark', async () => {
+		await writeFile(
+			path.join(root, '.rndevtools.json'),
+			`\uFEFF${JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } })}`
+		);
+		expect((await readWorktreeLaneConfig(root)).envNames).toEqual([
+			'EXAMPLE_VARIANT',
+		]);
 	});
 });

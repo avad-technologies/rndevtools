@@ -1,7 +1,11 @@
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { laneSchemeSchema, METRO_ENV_NAME } from '../shared/lane-protocol';
+import {
+	laneBundleIdentifierSchema,
+	laneSchemeSchema,
+	METRO_ENV_NAME,
+} from '../shared/lane-protocol';
 import {
 	runSimulatorCommand,
 	SimulatorCommandError,
@@ -38,10 +42,7 @@ const worktreeConfigSchema = z.strictObject({
 		ios: z
 			.strictObject({
 				scheme: laneSchemeSchema,
-				bundleIdentifier: z
-					.string()
-					.max(256)
-					.regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/),
+				bundleIdentifier: laneBundleIdentifierSchema,
 			})
 			.optional(),
 	}),
@@ -63,7 +64,10 @@ export async function readWorktreeLaneConfig(
 		);
 	}
 	try {
-		return worktreeConfigSchema.parse(JSON.parse(file.text)).lane;
+		// An editor may save the file with a byte order mark; JSON has none.
+		return worktreeConfigSchema.parse(
+			JSON.parse(file.text.replace(/^\uFEFF/, ''))
+		).lane;
 	} catch {
 		throw new Error(
 			`Invalid ${LANE_CONFIG_FILE}. Check lane.envNames and the lane.ios scheme and bundle identifier.`
