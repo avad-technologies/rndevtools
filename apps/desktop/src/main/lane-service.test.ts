@@ -4963,6 +4963,89 @@ describe('LaneService', () => {
 					expect(spawnedEnv).toHaveLength(1);
 				});
 
+				it("keeps a required lane's Metro when its lane up's ensure fails for another reason", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					backends.answers.push({
+						summary: {
+							policy: 'required',
+							status: 'failed',
+							reason: 'failed',
+							reasonText: 'The database did not become healthy.',
+							appEnvNames: [],
+							warnings: [],
+						},
+					});
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(backends.ensured).toHaveLength(2);
+					// Only a yield stops the Metro: the lane itself keeps running as it
+					// was, and the port is not told the lane yielded.
+					expect(backends.yielded).toEqual([]);
+					expect(metro.stopped).toEqual([]);
+					expect(metroStops).toEqual([]);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'failed',
+					});
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("fails a required lane's Metro restart with why its Metro could not be stopped", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					const pid = started.lane?.metroPid as number;
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					// The Metro outlives SIGTERM and SIGKILL.
+					metro.stop = async () => undefined;
+					let outcome: string | undefined;
+					const restart = lanes
+						.restartMetro(started.lane?.id as string, 'operator')
+						.then(
+							() => 'resolved',
+							(error: unknown) =>
+								error instanceof Error ? error.message : String(error)
+						)
+						.then((text) => {
+							outcome = text;
+						});
+					// Both waits run on the injected clock: move it until the stop gives up.
+					await advanceClockUntil(() => outcome !== undefined);
+					await restart;
+					expect(outcome).toContain(
+						'The lane requires its local backend, but its Metro could not be stopped: It did not exit after SIGTERM and SIGKILL.'
+					);
+					expect(outcome).toContain(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}`
+					);
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toBe(outcome);
+					expect(metro.isProcessRunning(pid)).toBe(true);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+				});
+
 				it("drops a held-back launch when a refused lane up stops a required lane's Metro, and applies nothing an older late answer brings", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const late = deferred<LaneBackendLateAttach>();
