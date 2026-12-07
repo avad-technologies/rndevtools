@@ -27,6 +27,7 @@ import {
 import {
 	describeSupabaseLaneBackend,
 	LANE_BACKEND_DEFAULT_WAIT_MS,
+	laneBackendAppEnvNames,
 	type SupabaseConfirmationFacts,
 	supabaseConfirmationOutcome,
 	supabaseMessageBoxOptions,
@@ -286,6 +287,60 @@ describe('supabaseSteeringFile', () => {
 			enabled: false,
 			roots: [],
 		});
+	});
+});
+
+describe('laneBackendAppEnvNames', () => {
+	const initial = createSupabaseDemoState();
+	const on = {
+		...initial,
+		feature: { ...initial.feature, enabled: true },
+		availability: {
+			platform: { ...initial.availability.platform, supported: true },
+		},
+		policy: {
+			...initial.policy,
+			appEnv: [
+				{ name: 'EXPO_PUBLIC_SUPABASE_URL', source: 'API_URL' as const },
+				{ name: 'EXPO_PUBLIC_EXAMPLE_KEY', source: 'PUBLISHABLE_KEY' as const },
+			],
+		},
+	};
+
+	it('owns the mapped names only on a worktree whose project it manages', () => {
+		expect(laneBackendAppEnvNames(on, { project: 'managed' })).toEqual([
+			'EXPO_PUBLIC_SUPABASE_URL',
+			'EXPO_PUBLIC_EXAMPLE_KEY',
+		]);
+		for (const worktree of [
+			{ project: 'observed' as const },
+			{ project: 'none' as const },
+			undefined,
+		]) {
+			expect(laneBackendAppEnvNames(on, worktree)).toEqual([]);
+		}
+	});
+
+	it('owns none while local Supabase is off or the Mac cannot run it', () => {
+		const managed = { project: 'managed' as const };
+		expect(
+			laneBackendAppEnvNames(
+				{ ...on, feature: { ...on.feature, enabled: false } },
+				managed
+			)
+		).toEqual([]);
+		expect(
+			laneBackendAppEnvNames(
+				{
+					...on,
+					availability: {
+						platform: { ...on.availability.platform, supported: false },
+					},
+				},
+				managed
+			)
+		).toEqual([]);
+		expect(laneBackendAppEnvNames(undefined, managed)).toEqual([]);
 	});
 });
 

@@ -137,18 +137,13 @@ describe('Metro launch', () => {
 		);
 	}
 
-	it('loads only declared app variables and keeps backend overrides above them', async () => {
-		await declareProjectEnv([
-			'EXAMPLE_VARIANT',
-			'EXPO_PUBLIC_API_URL',
-			'EXPO_PUBLIC_FLAVOR',
-		]);
+	it('loads only declared app variables, beside the names the environment and the backend own', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT', 'EXPO_PUBLIC_API_URL']);
 		await writeFile(
 			path.join(root, '.env.local'),
 			[
 				'EXAMPLE_VARIANT=development',
 				'EXPO_PUBLIC_API_URL=https://preview.example.com',
-				'EXPO_PUBLIC_FLAVOR=worktree',
 				'EXAMPLE_AUTH_TOKEN=upload-credential',
 				'EXPO_PUBLIC_UNDECLARED=ignored',
 			].join('\n')
@@ -160,17 +155,75 @@ describe('Metro launch', () => {
 		});
 		await launch(metro, {
 			metroEnv: { EXPO_PUBLIC_FLAVOR: 'pinned' },
-			laneEnv: { EXPO_PUBLIC_API_URL: 'http://127.0.0.1:54321' },
+			laneEnv: { EXPO_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321' },
 		});
 		const env = spawned[0]?.options.env;
+		// The worktree's own file wins over what the desktop inherited; a name
+		// is the app's, the environment's or the backend's, never two of them.
 		expect(env).toMatchObject({
 			EXAMPLE_VARIANT: 'development',
+			EXPO_PUBLIC_API_URL: 'https://preview.example.com',
 			EXPO_PUBLIC_FLAVOR: 'pinned',
-			EXPO_PUBLIC_API_URL: 'http://127.0.0.1:54321',
+			EXPO_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321',
 			EXPO_NO_DOTENV: '1',
 		});
 		expect(env).not.toHaveProperty('EXAMPLE_AUTH_TOKEN');
 		expect(env).not.toHaveProperty('EXPO_PUBLIC_UNDECLARED');
+	});
+
+	it('refuses a declared name the lane’s environment sets in metroEnv', async () => {
+		await declareProjectEnv(['EXPO_PUBLIC_FLAVOR']);
+		await writeFile(
+			path.join(root, '.env.local'),
+			'EXPO_PUBLIC_FLAVOR=worktree\n'
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		const metroEnv = { EXPO_PUBLIC_FLAVOR: 'pinned' };
+		const refusal =
+			'.rndevtools.json lane.envNames lists EXPO_PUBLIC_FLAVOR, which the lane’s environment sets in metroEnv. Remove it from lane.envNames.';
+		await expect(
+			metro.checkStart({ worktreePath: root, metroEnv })
+		).rejects.toThrow(refusal);
+		await expect(launch(metro, { metroEnv })).rejects.toThrow(refusal);
+		expect(spawned).toEqual([]);
+	});
+
+	it('refuses a declared name the lane’s local backend sets, named before boot or given at the spawn', async () => {
+		await declareProjectEnv([
+			'EXPO_PUBLIC_SUPABASE_URL',
+			'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+		]);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		const refusal =
+			'.rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the lane’s local backend sets. Remove it from lane.envNames, and from the app’s .env files, to use the local backend, or start the lane with backend off.';
+		// Before boot, with no .env.local yet: the backend owns the name, so
+		// the file is not asked for it.
+		await expect(
+			metro.checkStart({
+				worktreePath: root,
+				backendEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+			})
+		).rejects.toThrow(refusal);
+		await writeFile(
+			path.join(root, '.env.local'),
+			[
+				'EXPO_PUBLIC_SUPABASE_URL=https://example.supabase.co',
+				'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_hosted_example',
+			].join('\n')
+		);
+		// At the spawn, the values the backend gave this Metro say so.
+		await expect(
+			launch(metro, {
+				laneEnv: { EXPO_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321' },
+			})
+		).rejects.toThrow(refusal);
+		expect(spawned).toEqual([]);
+		// Without the backend, the app's own values load.
+		await launch(metro);
+		expect(spawned[0]?.options.env).toMatchObject({
+			EXPO_PUBLIC_SUPABASE_URL: 'https://example.supabase.co',
+			EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_hosted_example',
+		});
 	});
 
 	it('preflights a missing dotenv file or declared variable before spawning', async () => {

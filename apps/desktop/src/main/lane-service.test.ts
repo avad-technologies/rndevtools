@@ -353,7 +353,7 @@ class FakeMetro implements MetroSupervisorPort {
 	environmentIssue: string | undefined;
 
 	isPortFree = async (port: number) => !this.busyPorts.has(port);
-	checkStart = async () => {
+	checkStart: MetroSupervisorPort['checkStart'] = async () => {
 		if (this.environmentIssue) throw new Error(this.environmentIssue);
 	};
 	/** Refuses as the real supervisor does when the environment has a problem. */
@@ -528,6 +528,8 @@ class FakeBackends implements LaneBackendPort {
 		if (this.detachError) throw this.detachError;
 	};
 	defaultPolicy = () => this.policy;
+	/** None unless a test says the backend sets names on this worktree's lanes. */
+	appEnvNames = (_worktreePath: string): readonly string[] => [];
 	describeWorktree = (worktreePath: string) => {
 		if (this.describeError) throw this.describeError;
 		return this.described.get(worktreePath);
@@ -4217,6 +4219,175 @@ describe('LaneService', () => {
 			});
 			await lanes.start();
 		}
+
+		describe('app variables the backend sets', () => {
+			type Checked = Parameters<MetroSupervisorPort['checkStart']>[0];
+
+			function recordPreflights(): Checked[] {
+				const checked: Checked[] = [];
+				metro.checkStart = async (input) => {
+					checked.push(input);
+				};
+				return checked;
+			}
+
+			it('names them to the Metro preflight of a new lane unless its backend is off', async () => {
+				const checked = recordPreflights();
+				const asked: string[] = [];
+				backends.appEnvNames = (worktreePath) => {
+					asked.push(worktreePath);
+					return [URL_NAME, KEY_NAME];
+				};
+				expect((await up({ launch: false })).completed).toBe(true);
+				expect(
+					(
+						await up({
+							worktreePath: OTHER_WORKTREE,
+							simulatorUdid: OTHER_UDID,
+							backend: 'off',
+							launch: false,
+						})
+					).completed
+				).toBe(true);
+				expect(checked[0]).toMatchObject({
+					worktreePath: WORKTREE,
+					backendEnvNames: [URL_NAME, KEY_NAME],
+				});
+				expect(checked[1]).toEqual({ worktreePath: OTHER_WORKTREE });
+				// Asked for the checkout root, and only for a backend that can serve.
+				expect(asked).toEqual([WORKTREE]);
+			});
+
+			it('names them to the preflight of a lane up that resumes a stopped Metro', async () => {
+				const checked = recordPreflights();
+				backends.appEnvNames = () => [URL_NAME];
+				const started = await up({ backend: 'required', launch: false });
+				expect(started.completed).toBe(true);
+				metro.deadPids.add(started.lane?.metroPid as number);
+				checked.length = 0;
+				await up({ launch: false });
+				expect(checked[0]).toMatchObject({
+					worktreePath: WORKTREE,
+					backendEnvNames: [URL_NAME],
+				});
+			});
+
+			it('starts a lane whose backend cannot say which names it sets', async () => {
+				const checked = recordPreflights();
+				backends.appEnvNames = () => {
+					throw new Error('The Supabase state is not ready.');
+				};
+				expect((await up({ launch: false })).completed).toBe(true);
+				expect(checked[0]).toEqual({ worktreePath: WORKTREE });
+			});
+
+			describe('through the real Metro preflight', () => {
+				let app: string;
+				let spawnedEnv: NodeJS.ProcessEnv[];
+
+				beforeEach(async () => {
+					app = path.join(root, 'checkout');
+					const tools = path.join(root, 'tools');
+					await mkdir(path.join(app, 'node_modules', '.bin'), {
+						recursive: true,
+					});
+					await writeFile(path.join(app, 'node_modules', '.bin', 'expo'), '');
+					await mkdir(tools);
+					await writeFile(path.join(tools, 'node'), '#!/bin/sh\n', {
+						mode: 0o755,
+					});
+					worktrees.repositoryRoot = async () => app;
+					worktrees.worktrees = [
+						{ path: app, branch: 'main', repositoryRoot: app, dirty: false },
+					];
+					spawnedEnv = [];
+					const real = createMetroSupervisor({
+						environment: { PATH: tools },
+						toolPath: async (inherited) => inherited,
+						spawnProcess: (_command, _args, options) => {
+							spawnedEnv.push(options.env ?? {});
+							return {
+								pid: 4_343,
+								unref: () => undefined,
+								once: (_event: 'spawn', listener: () => void) => {
+									queueMicrotask(listener);
+								},
+								on: () => undefined,
+							};
+						},
+					});
+					metro.checkStart = real.checkStart;
+					metro.start = async (input) => {
+						await real.start(input);
+						metro.healthyPorts.add(input.port);
+						return metro.launch(input);
+					};
+					backends.appEnvNames = (worktreePath) =>
+						worktreePath === app ? [URL_NAME, KEY_NAME] : [];
+				});
+
+				async function declare(envNames: string[], dotenv: string[]) {
+					await writeFile(
+						path.join(app, '.rndevtools.json'),
+						JSON.stringify({ lane: { envNames } })
+					);
+					await writeFile(path.join(app, '.env.local'), dotenv.join('\n'));
+				}
+
+				it('refuses a declared name the backend sets before the Simulator boots, and starts with backend off on the app’s values', async () => {
+					await declare(
+						[URL_NAME, KEY_NAME],
+						[
+							`${URL_NAME}=https://example.supabase.co`,
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					for (const backend of ['required', 'auto'] as const) {
+						const refused = await up({
+							worktreePath: app,
+							backend,
+							launch: false,
+						});
+						expect(refused.completed).toBe(false);
+						expect(refused.error).toBe(
+							`.rndevtools.json lane.envNames lists ${URL_NAME}, which the lane’s local backend sets. Remove it from lane.envNames, and from the app’s .env files, to use the local backend, or start the lane with backend off.`
+						);
+					}
+					expect(simulator.actions).toEqual([]);
+					expect(backends.ensured).toEqual([]);
+					expect(spawnedEnv).toEqual([]);
+					const off = await up({
+						worktreePath: app,
+						backend: 'off',
+						launch: false,
+					});
+					expect(off.completed).toBe(true);
+					expect(backends.ensured).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(spawnedEnv[0]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+						[KEY_NAME]: 'sb_publishable_hosted_example',
+					});
+				});
+
+				it('gives a required backend’s values to an app that leaves its names out of lane.envNames', async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.completed).toBe(true);
+					expect(backends.ensured).toHaveLength(1);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(spawnedEnv[0]).toMatchObject({
+						EXAMPLE_VARIANT: 'development',
+						[URL_NAME]: API_URL,
+						[KEY_NAME]: PUBLISHABLE_KEY,
+					});
+				});
+			});
+		});
 
 		it('restores a backend hold after restart without replacing Metro or reopening the app', async () => {
 			const started = await up();

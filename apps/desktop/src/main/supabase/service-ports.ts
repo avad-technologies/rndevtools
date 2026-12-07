@@ -29,6 +29,24 @@ import type { ClassifiedSupabaseError } from './cli-errors';
  */
 
 /**
+ * The app variables the local backend sets on the lanes of a checkout when
+ * it serves them: the policy's mapped names on a worktree whose project it
+ * manages, and none where it never serves a lane (off, an unsupported Mac,
+ * no project, observed only, or not read yet), so an app there keeps its
+ * own declared names.
+ */
+export function laneBackendAppEnvNames(
+	state: Pick<SupabaseState, 'feature' | 'availability' | 'policy'> | undefined,
+	worktree: LaneWorktreeSupabase | undefined
+): readonly string[] {
+	return state?.feature.enabled &&
+		state.availability.platform.supported &&
+		worktree?.project === 'managed'
+		? state.policy.appEnv.map((entry) => entry.name)
+		: [];
+}
+
+/**
  * Downgrades an attached lane from the last published, renderer-safe snapshot.
  * Never promotes a failed attach or reads state through the lane/engine cycle.
  * A fresh ensure must restore readiness and apply any changed Metro values.

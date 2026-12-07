@@ -251,7 +251,20 @@ export class NotLaneMetroError extends Error {
 type MetroEnvironmentInput = Pick<
 	MetroLaunchInput,
 	'worktreePath' | 'metroEnv' | 'laneEnv'
->;
+> & {
+	/**
+	 * Names the lane's local backend sets when it serves the lane, for a
+	 * preflight before its values exist: an app may not list one in
+	 * lane.envNames, as it may not list a laneEnv name at the spawn.
+	 */
+	backendEnvNames?: readonly string[];
+};
+
+/** The layers above the app's own that set a name, which then is theirs. */
+type DeclaredNameOwners = {
+	metroEnv: ReadonlySet<string>;
+	backend: ReadonlySet<string>;
+};
 
 type CommandRunner = typeof runSimulatorCommand;
 
@@ -390,39 +403,55 @@ function checkedLaneEnv(
 /**
  * Why a name the app lists in lane.envNames cannot be loaded from its
  * .env.local, or undefined when it can. Asked of every name before the file
- * is read, so a refused name is never reported as missing from it.
+ * is read, so a refused name is never reported as missing from it. A name a
+ * layer above the app's sets is that layer's alone: Expo's dev bundle reads
+ * EXPO_PUBLIC_* from the app's .env files over Metro's environment, so the
+ * app would see the file's value and the lane would report the other.
  */
 function declaredNameProblem(
 	name: string,
-	stripped: (name: string) => boolean
+	stripped: (name: string) => boolean,
+	owners: DeclaredNameOwners
 ): string | undefined {
-	let reason: string | undefined;
+	const refused = (reason: string, remedy = 'Remove it from lane.envNames.') =>
+		`.rndevtools.json lane.envNames lists ${name}, which ${reason}. ${remedy}`;
 	if (METRO_RESERVED_ENV_NAMES.includes(name)) {
-		reason = 'RN Devtools sets on every lane’s Metro';
-	} else if (
+		return refused('RN Devtools sets on every lane’s Metro');
+	}
+	if (
 		DOTENV_REFUSED_ENV_NAMES.has(name) ||
 		name.startsWith(DOTENV_REFUSED_ENV_PREFIX)
 	) {
-		reason = 'Expo refuses to load from .env files';
-	} else if (SECRET_ENV_NAME.test(name) || PROJECT_CREDENTIAL_NAME.test(name)) {
-		reason = 'names a credential, and credentials never reach Metro';
-	} else if (stripped(name)) {
-		reason = 'RN Devtools keeps out of every lane’s Metro';
+		return refused('Expo refuses to load from .env files');
 	}
-	return reason === undefined
-		? undefined
-		: `.rndevtools.json lane.envNames lists ${name}, which ${reason}. Remove it from lane.envNames.`;
+	if (SECRET_ENV_NAME.test(name) || PROJECT_CREDENTIAL_NAME.test(name)) {
+		return refused('names a credential, and credentials never reach Metro');
+	}
+	if (stripped(name)) {
+		return refused('RN Devtools keeps out of every lane’s Metro');
+	}
+	if (owners.metroEnv.has(name)) {
+		return refused('the lane’s environment sets in metroEnv');
+	}
+	if (owners.backend.has(name)) {
+		return refused(
+			'the lane’s local backend sets',
+			'Remove it from lane.envNames, and from the app’s .env files, to use the local backend, or start the lane with backend off.'
+		);
+	}
+	return undefined;
 }
 
 /** Explicit app inputs from the current worktree, used only at Metro spawn. */
 async function readProjectMetroEnv(
 	appDirectory: string,
-	stripped: (name: string) => boolean
+	stripped: (name: string) => boolean,
+	owners: DeclaredNameOwners
 ): Promise<Record<string, string>> {
 	const { envNames } = await readWorktreeLaneConfig(appDirectory);
 	if (!envNames) return {};
 	for (const name of envNames) {
-		const problem = declaredNameProblem(name, stripped);
+		const problem = declaredNameProblem(name, stripped, owners);
 		if (problem) throw new Error(problem);
 	}
 	const file = await readBoundedText(
@@ -452,10 +481,11 @@ async function readProjectMetroEnv(
  * Metro's environment, in this order: the desktop's own environment without
  * the variables a lane must not inherit (STRIPPED_INHERITED_ENV and
  * `stripped`), the app's declared variables, the environment's metroEnv,
- * the lane's checked laneEnv, then the fixed
- * keys every lane needs, which nothing overrides. CI is omitted from all
- * layers so development watchers stay enabled. Node is resolved against
- * the resulting PATH before launch.
+ * the lane's checked laneEnv, then the fixed keys every lane needs, which
+ * nothing overrides. A declared name is never one a later layer sets
+ * (declaredNameProblem). CI is omitted from all layers so development
+ * watchers stay enabled. Node is resolved against the resulting PATH before
+ * launch.
  */
 function metroEnvironment(
 	inherited: NodeJS.ProcessEnv,
@@ -517,7 +547,13 @@ async function resolveMetroEnvironment(
 	// Validate before asking the login shell to run its startup files.
 	const laneEnv = checkedLaneEnv(input.laneEnv);
 	const stripped = childEnvironmentStrip(inherited);
-	const projectEnv = await readProjectMetroEnv(input.worktreePath, stripped);
+	const projectEnv = await readProjectMetroEnv(input.worktreePath, stripped, {
+		metroEnv: new Set(Object.keys(input.metroEnv ?? {})),
+		backend: new Set([
+			...(input.backendEnvNames ?? []),
+			...Object.keys(laneEnv),
+		]),
+	});
 	const env = metroEnvironment(
 		inherited,
 		projectEnv,

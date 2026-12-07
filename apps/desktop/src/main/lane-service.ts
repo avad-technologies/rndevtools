@@ -170,6 +170,13 @@ export type LaneBackendPort = {
 	) => Promise<LaneBackendEnsureResult>;
 	detachLane: (laneId: string) => void;
 	defaultPolicy: (environmentId: string) => 'auto' | 'off';
+	/**
+	 * The app variables the backend sets on the lanes of the checkout at
+	 * `worktreePath` when it serves them, from what it already knows: none
+	 * where it never would. The Metro preflight refuses an app's declared
+	 * name among them before a Simulator boots.
+	 */
+	appEnvNames?: (worktreePath: string) => readonly string[];
 	/** The worktree's Supabase project for the start form, when known. */
 	describeWorktree?: (worktreePath: string) => LaneWorktreeSupabase | undefined;
 	/** Cached health projection only: no probes or recursive state assembly. */
@@ -1277,7 +1284,7 @@ export class LaneService {
 		// so a start that cannot work never waits on the user for a device.
 		const { identity, slimRequest, backendPolicy } = await this.#checkNewLane(
 			input,
-			appPath ?? worktreePath,
+			{ worktreePath, appDirectory: appPath ?? worktreePath },
 			environment
 		);
 		this.#assertOperationActive(signal);
@@ -1485,14 +1492,16 @@ export class LaneService {
 	 */
 	async #checkNewLane(
 		input: LaneStartInput,
-		appDirectory: string,
+		target: { worktreePath: string; appDirectory: string },
 		environment: LaneEnvironment
 	): Promise<{
 		identity: WorktreeExpoIdentity;
 		slimRequest: string | undefined;
 		backendPolicy: LaneBackendPolicy;
 	}> {
-		const identity = await this.#worktrees.readExpoIdentity(appDirectory);
+		const identity = await this.#worktrees.readExpoIdentity(
+			target.appDirectory
+		);
 		if (input.restart && input.launch && !identity.bundleIdentifier) {
 			throw restartWithoutBundleIdentifier();
 		}
@@ -1501,10 +1510,30 @@ export class LaneService {
 			: undefined;
 		const backendPolicy = this.#backendPolicy(input.backend, environment);
 		await this.#metro.checkStart({
-			worktreePath: appDirectory,
+			worktreePath: target.appDirectory,
 			...(environment.metroEnv ? { metroEnv: environment.metroEnv } : {}),
+			...this.#backendEnvNames(target.worktreePath, backendPolicy),
 		});
 		return { identity, slimRequest, backendPolicy };
+	}
+
+	/**
+	 * The names a lane's backend would set under `policy`, for the Metro
+	 * preflight: none while the backend is off for the lane or cannot say.
+	 * The spawn checks the values the lane is actually given either way.
+	 */
+	#backendEnvNames(
+		worktreePath: string,
+		policy: LaneBackendPolicy
+	): { backendEnvNames?: readonly string[] } {
+		if (policy === 'off') return {};
+		let names: readonly string[] = [];
+		try {
+			names = this.#backends?.appEnvNames?.(worktreePath) ?? [];
+		} catch {
+			// A backend that cannot say leaves the spawn to find out.
+		}
+		return names.length > 0 ? { backendEnvNames: [...names] } : {};
 	}
 
 	/** Refuses a device someone other than `agent` holds (see LaneDeviceAccessPort). */
@@ -1829,7 +1858,10 @@ export class LaneService {
 			if (input.decision === 'clone') {
 				await this.#checkNewLane(
 					start,
-					laneAppDirectory(current),
+					{
+						worktreePath: current.worktreePath,
+						appDirectory: laneAppDirectory(current),
+					},
 					this.#laneEnvironment(current.environment)
 				);
 			}
@@ -2016,6 +2048,15 @@ export class LaneService {
 			await this.#metro.checkStart({
 				worktreePath: laneAppDirectory(lane),
 				...(environment.metroEnv ? { metroEnv: environment.metroEnv } : {}),
+				...this.#backendEnvNames(
+					lane.worktreePath,
+					this.#backendPolicy(
+						input.backend ??
+							this.#backendRecords.get(lane.id)?.policy ??
+							lane.backendPolicy,
+						environment
+					)
+				),
 			});
 			this.#assertOperationActive(signal);
 			this.#requireLane(lane.id);

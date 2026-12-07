@@ -127,14 +127,15 @@ import { slimmingConfirmationCopy } from './slimming-confirmation';
 import { SlimmingService } from './slimming-service';
 import { StagedCertificateStore } from './staged-certificate-store';
 import { shouldUseSupabaseDemo } from './supabase/demo-mode';
-import type {
-	SupabaseAgentPort,
-	SupabaseClipboardPort,
-	SupabaseDialogPort,
-	SupabaseLanePort,
-	SupabaseServiceApi,
-	SupabaseServiceDeps,
-	SupabaseShellPort,
+import {
+	laneBackendAppEnvNames,
+	type SupabaseAgentPort,
+	type SupabaseClipboardPort,
+	type SupabaseDialogPort,
+	type SupabaseLanePort,
+	type SupabaseServiceApi,
+	type SupabaseServiceDeps,
+	type SupabaseShellPort,
 } from './supabase/service-ports';
 import { createSupabaseService } from './supabase/supabase-service';
 import {
@@ -1647,6 +1648,11 @@ if (!app.requestSingleInstanceLock()) {
 							? laneDefaultBackend(state.policy, environmentId)
 							: 'off';
 					},
+					appEnvNames: (worktreePath) =>
+						laneBackendAppEnvNames(
+							supabaseService?.getState(),
+							supabaseService?.describeWorktree(worktreePath)
+						),
 					describeSummary: (previous) =>
 						supabaseService?.describeLaneBackend?.(previous) ?? previous,
 					describeWorktree: (worktreePath) =>
