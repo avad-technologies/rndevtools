@@ -22,6 +22,7 @@ import {
 	type LaneBackendEnsureInput,
 	type LaneBackendEnsureResult,
 	type LaneBackendLateAttach,
+	laneBackendYieldedSummary,
 } from './service-ports';
 
 /**
@@ -140,16 +141,41 @@ function laneRefusalSummary(
 }
 
 /**
+ * The mapped names the lane's app lists in lane.envNames. Metro takes those
+ * from the app's .env.local, so the backend serves such a lane nothing and
+ * does not hold a stack for it.
+ */
+function yieldedAnswer(
+	engine: SupabaseEngine,
+	input: LaneBackendEnsureInput
+): LaneBackendLateAttach | undefined {
+	if (input.policy === 'off' || !input.declaredEnvNames?.length) {
+		return undefined;
+	}
+	const declared = new Set(input.declaredEnvNames);
+	const names = engine
+		.policySnapshot()
+		.policy.appEnv.map((entry) => entry.name)
+		.filter((name) => declared.has(name));
+	if (names.length === 0) return undefined;
+	if (input.laneId) engine.detachLane(input.laneId);
+	return { summary: laneBackendYieldedSummary(input.policy, names) };
+}
+
+/**
  * The summary and values for a stack that serves the lane now. An app
  * dotenv file that defines a mapped name wins over Metro's value in Expo's
  * dev bundles: `auto` still gets the values with a warning, `required`
- * gets none and fails.
+ * gets none and fails. An app that lists a mapped name in lane.envNames
+ * gets nothing (yieldedAnswer).
  */
 function servedAnswer(
 	engine: SupabaseEngine,
 	input: LaneBackendEnsureInput,
 	result: Extract<SupabaseEnsureResult, { kind: 'ready' }>
 ): LaneBackendLateAttach {
+	const yielded = yieldedAnswer(engine, input);
+	if (yielded) return yielded;
 	const policy = engine.policySnapshot().policy;
 	const endpoints = engine.endpointsOf(result.stackId);
 	const lane = supabaseLaneEnv(
@@ -317,6 +343,9 @@ export async function ensureSupabaseForLane(
 							.summary,
 			};
 		}
+		// Before anything starts: a lane that yields its names needs no stack.
+		const yielded = yieldedAnswer(engine, input);
+		if (yielded) return { summary: yielded.summary };
 		const stackId = facts.expectedStackId;
 		const lane = input.laneId
 			? engine.deps.lanes.laneById(input.laneId)

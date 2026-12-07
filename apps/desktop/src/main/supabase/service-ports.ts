@@ -29,21 +29,39 @@ import type { ClassifiedSupabaseError } from './cli-errors';
  */
 
 /**
- * The app variables the local backend sets on the lanes of a checkout when
- * it serves them: the policy's mapped names on a worktree whose project it
- * manages, and none where it never serves a lane (off, an unsupported Mac,
- * no project, observed only, or not read yet), so an app there keeps its
- * own declared names.
+ * The app variables the local backend may set on a lane: the policy's mapped
+ * names, or none where it never serves one (off, or a Mac that cannot run
+ * it). A `required` lane whose app lists one of them in lane.envNames is
+ * refused before its Simulator boots.
  */
 export function laneBackendAppEnvNames(
-	state: Pick<SupabaseState, 'feature' | 'availability' | 'policy'> | undefined,
-	worktree: LaneWorktreeSupabase | undefined
+	state: Pick<SupabaseState, 'feature' | 'availability' | 'policy'> | undefined
 ): readonly string[] {
-	return state?.feature.enabled &&
-		state.availability.platform.supported &&
-		worktree?.project === 'managed'
+	return state?.feature.enabled && state.availability.platform.supported
 		? state.policy.appEnv.map((entry) => entry.name)
 		: [];
+}
+
+/**
+ * A lane's backend when its app lists, in lane.envNames, `names` the
+ * backend maps. Metro takes those from the app's .env.local, and Expo's dev
+ * bundle reads them there over Metro's environment, so the backend sets
+ * nothing for the lane rather than give one name two owners. Neither the
+ * port nor the lane service serves such a lane; a `required` one fails.
+ */
+export function laneBackendYieldedSummary(
+	policy: 'auto' | 'required',
+	names: readonly string[]
+): LaneBackendSummary {
+	const one = names.length === 1;
+	return {
+		policy,
+		status: 'skipped',
+		reason: 'dotenv-shadowed',
+		reasonText: `.rndevtools.json lane.envNames lists ${names.join(', ')}, which the local backend sets, so the lane keeps the app's ${one ? 'value' : 'values'} from .env.local and gets none from the backend. To use the local backend, remove ${one ? 'it' : 'them'} from lane.envNames and from the app's .env files.`,
+		appEnvNames: [],
+		warnings: ['dotenv-shadowed'],
+	};
 }
 
 /**
@@ -393,6 +411,11 @@ export type LaneBackendEnsureInput = Readonly<{
 	agent?: Readonly<{ kind: 'claude' | 'codex' | 'other'; sessionId: string }>;
 	/** How long the lane may wait past Metro's spawn; SUPABASE_LANE_WAIT_MS by default. */
 	waitMs?: number | undefined;
+	/**
+	 * The names the app lists in lane.envNames when the lane asked: the
+	 * backend yields a lane that lists one it maps (laneBackendYieldedSummary).
+	 */
+	declaredEnvNames?: readonly string[] | undefined;
 }>;
 
 export type LaneBackendLateAttach = Readonly<{

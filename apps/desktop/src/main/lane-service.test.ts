@@ -530,8 +530,8 @@ class FakeBackends implements LaneBackendPort {
 		if (this.detachError) throw this.detachError;
 	};
 	defaultPolicy = () => this.policy;
-	/** None unless a test says the backend sets names on this worktree's lanes. */
-	appEnvNames = (_worktreePath: string): readonly string[] => [];
+	/** None unless a test says which names the backend may set. */
+	appEnvNames = (): readonly string[] => [];
 	describeWorktree = (worktreePath: string) => {
 		if (this.describeError) throw this.describeError;
 		return this.described.get(worktreePath);
@@ -4233,25 +4233,30 @@ describe('LaneService', () => {
 				return checked;
 			}
 
-			it('names them to the Metro preflight of a new lane unless its backend is off', async () => {
+			it('names them to the Metro preflight of a required lane only', async () => {
 				const checked = recordPreflights();
-				const asked: string[] = [];
-				backends.appEnvNames = (worktreePath) => {
-					asked.push(worktreePath);
+				let asked = 0;
+				backends.appEnvNames = () => {
+					asked += 1;
 					return [URL_NAME, KEY_NAME];
 				};
-				// An app in a subdirectory: Metro reads the app's files, while the
-				// backend knows the checkout.
+				// An app in a subdirectory: Metro reads the app's files.
 				const appDirectory = path.join(WORKTREE, 'apps', 'mobile');
 				expect(
-					(await up({ worktreePath: appDirectory, launch: false })).completed
+					(
+						await up({
+							worktreePath: appDirectory,
+							backend: 'required',
+							launch: false,
+						})
+					).completed
 				).toBe(true);
+				// An auto lane keeps the app's names; the backend yields to them.
 				expect(
 					(
 						await up({
 							worktreePath: OTHER_WORKTREE,
 							simulatorUdid: OTHER_UDID,
-							backend: 'off',
 							launch: false,
 						})
 					).completed
@@ -4261,8 +4266,40 @@ describe('LaneService', () => {
 					backendEnvNames: [URL_NAME, KEY_NAME],
 				});
 				expect(checked[1]).toEqual({ worktreePath: OTHER_WORKTREE });
-				// Asked for the checkout root, and only for a backend that can serve.
-				expect(asked).toEqual([WORKTREE]);
+				expect(asked).toBe(1);
+			});
+
+			it('gives the backend port the names the app lists, read from the app directory', async () => {
+				const checkout = path.join(root, 'monorepo');
+				const mobile = path.join(checkout, 'apps', 'mobile');
+				await mkdir(mobile, { recursive: true });
+				await writeFile(
+					path.join(mobile, '.rndevtools.json'),
+					JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT', URL_NAME] } })
+				);
+				// The checkout root lists other names, which this app does not.
+				await writeFile(
+					path.join(checkout, '.rndevtools.json'),
+					JSON.stringify({ lane: { envNames: [KEY_NAME] } })
+				);
+				worktrees.repositoryRoot = async () => checkout;
+				worktrees.worktrees = [
+					{
+						path: checkout,
+						branch: 'main',
+						repositoryRoot: checkout,
+						dirty: false,
+					},
+				];
+				expect(
+					(await up({ worktreePath: mobile, launch: false })).completed
+				).toBe(true);
+				expect(backends.ensured).toHaveLength(1);
+				expect(backends.ensured[0]).toMatchObject({
+					worktreePath: checkout,
+					appPath: mobile,
+					declaredEnvNames: ['EXAMPLE_VARIANT', URL_NAME],
+				});
 			});
 
 			it('names them to the preflight of a lane up that resumes a stopped Metro', async () => {
@@ -4284,7 +4321,9 @@ describe('LaneService', () => {
 				backends.appEnvNames = () => {
 					throw new Error('The Supabase state is not ready.');
 				};
-				expect((await up({ launch: false })).completed).toBe(true);
+				expect(
+					(await up({ backend: 'required', launch: false })).completed
+				).toBe(true);
 				expect(checked[0]).toEqual({ worktreePath: WORKTREE });
 			});
 
@@ -4329,8 +4368,7 @@ describe('LaneService', () => {
 						metro.healthyPorts.add(input.port);
 						return metro.launch(input);
 					};
-					backends.appEnvNames = (worktreePath) =>
-						worktreePath === app ? [URL_NAME, KEY_NAME] : [];
+					backends.appEnvNames = () => [URL_NAME, KEY_NAME];
 				});
 
 				async function declare(envNames: string[], dotenv: string[]) {
@@ -4341,7 +4379,7 @@ describe('LaneService', () => {
 					await writeFile(path.join(app, '.env.local'), dotenv.join('\n'));
 				}
 
-				it("refuses a declared name the backend sets before the Simulator boots, and starts with backend off on the app's values", async () => {
+				it("refuses a required lane whose app lists a name the backend sets before the Simulator boots, and starts with backend off on the app's values", async () => {
 					await declare(
 						[URL_NAME, KEY_NAME],
 						[
@@ -4349,17 +4387,15 @@ describe('LaneService', () => {
 							`${KEY_NAME}=sb_publishable_hosted_example`,
 						]
 					);
-					for (const backend of ['required', 'auto'] as const) {
-						const refused = await up({
-							worktreePath: app,
-							backend,
-							launch: false,
-						});
-						expect(refused.completed).toBe(false);
-						expect(refused.error).toBe(
-							`.rndevtools.json lane.envNames lists ${URL_NAME}, which the lane's local backend sets. Remove it from lane.envNames, and from the app's .env files, to use the local backend, or start the lane with backend off.`
-						);
-					}
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toBe(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
+					);
 					expect(simulator.actions).toEqual([]);
 					expect(backends.ensured).toEqual([]);
 					expect(spawnedEnv).toEqual([]);
@@ -4375,6 +4411,107 @@ describe('LaneService', () => {
 						[URL_NAME]: 'https://example.supabase.co',
 						[KEY_NAME]: 'sb_publishable_hosted_example',
 					});
+				});
+
+				it("keeps an auto lane on the app's values when its app lists names the backend sets", async () => {
+					await declare(
+						[URL_NAME, KEY_NAME],
+						[
+							`${URL_NAME}=https://example.supabase.co`,
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					// This port serves the lane anyway; the lane still yields.
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.completed).toBe(true);
+					expect(backends.ensured).toHaveLength(1);
+					expect(backends.ensured[0]?.declaredEnvNames).toEqual([
+						URL_NAME,
+						KEY_NAME,
+					]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(spawnedEnv[0]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+						[KEY_NAME]: 'sb_publishable_hosted_example',
+					});
+					expect(started.backend).toEqual({
+						policy: 'auto',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						reasonText: `.rndevtools.json lane.envNames lists ${URL_NAME}, ${KEY_NAME}, which the local backend sets, so the lane keeps the app's values from .env.local and gets none from the backend. To use the local backend, remove them from lane.envNames and from the app's .env files.`,
+						appEnvNames: [],
+						warnings: ['dotenv-shadowed'],
+					});
+				});
+
+				it("keeps an auto lane on the app's values when a late attach brings a name its app lists, and launches it", async () => {
+					// A new worktree: nothing cached says which names its backend sets.
+					backends.appEnvNames = () => [];
+					await declare(
+						[URL_NAME],
+						[`${URL_NAME}=https://example.supabase.co`]
+					);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({ worktreePath: app });
+					expect(receipt.completed).toBe(true);
+					expect(receipt.backend).toMatchObject({
+						status: 'starting',
+						launch: 'deferred',
+					});
+					expect(spawnedEnv).toHaveLength(1);
+					late.resolve(ready());
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.lastLaunchedAt).toBeDefined()
+					);
+					// No respawn: Metro keeps the app's value, as the dev bundle does.
+					expect(spawnedEnv).toHaveLength(1);
+					expect(spawnedEnv[0]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[0]).not.toHaveProperty(KEY_NAME);
+					expect(lanes.getState().lanes[0]?.backend).toEqual({
+						policy: 'auto',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						reasonText: `.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets, so the lane keeps the app's value from .env.local and gets none from the backend. To use the local backend, remove it from lane.envNames and from the app's .env files.`,
+						appEnvNames: [],
+						warnings: ['dotenv-shadowed'],
+					});
+				});
+
+				it('reads lane.envNames again at a late attach, for a name the app came to list meanwhile', async () => {
+					backends.appEnvNames = () => [];
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({ worktreePath: app });
+					expect(receipt.backend).toMatchObject({
+						status: 'starting',
+						launch: 'deferred',
+					});
+					expect(backends.ensured[0]?.declaredEnvNames).toEqual([
+						'EXAMPLE_VARIANT',
+					]);
+					await declare(
+						['EXAMPLE_VARIANT', KEY_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					late.resolve(ready());
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.lastLaunchedAt).toBeDefined()
+					);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toMatch(
+						/^\.rndevtools\.json lane\.envNames lists EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, /
+					);
 				});
 
 				it('refuses a lane.ios bundle identifier a lane record would refuse, before the Simulator boots', async () => {

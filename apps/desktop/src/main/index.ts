@@ -1648,11 +1648,8 @@ if (!app.requestSingleInstanceLock()) {
 							? laneDefaultBackend(state.policy, environmentId)
 							: 'off';
 					},
-					appEnvNames: (worktreePath) =>
-						laneBackendAppEnvNames(
-							supabaseService?.getState(),
-							supabaseService?.describeWorktree(worktreePath)
-						),
+					appEnvNames: () =>
+						laneBackendAppEnvNames(supabaseService?.getState()),
 					describeSummary: (previous) =>
 						supabaseService?.describeLaneBackend?.(previous) ?? previous,
 					describeWorktree: (worktreePath) =>

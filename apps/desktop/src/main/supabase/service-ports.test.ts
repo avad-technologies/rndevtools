@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createSupabaseDemoState } from '../../shared/supabase-demo-data';
 import {
 	type LaneBackendSummary,
+	laneBackendSummarySchema,
 	SUPABASE_EXCLUDABLE_CAPABILITIES as SHARED_EXCLUDABLE,
 	SUPABASE_PREPARABLE_CAPABILITIES as SHARED_PREPARABLE,
 	SUPABASE_CLI_ERROR_CODES,
@@ -28,6 +29,7 @@ import {
 	describeSupabaseLaneBackend,
 	LANE_BACKEND_DEFAULT_WAIT_MS,
 	laneBackendAppEnvNames,
+	laneBackendYieldedSummary,
 	type SupabaseConfirmationFacts,
 	supabaseConfirmationOutcome,
 	supabaseMessageBoxOptions,
@@ -307,40 +309,54 @@ describe('laneBackendAppEnvNames', () => {
 		},
 	};
 
-	it('owns the mapped names only on a worktree whose project it manages', () => {
-		expect(laneBackendAppEnvNames(on, { project: 'managed' })).toEqual([
+	it('names the mapped names while local Supabase is on and the Mac can run it', () => {
+		expect(laneBackendAppEnvNames(on)).toEqual([
 			'EXPO_PUBLIC_SUPABASE_URL',
 			'EXPO_PUBLIC_EXAMPLE_KEY',
 		]);
-		for (const worktree of [
-			{ project: 'observed' as const },
-			{ project: 'none' as const },
-			undefined,
-		]) {
-			expect(laneBackendAppEnvNames(on, worktree)).toEqual([]);
-		}
 	});
 
-	it('owns none while local Supabase is off or the Mac cannot run it', () => {
-		const managed = { project: 'managed' as const };
+	it('names none while local Supabase is off or the Mac cannot run it', () => {
 		expect(
-			laneBackendAppEnvNames(
-				{ ...on, feature: { ...on.feature, enabled: false } },
-				managed
-			)
+			laneBackendAppEnvNames({
+				...on,
+				feature: { ...on.feature, enabled: false },
+			})
 		).toEqual([]);
 		expect(
-			laneBackendAppEnvNames(
-				{
-					...on,
-					availability: {
-						platform: { ...on.availability.platform, supported: false },
-					},
+			laneBackendAppEnvNames({
+				...on,
+				availability: {
+					platform: { ...on.availability.platform, supported: false },
 				},
-				managed
-			)
+			})
 		).toEqual([]);
-		expect(laneBackendAppEnvNames(undefined, managed)).toEqual([]);
+		expect(laneBackendAppEnvNames(undefined)).toEqual([]);
+	});
+});
+
+describe('laneBackendYieldedSummary', () => {
+	it('names what the app lists, and parses on the lane wire for every mapped name', () => {
+		expect(
+			laneBackendYieldedSummary('required', ['EXPO_PUBLIC_SUPABASE_URL'])
+		).toEqual({
+			policy: 'required',
+			status: 'skipped',
+			reason: 'dotenv-shadowed',
+			reasonText:
+				".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets, so the lane keeps the app's value from .env.local and gets none from the backend. To use the local backend, remove it from lane.envNames and from the app's .env files.",
+			appEnvNames: [],
+			warnings: ['dotenv-shadowed'],
+		});
+		const longest = Array.from(
+			{ length: 8 },
+			(_, index) => `EXPO_PUBLIC_${String(index).repeat(52)}`
+		);
+		expect(
+			laneBackendSummarySchema.safeParse(
+				laneBackendYieldedSummary('auto', longest)
+			).success
+		).toBe(true);
 	});
 });
 

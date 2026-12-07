@@ -253,9 +253,9 @@ type MetroEnvironmentInput = Pick<
 	'worktreePath' | 'metroEnv' | 'laneEnv'
 > & {
 	/**
-	 * Names the lane's local backend sets when it serves the lane, for a
-	 * preflight before its values exist: an app may not list one in
-	 * lane.envNames, as it may not list a laneEnv name at the spawn.
+	 * Names a `required` lane's local backend may set, for a preflight before
+	 * its values exist: an app may not list one in lane.envNames, as it may
+	 * not list a laneEnv name at the spawn.
 	 */
 	backendEnvNames?: readonly string[];
 };
@@ -435,8 +435,8 @@ function declaredNameProblem(
 	}
 	if (owners.backend.has(name)) {
 		return refused(
-			"the lane's local backend sets",
-			"Remove it from lane.envNames, and from the app's .env files, to use the local backend, or start the lane with backend off."
+			'the local backend sets when it serves a lane',
+			"To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off."
 		);
 	}
 	return undefined;

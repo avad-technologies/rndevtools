@@ -337,6 +337,89 @@ describe('ensureForLane', () => {
 		expect(required.laneEnv).toBeUndefined();
 	});
 
+	it('yields a lane whose app lists a mapped name: no values, no stack start, no hold', async () => {
+		const { h, repo, stackId } = await setup();
+		const starts = h.cli.callsOf('stack start').length;
+		for (const policy of ['auto', 'required'] as const) {
+			const result = checked(
+				await h.engine.ensureForLane(
+					input(repo, {
+						policy,
+						declaredEnvNames: ['EXAMPLE_VARIANT', 'EXPO_PUBLIC_SUPABASE_URL'],
+					})
+				)
+			);
+			expect(result).toEqual({
+				summary: {
+					policy,
+					status: 'skipped',
+					reason: 'dotenv-shadowed',
+					reasonText:
+						".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets, so the lane keeps the app's value from .env.local and gets none from the backend. To use the local backend, remove it from lane.envNames and from the app's .env files.",
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+				},
+			});
+		}
+		await h.settle();
+		expect(h.cli.callsOf('stack start')).toHaveLength(starts);
+		expect(attached(h, stackId)).toEqual([]);
+	});
+
+	it('answers an app with no project that lists a mapped name as it answers any app without one', async () => {
+		const { h } = await setup();
+		const result = checked(
+			await h.engine.ensureForLane(
+				input('/Users/example/code/missing', {
+					laneId: LANE_B,
+					declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+				})
+			)
+		);
+		expect(result.summary).toMatchObject({
+			status: 'skipped',
+			reason: 'no-project',
+		});
+	});
+
+	it('serves a lane whose app lists only names it does not map', async () => {
+		const { h, repo } = await setup();
+		const result = checked(
+			await h.engine.ensureForLane(
+				input(repo, { declaredEnvNames: ['EXAMPLE_VARIANT'] })
+			)
+		);
+		expect(result.summary.status).toBe('ready');
+		expect(Object.keys(result.laneEnv ?? {})).toEqual([
+			'EXPO_PUBLIC_SUPABASE_URL',
+			'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+		]);
+	});
+
+	it('yields an attached lane at a later ask once its app lists a mapped name, and lets go of the stack', async () => {
+		const { h, repo, stackId } = await setup();
+		checked(await h.engine.ensureForLane(input(repo)));
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([LANE_A]);
+		const calls = h.processCalls();
+		const again = checked(
+			await h.engine.ensureForLane(
+				input(repo, {
+					waitMs: 0,
+					declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY'],
+				})
+			)
+		);
+		expect(again.summary).toMatchObject({
+			status: 'skipped',
+			reason: 'dotenv-shadowed',
+		});
+		expect(again.laneEnv).toBeUndefined();
+		expect(h.processCalls()).toBe(calls);
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([]);
+	});
+
 	it('makes no call for a lane whose backend is off', async () => {
 		const { h, repo } = await setup();
 		const calls = h.processCalls();

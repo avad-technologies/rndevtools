@@ -189,14 +189,14 @@ describe('Metro launch', () => {
 		expect(spawned).toEqual([]);
 	});
 
-	it("refuses a declared name the lane's local backend sets, named before boot or given at the spawn", async () => {
+	it('refuses a declared name the local backend sets, named before boot or given at the spawn', async () => {
 		await declareProjectEnv([
 			'EXPO_PUBLIC_SUPABASE_URL',
 			'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
 		]);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
 		const refusal =
-			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the lane's local backend sets. Remove it from lane.envNames, and from the app's .env files, to use the local backend, or start the lane with backend off.";
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.";
 		// Before boot, with no .env.local yet: the backend owns the name, so
 		// the file is not asked for it.
 		await expect(
