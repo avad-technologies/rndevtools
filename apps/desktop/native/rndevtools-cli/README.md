@@ -594,8 +594,9 @@ keeps its own value: under `auto` the lane gets nothing from the stack and
 its backend is `skipped` (reason `dotenv-shadowed`), and a `required` lane is
 refused before its Simulator boots. A running lane whose app comes to list
 one gets a Metro without the stack's values at its next `lane --operation up`
-or Metro restart. To use the stack, remove the name from `lane.envNames` and
-from the app's `.env` files. The receipt's `lane.backend`
+or Metro restart; a `required` lane's Metro stops instead, and its
+`lane --operation up` is refused. To use the stack, remove the name from
+`lane.envNames` and from the app's `.env` files. The receipt's `lane.backend`
 reports `ready`, `starting` (the app launches once the stack is ready),
 `skipped`, `shadowed`, `refused`, or `failed`, with the reason. A `starting`
 backend usually carries a `jobId` (follow it with `wait --condition job`); one
