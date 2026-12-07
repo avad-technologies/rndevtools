@@ -171,10 +171,11 @@ reason `dotenv-shadowed`. With `--backend required` the start is refused
 before the Simulator boots. When the app comes to list such a name while
 its lane runs, the next lane up or Metro restart restarts Metro without the
 backend's values, and a lane the desktop restored after a restart says
-`needs-restart` until then. A `required` lane's Metro stops instead, and its
-lane up is refused before the Simulator boots; start it with
-`--backend auto` or `off` to keep the app's value. To use the local backend,
-remove the name from `lane.envNames` and from the app's `.env` files.
+`needs-restart` until then. A `required` lane's Metro stops instead: its
+lane up is refused before the Simulator boots, and its Metro restart fails
+and says why. Start it with `--backend auto` or `off` to keep the app's
+value. To use the local backend, remove the name from `lane.envNames` and
+from the app's `.env` files.
 
 A value is refused when it is longer than 1,024 characters, holds a control
 character other than a tab or a line break, or holds a Supabase secret key

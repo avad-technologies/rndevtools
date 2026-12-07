@@ -4820,7 +4820,12 @@ describe('LaneService', () => {
 					backends.answers.push({
 						summary: laneBackendYieldedSummary('required', [URL_NAME]),
 					});
-					await lanes.restartMetro(started.lane?.id as string, 'operator');
+					// The restart fails, and says why, as a refused lane up does.
+					await expect(
+						lanes.restartMetro(started.lane?.id as string, 'operator')
+					).rejects.toThrow(
+						`The lane requires its local backend, so its Metro was stopped. .rndevtools.json lane.envNames lists ${URL_NAME}`
+					);
 					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
 						started.lane?.metroPid,
 					]);

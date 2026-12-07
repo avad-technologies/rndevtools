@@ -2835,6 +2835,16 @@ export class LaneService {
 			}
 			if (isYieldedSummary(decision.summary)) {
 				await this.#restartYieldedMetro(lane, environment, record, signal);
+				// A required lane's Metro stopped instead: the restart failed,
+				// and whoever asked is told why, as a refused lane up tells it.
+				if (record.policy === 'required') {
+					throw new Error(
+						record.note ??
+							backendReason(
+								`The lane requires its local backend, so its Metro was stopped.${decision.summary.reasonText ? ` ${decision.summary.reasonText}` : ''}`
+							)
+					);
+				}
 				return;
 			}
 			throw new Error(
