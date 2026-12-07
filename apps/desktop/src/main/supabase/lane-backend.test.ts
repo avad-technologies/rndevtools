@@ -569,9 +569,10 @@ describe('ensureForLane', () => {
 		await h.engine.policyStore.setEnabled(false, h.clock.now);
 		h.engine.syncActivation();
 		await h.settle();
-		for (const [laneId, declaredEnvNames] of [
-			[LANE_A, ['EXPO_PUBLIC_SUPABASE_URL']],
-			[LANE_B, []],
+		// The lane whose app lists a mapped name yields, as when it is on.
+		for (const [laneId, declaredEnvNames, reason] of [
+			[LANE_A, ['EXPO_PUBLIC_SUPABASE_URL'], 'dotenv-shadowed'],
+			[LANE_B, [], 'disabled'],
 		] as const) {
 			expect(
 				checked(
@@ -579,10 +580,40 @@ describe('ensureForLane', () => {
 						input(repo, { laneId, waitMs: 0, declaredEnvNames })
 					)
 				).summary
-			).toMatchObject({ status: 'skipped', reason: 'disabled' });
+			).toMatchObject({ status: 'skipped', reason });
 		}
 		await h.enable();
 		expect(attached(h, stackId)).toEqual([LANE_B]);
+	});
+
+	it('yields an attached lane whose app lists a mapped name while local Supabase is off, so the lane service can take the values out of its Metro', async () => {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_A, worktreePath: repo, backendPolicy: 'auto' }),
+		];
+		checked(await h.engine.ensureForLane(input(repo)));
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([LANE_A]);
+		await h.engine.policyStore.setEnabled(false, h.clock.now);
+		h.engine.syncActivation();
+		await h.settle();
+		const answer = checked(
+			await h.engine.ensureForLane(
+				input(repo, {
+					waitMs: 0,
+					declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+				})
+			)
+		);
+		expect(answer.summary).toMatchObject({
+			policy: 'auto',
+			status: 'skipped',
+			reason: 'dotenv-shadowed',
+			appEnvNames: [],
+		});
+		expect(answer).not.toHaveProperty('laneEnv');
+		await h.enable();
+		expect(attached(h, stackId)).toEqual([]);
 	});
 
 	it('lets go of a lane the lane service yields, until an ensure serves it again', async () => {

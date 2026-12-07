@@ -317,11 +317,12 @@ export async function ensureSupabaseForLane(
 		};
 	}
 	if (!engine.policySnapshot().enabled) {
-		// The boot that turning it on brings must not give a stack a hold for
-		// a lane whose app lists a mapped name.
-		if (input.laneId && listedNames(engine, input).length > 0) {
-			engine.yieldLane(input.laneId);
-		}
+		// A lane whose app lists a mapped name yields while local Supabase is
+		// off too: the boot that turning it on brings gives no stack a hold
+		// for it, and the lane service takes the backend's values out of a
+		// Metro that still has them, as at any yield.
+		const yielded = yieldedAnswer(engine, input);
+		if (yielded) return { summary: yielded.summary };
 		return {
 			summary: summary(input.policy, 'skipped', {
 				reason: 'disabled',
