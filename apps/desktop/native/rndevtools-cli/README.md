@@ -588,13 +588,14 @@ Supabase. `auto`, the default for the `development` environment, starts the
 worktree's own stack when RN Devtools manages its Supabase project and hands
 Metro the stack's URL and publishable key, and never fails the lane over the
 stack; `required` fails the lane when the stack cannot start; `off` skips it.
-Without the flag the desktop applies the environment's default. Unless the
-policy is `off`, a lane on a worktree whose Supabase RN Devtools manages is
-refused when `.rndevtools.json` `lane.envNames` lists a variable the stack
-sets: remove the name from `lane.envNames` and from the app's `.env` files,
-or start the lane with `--backend off`. The receipt's `lane.backend` reports
-`ready`, `starting` (the app launches once the stack is ready), `skipped`,
-`shadowed`, `refused`, or `failed`, with the reason. A `starting`
+Without the flag the desktop applies the environment's default. When
+`.rndevtools.json` `lane.envNames` lists a variable the stack sets, the app
+keeps its own value: under `auto` the lane gets nothing from the stack and
+its backend is `skipped` (reason `dotenv-shadowed`), and a `required` lane is
+refused before its Simulator boots. To use the stack, remove the name from
+`lane.envNames` and from the app's `.env` files. The receipt's `lane.backend`
+reports `ready`, `starting` (the app launches once the stack is ready),
+`skipped`, `shadowed`, `refused`, or `failed`, with the reason. A `starting`
 backend usually carries a `jobId` (follow it with `wait --condition job`); one
 queued behind RN Devtools' own automatic start has none, and `lane --operation up` again,
 which is idempotent, picks it up a few seconds later.

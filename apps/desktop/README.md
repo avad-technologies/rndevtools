@@ -157,13 +157,16 @@ RN Devtools refuses a listed name that:
   out of the list;
 - a lane keeps out of Metro, as an agent session's variables and the names
   `RNDEVTOOLS_CHILD_ENV_STRIP` lists;
-- the lane environment's `metroEnv` sets, or the local backend sets when RN
-  Devtools manages the worktree's Supabase and the lane starts with
-  `--backend auto` or `required`. A name has one owner: Expo would show the
-  app the file's value while the lane reports the other. To use the local
-  backend, remove the name from `lane.envNames` and from the app's `.env`
-  files; for a hosted backend the app selects, start the lane with
-  `--backend off`.
+- the lane environment's `metroEnv` sets.
+
+A name has one owner, since Expo would show the app the file's value while
+the lane reported another. A listed name that the local backend sets (see
+[Local Supabase per worktree](#local-supabase-per-worktree-alpha)) stays the
+app's. With `--backend auto` the backend gives that lane none of its values
+and starts no stack for it, and the lane's `backend` reads `skipped` with
+reason `dotenv-shadowed`. With `--backend required` the start is refused
+before the Simulator boots. To use the local backend, remove the name from
+`lane.envNames` and from the app's `.env` files.
 
 A value is refused when it is longer than 1,024 characters, holds a control
 character other than a tab or a line break, or holds a Supabase secret key
@@ -307,8 +310,9 @@ as-built notes are in [`experiments/supabase-backends/`](experiments/supabase-ba
 - **Lanes.** A lane on a development worktree starts or resumes that worktree's
   stack while the Simulator boots. Its Metro gets only the stack's API URL and
   publishable key, under variable names you configure in the tab's settings.
-  A lane whose app lists one of those names in `lane.envNames` starts only
-  with `--backend off` (see [App configuration for lanes](#app-configuration-for-lanes)).
+  A lane whose app lists one of those names in `lane.envNames` keeps the
+  app's values instead, and a `--backend required` start is refused (see
+  [App configuration for lanes](#app-configuration-for-lanes)).
 - **Agents.** Agents use `rndevtools supabase --operation up|down|ls|status|env|reset|log|destroy`,
   or the `supabase` MCP tool, plus the worktree's own `supabase … --local` data
   commands. `rndevtools setup` installs the `rndevtools-supabase` skill and a

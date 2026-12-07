@@ -245,7 +245,10 @@ the app directory lists their names in `lane.envNames` (1 to 32 names such as
 included, reads those names, and no others, from the app's `.env.local`. RN
 Devtools never stores or echoes the values. Expo's development bundle reads
 `EXPO_PUBLIC_*` from the app's `.env` files itself, so their values are the
-ones the app sees. When a listed name or the file cannot be used,
+ones the app sees. A listed name the local backend sets stays the app's:
+under `auto` the lane gets nothing from the backend, and `lane.backend` says
+`skipped` with reason `dotenv-shadowed`; a `--backend required` start is
+refused. When a listed name or the file cannot be used,
 `lane --operation up` fails, normally before the Simulator boots, with an
 error that says what to change:
 

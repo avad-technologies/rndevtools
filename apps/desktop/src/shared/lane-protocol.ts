@@ -111,8 +111,9 @@ const laneAgentKindSchema = z.enum(['claude', 'codex', 'other']);
  * it when it can and never fails the lane over it; `required` fails the start
  * before Metro spawns when the backend cannot serve the lane; `off` leaves
  * the backend alone. A start that names none gets its environment's default.
- * Unless it is `off`, a start is refused when the app's lane.envNames lists a
- * variable the backend sets on a worktree it manages (lane-metro.ts).
+ * When the app's lane.envNames lists a variable the backend sets, the app
+ * keeps it: an `auto` lane gets no backend values, and a `required` start is
+ * refused before its Simulator boots (lane-service.ts).
  */
 const laneBackendPolicySchema = z.enum(['auto', 'off', 'required']);
 export type LaneBackendPolicy = z.infer<typeof laneBackendPolicySchema>;
