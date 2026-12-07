@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { UDID_PATTERN } from './simulator-protocol';
+import { BUNDLE_IDENTIFIER_PATTERN, UDID_PATTERN } from './simulator-protocol';
 import {
 	laneBackendSummarySchema,
 	laneWorktreeSupabaseSchema,
@@ -140,7 +140,7 @@ export const laneSchemeSchema = z
  */
 export const laneBundleIdentifierSchema = z
 	.string()
-	.regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/);
+	.regex(BUNDLE_IDENTIFIER_PATTERN);
 
 const laneMetroStatusSchema = z.enum(['starting', 'ready', 'stopped']);
 

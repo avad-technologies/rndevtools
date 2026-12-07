@@ -6,7 +6,10 @@ import type {
 	SimulatorDeviceType,
 	SimulatorRuntime,
 } from '../shared/simulator-protocol';
-import { UDID_PATTERN } from '../shared/simulator-protocol';
+import {
+	BUNDLE_IDENTIFIER_PATTERN,
+	UDID_PATTERN,
+} from '../shared/simulator-protocol';
 import {
 	runSimulatorCommand,
 	SimulatorCommandError,
@@ -28,7 +31,6 @@ const IOS_RUNTIME_PATTERN =
 	/^com\.apple\.CoreSimulator\.SimRuntime\.iOS-[A-Za-z0-9.-]+$/;
 const DEVICE_TYPE_PATTERN =
 	/^com\.apple\.CoreSimulator\.SimDeviceType\.[A-Za-z0-9.-]+$/;
-const BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/;
 
 type CommandRunner = typeof runSimulatorCommand;
 
