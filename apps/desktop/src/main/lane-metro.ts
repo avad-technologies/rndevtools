@@ -416,7 +416,7 @@ function declaredNameProblem(
 	const refused = (reason: string, remedy = 'Remove it from lane.envNames.') =>
 		`.rndevtools.json lane.envNames lists ${name}, which ${reason}. ${remedy}`;
 	if (METRO_RESERVED_ENV_NAMES.includes(name)) {
-		return refused('RN Devtools sets on every lane’s Metro');
+		return refused("RN Devtools sets on every lane's Metro");
 	}
 	if (
 		DOTENV_REFUSED_ENV_NAMES.has(name) ||
@@ -428,15 +428,15 @@ function declaredNameProblem(
 		return refused('names a credential, and credentials never reach Metro');
 	}
 	if (stripped(name)) {
-		return refused('RN Devtools keeps out of every lane’s Metro');
+		return refused("RN Devtools keeps out of every lane's Metro");
 	}
 	if (owners.metroEnv.has(name)) {
-		return refused('the lane’s environment sets in metroEnv');
+		return refused("the lane's environment sets in metroEnv");
 	}
 	if (owners.backend.has(name)) {
 		return refused(
-			'the lane’s local backend sets',
-			'Remove it from lane.envNames, and from the app’s .env files, to use the local backend, or start the lane with backend off.'
+			"the lane's local backend sets",
+			"Remove it from lane.envNames, and from the app's .env files, to use the local backend, or start the lane with backend off."
 		);
 	}
 	return undefined;
@@ -461,12 +461,12 @@ async function readProjectMetroEnv(
 	);
 	if (file.status === 'missing') {
 		throw new Error(
-			'Populate the app worktree’s .env.local with the variables .rndevtools.json lists in lane.envNames.'
+			"Populate the app worktree's .env.local with the variables .rndevtools.json lists in lane.envNames."
 		);
 	}
 	if (file.status !== 'ok') {
 		throw new Error(
-			'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.'
+			"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames."
 		);
 	}
 	// An editor may save the file with a byte order mark, which would

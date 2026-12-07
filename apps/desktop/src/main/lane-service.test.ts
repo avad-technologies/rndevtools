@@ -4341,7 +4341,7 @@ describe('LaneService', () => {
 					await writeFile(path.join(app, '.env.local'), dotenv.join('\n'));
 				}
 
-				it('refuses a declared name the backend sets before the Simulator boots, and starts with backend off on the app’s values', async () => {
+				it("refuses a declared name the backend sets before the Simulator boots, and starts with backend off on the app's values", async () => {
 					await declare(
 						[URL_NAME, KEY_NAME],
 						[
@@ -4357,7 +4357,7 @@ describe('LaneService', () => {
 						});
 						expect(refused.completed).toBe(false);
 						expect(refused.error).toBe(
-							`.rndevtools.json lane.envNames lists ${URL_NAME}, which the lane’s local backend sets. Remove it from lane.envNames, and from the app’s .env files, to use the local backend, or start the lane with backend off.`
+							`.rndevtools.json lane.envNames lists ${URL_NAME}, which the lane's local backend sets. Remove it from lane.envNames, and from the app's .env files, to use the local backend, or start the lane with backend off.`
 						);
 					}
 					expect(simulator.actions).toEqual([]);
@@ -4402,7 +4402,7 @@ describe('LaneService', () => {
 					expect(lanes.getState().lanes).toEqual([]);
 				});
 
-				it('gives a required backend’s values to an app that leaves its names out of lane.envNames', async () => {
+				it("gives a required backend's values to an app that leaves its names out of lane.envNames", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({
 						worktreePath: app,

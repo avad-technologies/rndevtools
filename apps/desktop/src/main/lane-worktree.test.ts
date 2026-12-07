@@ -229,7 +229,7 @@ describe('readExpoIdentity', () => {
 		]);
 	});
 
-	it('keeps app.json’s identity when the lane config only lists variable names', async () => {
+	it("keeps app.json's identity when the lane config only lists variable names", async () => {
 		await writeFile(
 			path.join(root, 'app.json'),
 			JSON.stringify({

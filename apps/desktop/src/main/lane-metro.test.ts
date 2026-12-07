@@ -172,7 +172,7 @@ describe('Metro launch', () => {
 		expect(env).not.toHaveProperty('EXPO_PUBLIC_UNDECLARED');
 	});
 
-	it('refuses a declared name the lane’s environment sets in metroEnv', async () => {
+	it("refuses a declared name the lane's environment sets in metroEnv", async () => {
 		await declareProjectEnv(['EXPO_PUBLIC_FLAVOR']);
 		await writeFile(
 			path.join(root, '.env.local'),
@@ -181,7 +181,7 @@ describe('Metro launch', () => {
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
 		const metroEnv = { EXPO_PUBLIC_FLAVOR: 'pinned' };
 		const refusal =
-			'.rndevtools.json lane.envNames lists EXPO_PUBLIC_FLAVOR, which the lane’s environment sets in metroEnv. Remove it from lane.envNames.';
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_FLAVOR, which the lane's environment sets in metroEnv. Remove it from lane.envNames.";
 		await expect(
 			metro.checkStart({ worktreePath: root, metroEnv })
 		).rejects.toThrow(refusal);
@@ -189,14 +189,14 @@ describe('Metro launch', () => {
 		expect(spawned).toEqual([]);
 	});
 
-	it('refuses a declared name the lane’s local backend sets, named before boot or given at the spawn', async () => {
+	it("refuses a declared name the lane's local backend sets, named before boot or given at the spawn", async () => {
 		await declareProjectEnv([
 			'EXPO_PUBLIC_SUPABASE_URL',
 			'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
 		]);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
 		const refusal =
-			'.rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the lane’s local backend sets. Remove it from lane.envNames, and from the app’s .env files, to use the local backend, or start the lane with backend off.';
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the lane's local backend sets. Remove it from lane.envNames, and from the app's .env files, to use the local backend, or start the lane with backend off.";
 		// Before boot, with no .env.local yet: the backend owns the name, so
 		// the file is not asked for it.
 		await expect(
@@ -236,7 +236,7 @@ describe('Metro launch', () => {
 				(caught: unknown) => (caught as Error).message
 			);
 		expect(await refusal()).toBe(
-			'Populate the app worktree’s .env.local with the variables .rndevtools.json lists in lane.envNames.'
+			"Populate the app worktree's .env.local with the variables .rndevtools.json lists in lane.envNames."
 		);
 		await writeFile(path.join(root, '.env.local'), 'EXAMPLE_VARIANT=\n');
 		expect(await refusal()).toBe(
@@ -252,7 +252,7 @@ describe('Metro launch', () => {
 		await symlink(elsewhere, path.join(root, '.env.local'));
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
 		await expect(metro.checkStart({ worktreePath: root })).rejects.toThrow(
-			'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.'
+			"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames."
 		);
 		expect(spawned).toHaveLength(0);
 	});
@@ -303,8 +303,8 @@ describe('Metro launch', () => {
 				}
 				const { metro, spawned } = supervisor({ PATH: nodeBin });
 				expect(await bothRefusals(metro)).toEqual([
-					'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.',
-					'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.',
+					"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.",
+					"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.",
 				]);
 				expect(spawned).toEqual([]);
 			} finally {
@@ -426,7 +426,7 @@ describe('Metro launch', () => {
 		return error?.message;
 	}
 
-	it('refuses a declared name every lane’s Metro gets from RN Devtools, before reading the file', async () => {
+	it("refuses a declared name every lane's Metro gets from RN Devtools, before reading the file", async () => {
 		// No .env.local: the name is refused before the file is read.
 		for (const name of [
 			'NODE_ENV',
@@ -439,7 +439,7 @@ describe('Metro launch', () => {
 			'RCT_METRO_PORT',
 		]) {
 			expect(await declaredRefusal(name)).toBe(
-				`.rndevtools.json lane.envNames lists ${name}, which RN Devtools sets on every lane’s Metro. Remove it from lane.envNames.`
+				`.rndevtools.json lane.envNames lists ${name}, which RN Devtools sets on every lane's Metro. Remove it from lane.envNames.`
 			);
 		}
 	});
@@ -494,7 +494,7 @@ describe('Metro launch', () => {
 					RNDEVTOOLS_CHILD_ENV_STRIP: 'EXAMPLE_AGENT_*',
 				})
 			).toBe(
-				`.rndevtools.json lane.envNames lists ${name}, which RN Devtools keeps out of every lane’s Metro. Remove it from lane.envNames.`
+				`.rndevtools.json lane.envNames lists ${name}, which RN Devtools keeps out of every lane's Metro. Remove it from lane.envNames.`
 			);
 		}
 	});
