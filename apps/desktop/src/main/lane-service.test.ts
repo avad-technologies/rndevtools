@@ -4240,7 +4240,12 @@ describe('LaneService', () => {
 					asked.push(worktreePath);
 					return [URL_NAME, KEY_NAME];
 				};
-				expect((await up({ launch: false })).completed).toBe(true);
+				// An app in a subdirectory: Metro reads the app's files, while the
+				// backend knows the checkout.
+				const appDirectory = path.join(WORKTREE, 'apps', 'mobile');
+				expect(
+					(await up({ worktreePath: appDirectory, launch: false })).completed
+				).toBe(true);
 				expect(
 					(
 						await up({
@@ -4251,8 +4256,8 @@ describe('LaneService', () => {
 						})
 					).completed
 				).toBe(true);
-				expect(checked[0]).toMatchObject({
-					worktreePath: WORKTREE,
+				expect(checked[0]).toEqual({
+					worktreePath: appDirectory,
 					backendEnvNames: [URL_NAME, KEY_NAME],
 				});
 				expect(checked[1]).toEqual({ worktreePath: OTHER_WORKTREE });
