@@ -140,23 +140,30 @@ function laneRefusalSummary(
 	});
 }
 
+/** The policy's mapped names that the lane's app lists in lane.envNames. */
+function listedNames(
+	engine: SupabaseEngine,
+	input: LaneBackendEnsureInput
+): string[] {
+	if (!input.declaredEnvNames?.length) return [];
+	const declared = new Set(input.declaredEnvNames);
+	return engine
+		.policySnapshot()
+		.policy.appEnv.map((entry) => entry.name)
+		.filter((name) => declared.has(name));
+}
+
 /**
- * The mapped names the lane's app lists in lane.envNames. Metro takes those
- * from the app's .env.local, so the backend serves such a lane nothing and
- * does not hold a stack for it.
+ * Metro takes a name the lane's app lists from the app's .env.local, so the
+ * backend serves such a lane nothing, does not hold a stack for it, and a
+ * boot restores no hold for it (yieldLane).
  */
 function yieldedAnswer(
 	engine: SupabaseEngine,
 	input: LaneBackendEnsureInput
 ): LaneBackendLateAttach | undefined {
-	if (input.policy === 'off' || !input.declaredEnvNames?.length) {
-		return undefined;
-	}
-	const declared = new Set(input.declaredEnvNames);
-	const names = engine
-		.policySnapshot()
-		.policy.appEnv.map((entry) => entry.name)
-		.filter((name) => declared.has(name));
+	if (input.policy === 'off') return undefined;
+	const names = listedNames(engine, input);
 	if (names.length === 0) return undefined;
 	if (input.laneId) engine.yieldLane(input.laneId);
 	return { summary: laneBackendYieldedSummary(input.policy, names) };
@@ -310,6 +317,11 @@ export async function ensureSupabaseForLane(
 		};
 	}
 	if (!engine.policySnapshot().enabled) {
+		// The boot that turning it on brings must not give a stack a hold for
+		// a lane whose app lists a mapped name.
+		if (input.laneId && listedNames(engine, input).length > 0) {
+			engine.yieldLane(input.laneId);
+		}
 		return {
 			summary: summary(input.policy, 'skipped', {
 				reason: 'disabled',

@@ -555,6 +555,36 @@ describe('ensureForLane', () => {
 		expect(attached(h, stackId)).toEqual([]);
 	});
 
+	it('keeps a lane whose app lists a mapped name off what a boot restores when it asks while local Supabase is off', async () => {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_A, worktreePath: repo, backendPolicy: 'auto' }),
+			fakeLane({ id: LANE_B, worktreePath: repo, backendPolicy: 'auto' }),
+		];
+		checked(await h.engine.ensureForLane(input(repo)));
+		await h.settle();
+		// As after a desktop restart with local Supabase off: the lanes hold
+		// nothing, and their restores ask while it is off.
+		h.engine.detachLane(LANE_A);
+		await h.engine.policyStore.setEnabled(false, h.clock.now);
+		h.engine.syncActivation();
+		await h.settle();
+		for (const [laneId, declaredEnvNames] of [
+			[LANE_A, ['EXPO_PUBLIC_SUPABASE_URL']],
+			[LANE_B, []],
+		] as const) {
+			expect(
+				checked(
+					await h.engine.ensureForLane(
+						input(repo, { laneId, waitMs: 0, declaredEnvNames })
+					)
+				).summary
+			).toMatchObject({ status: 'skipped', reason: 'disabled' });
+		}
+		await h.enable();
+		expect(attached(h, stackId)).toEqual([LANE_B]);
+	});
+
 	it('lets go of a lane the lane service yields, until an ensure serves it again', async () => {
 		const { h, repo, stackId } = await setup();
 		h.lanes.lanes = [
