@@ -1253,9 +1253,10 @@ export type SupabasePruneSummary = z.infer<typeof supabasePruneSummarySchema>;
 // Policy
 
 /**
- * Names Metro sets itself on every lane; a mapping may not use them.
+ * Names Metro sets itself on every lane; a mapping may not use them, nor
+ * may an app's lane.envNames (lane-metro.ts).
  */
-const SUPABASE_METRO_RESERVED_ENV_NAMES: readonly string[] = Object.freeze([
+export const METRO_RESERVED_ENV_NAMES: readonly string[] = Object.freeze([
 	'NODE_ENV',
 	'RCT_METRO_PORT',
 	'EXPO_NO_DOTENV',
@@ -1456,7 +1457,7 @@ export const supabasePolicyPatchSchema = z
 					path,
 					message: SUPABASE_POLICY_ERRORS.appEnvDuplicate,
 				});
-			} else if (SUPABASE_METRO_RESERVED_ENV_NAMES.includes(entry.name)) {
+			} else if (METRO_RESERVED_ENV_NAMES.includes(entry.name)) {
 				context.addIssue({
 					code: 'custom',
 					path,

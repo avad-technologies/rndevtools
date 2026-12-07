@@ -195,9 +195,97 @@ describe('Metro launch', () => {
 		);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
 		await expect(launch(metro)).rejects.toThrow(
-			'Lane variable EXAMPLE_AUTH_TOKEN cannot be loaded from .env.local'
+			'.rndevtools.json lane.envNames lists EXAMPLE_AUTH_TOKEN, which names a credential, and credentials never reach Metro. Remove it from lane.envNames.'
 		);
 		expect(spawned).toHaveLength(0);
+	});
+
+	/** The refusal checkStart gives for the one name `name` in lane.envNames. */
+	async function declaredRefusal(
+		name: string,
+		environment: NodeJS.ProcessEnv = { PATH: nodeBin }
+	) {
+		await declareProjectEnv([name]);
+		const { metro, spawned } = supervisor(environment);
+		const error = await metro.checkStart({ worktreePath: root }).then(
+			() => undefined,
+			(caught: unknown) => caught as Error
+		);
+		expect(spawned).toEqual([]);
+		return error?.message;
+	}
+
+	it('refuses a declared name every lane’s Metro gets from RN Devtools, before reading the file', async () => {
+		// No .env.local: the name is refused before the file is read.
+		for (const name of [
+			'NODE_ENV',
+			'EXPO_NO_DOTENV',
+			'EXPO_NO_INTERACTIVE',
+			'EXPO_NO_DEV_MENU',
+			'EXPO_UNSTABLE_BONJOUR',
+			'NODE_OPTIONS',
+			'CI',
+			'RCT_METRO_PORT',
+		]) {
+			expect(await declaredRefusal(name)).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which RN Devtools sets on every lane’s Metro. Remove it from lane.envNames.`
+			);
+		}
+	});
+
+	it('refuses a declared name Expo refuses to load from an .env file', async () => {
+		// One name per kind @expo/env 2.4.3 refuses on macOS.
+		for (const name of [
+			'DYLD_INSERT_LIBRARIES',
+			'DYLD_EXAMPLE_PATH',
+			'LD_PRELOAD',
+			'SSLKEYLOGFILE',
+			'NODE_TLS_REJECT_UNAUTHORIZED',
+			'NODE_EXTRA_CA_CERTS',
+			'BUN_RUNTIME_TRANSPILER_CACHE_PATH',
+			'BASH_ENV',
+			'GIT_SSH_COMMAND',
+			'PERL5OPT',
+			'PYTHONPATH',
+			'RUBYOPT',
+			'JAVA_TOOL_OPTIONS',
+			'PATH',
+			'HOME',
+			'TMPDIR',
+			'SHELL',
+			'EDITOR',
+			'XDG_CONFIG_HOME',
+			'DIRENV_FILE',
+			'NPM_CONFIG_REGISTRY',
+			'EXPO_UNSAFE_DOTENV_KEYS',
+		]) {
+			expect(await declaredRefusal(name)).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which Expo refuses to load from .env files. Remove it from lane.envNames.`
+			);
+		}
+	});
+
+	it('refuses a declared credential or agent session name before reading the file', async () => {
+		for (const name of [
+			'EXAMPLE_SECRET',
+			'EXAMPLE_DATABASE_URL',
+			'EXAMPLE_ACCESS_TOKEN',
+			'EXAMPLE_AUTH_TOKEN_V2',
+		]) {
+			expect(await declaredRefusal(name)).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which names a credential, and credentials never reach Metro. Remove it from lane.envNames.`
+			);
+		}
+		for (const name of ['CLAUDE_CODE_SESSION_ID', 'EXAMPLE_AGENT_TOKEN']) {
+			expect(
+				await declaredRefusal(name, {
+					PATH: nodeBin,
+					RNDEVTOOLS_CHILD_ENV_STRIP: 'EXAMPLE_AGENT_*',
+				})
+			).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which RN Devtools keeps out of every lane’s Metro. Remove it from lane.envNames.`
+			);
+		}
 	});
 
 	it('refuses a NUL in a declared value before spawning, naming only the variable', async () => {

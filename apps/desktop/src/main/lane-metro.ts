@@ -8,6 +8,7 @@ import {
 	MAX_METRO_ENV_VALUE_LENGTH,
 	METRO_ENV_NAME,
 } from '../shared/lane-protocol';
+import { METRO_RESERVED_ENV_NAMES } from '../shared/supabase-protocol';
 import { childEnvironmentStrip } from './agent-harness-env';
 import {
 	findNodeDirectory,
@@ -71,6 +72,112 @@ const PROJECT_CREDENTIAL_NAME = /(?:^|_)(?:ACCESS_TOKEN|AUTH_TOKEN)(?:_|$)/;
 const CONTROL_CHARACTER = /(?![\t\n\r])\p{Cc}/u;
 /** The error codes Node and libuv give, which never carry a value. */
 const SPAWN_ERROR_CODE = /^[A-Z0-9_]{1,64}$/;
+
+/**
+ * The names @expo/env 2.4.3 refuses to load from any .env file on macOS
+ * (isIgnoredEnvKey, build/constants.js), for a lane loads .env.local in its
+ * place: each changes how Node, a shell, git, or a package manager runs, or
+ * where it looks. Expo's lowercase and underscore-led names cannot be
+ * declared at all, and PYTHONNOUSERSITE is the name Expo's list misspells.
+ */
+const DOTENV_REFUSED_ENV_NAMES: ReadonlySet<string> = new Set([
+	'EXPO_NO_DOTENV',
+	'EXPO_UNSAFE_DOTENV_KEYS',
+	'LD_PRELOAD',
+	'LD_LIBRARY_PATH',
+	'LD_AUDIT',
+	'SSLKEYLOGFILE',
+	'NODE_PATH',
+	'NODE_OPTIONS',
+	'NODE_EXTRA_CA_CERTS',
+	'NODE_TLS_REJECT_UNAUTHORIZED',
+	'NODE_COMPILE_CACHE',
+	'NPM_CONFIG_NODE_OPTIONS',
+	'NODE_REPL_EXTERNAL_MODULE',
+	'BUN_RUNTIME_TRANSPILER_CACHE_PATH',
+	'BASH_ENV',
+	'ENV',
+	'ZDOTDIR',
+	'IFS',
+	'CDPATH',
+	'PROMPT_COMMAND',
+	'SHELLOPTS',
+	'BASHOPTS',
+	'GIT_SSH',
+	'GIT_SSH_COMMAND',
+	'GPG_TTY',
+	'SSH_ASKPASS',
+	'GIT_ASKPASS',
+	'GIT_EXEC_PATH',
+	'PERL5OPT',
+	'PERL5LIB',
+	'PERLLIB',
+	'PYTHONSTARTUP',
+	'PYTHONPATH',
+	'PYTHONHOME',
+	'PYTHONINSPECT',
+	'PYTHONUSERBASE',
+	'PYTHONEXECUTABLE',
+	'PYTHONSAFEPATH',
+	'PYTHONNOUSERSITE',
+	'RUBYOPT',
+	'RUBYLIB',
+	'BUNDLE_GEMFILE',
+	'RUBYSHELL',
+	'RUBYPATH',
+	'GEM_HOME',
+	'GEM_PATH',
+	'BUNDLE_PATH',
+	'JAVA_TOOL_OPTIONS',
+	'JDK_JAVA_OPTIONS',
+	'CLASSPATH',
+	'HOME',
+	'USERPROFILE',
+	'HOMEDRIVE',
+	'HOMEPATH',
+	'TMPDIR',
+	'TMP',
+	'TEMP',
+	'USER',
+	'SHELL',
+	'PATH',
+	'PATHEXT',
+	'LANG',
+	'PWD',
+	'OLDPWD',
+	'TERMINFO',
+	'SYSTEMROOT',
+	'EDITOR',
+	'VISUAL',
+	'PAGER',
+	'MANPAGER',
+	'XDG_RUNTIME_DIR',
+	'XDG_STATE_HOME',
+	'XDG_DATA_HOME',
+	'XDG_CONFIG_DIRS',
+	'XDG_CACHE_HOME',
+	'XDG_CONFIG_HOME',
+	'XDG_BIN_HOME',
+	'DIRENV_DIR',
+	'DIRENV_FILE',
+	'DIRENV_WATCHES',
+	'DIRENV_DIFF',
+	'NPM_CONFIG_REGISTRY',
+	'NPM_CONFIG_PREFIX',
+	'NPM_CONFIG_USERCONFIG',
+	'NPM_CONFIG_GLOBALCONFIG',
+	'NPM_CONFIG_CACHE',
+	'YARN_REGISTRY',
+	'YARN_CACHE_FOLDER',
+	'YARN_GLOBAL_FOLDER',
+	'PNPM_HOME',
+	'BUN_INSTALL',
+	'BUN_INSTALL_BIN',
+	'COCOAPODS_HOME',
+	'CMAKE_HOME',
+]);
+/** Every macOS dynamic-loader variable, which @expo/env refuses as a prefix. */
+const DOTENV_REFUSED_ENV_PREFIX = 'DYLD_';
 
 export type MetroLaunchInput = {
 	worktreePath: string;
@@ -280,6 +387,33 @@ function checkedLaneEnv(
 	return Object.fromEntries(Object.entries(laneEnv ?? {}));
 }
 
+/**
+ * Why a name the app lists in lane.envNames cannot be loaded from its
+ * .env.local, or undefined when it can. Asked of every name before the file
+ * is read, so a refused name is never reported as missing from it.
+ */
+function declaredNameProblem(
+	name: string,
+	stripped: (name: string) => boolean
+): string | undefined {
+	let reason: string | undefined;
+	if (METRO_RESERVED_ENV_NAMES.includes(name)) {
+		reason = 'RN Devtools sets on every lane’s Metro';
+	} else if (
+		DOTENV_REFUSED_ENV_NAMES.has(name) ||
+		name.startsWith(DOTENV_REFUSED_ENV_PREFIX)
+	) {
+		reason = 'Expo refuses to load from .env files';
+	} else if (SECRET_ENV_NAME.test(name) || PROJECT_CREDENTIAL_NAME.test(name)) {
+		reason = 'names a credential, and credentials never reach Metro';
+	} else if (stripped(name)) {
+		reason = 'RN Devtools keeps out of every lane’s Metro';
+	}
+	return reason === undefined
+		? undefined
+		: `.rndevtools.json lane.envNames lists ${name}, which ${reason}. Remove it from lane.envNames.`;
+}
+
 /** Explicit app inputs from the current worktree, used only at Metro spawn. */
 async function readProjectMetroEnv(
 	appDirectory: string,
@@ -288,11 +422,8 @@ async function readProjectMetroEnv(
 	const { envNames } = await readWorktreeLaneConfig(appDirectory);
 	if (!envNames) return {};
 	for (const name of envNames) {
-		if (stripped(name) || PROJECT_CREDENTIAL_NAME.test(name)) {
-			throw new Error(
-				`Lane variable ${name} cannot be loaded from .env.local.`
-			);
-		}
+		const problem = declaredNameProblem(name, stripped);
+		if (problem) throw new Error(problem);
 	}
 	const file = await readBoundedText(
 		path.join(appDirectory, '.env.local'),
