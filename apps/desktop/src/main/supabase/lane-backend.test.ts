@@ -430,6 +430,35 @@ describe('ensureForLane', () => {
 		expect(attached(h, stackId)).toEqual([]);
 	});
 
+	it('yields an attached lane at once when a waitMs 0 ask comes while its stack starts', async () => {
+		const { h, repo, stackId } = await setup();
+		const release = h.cli.hold('stack start');
+		const first = h.engine.ensureForLane(input(repo, { waitMs: 1_000 }));
+		await h.cli.waitForCall('stack start');
+		await h.advance(1_000);
+		expect(checked(await first).summary.status).toBe('starting');
+		expect(h.engine.attachment(LANE_A)?.stackId).toBe(stackId);
+		// As a Metro restart asks during that job, once the app lists a name.
+		const again = checked(
+			await h.engine.ensureForLane(
+				input(repo, {
+					waitMs: 0,
+					declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+				})
+			)
+		);
+		expect(again.summary).toMatchObject({
+			status: 'skipped',
+			reason: 'dotenv-shadowed',
+		});
+		expect(again.lateAttach).toBeUndefined();
+		expect(again.laneEnv).toBeUndefined();
+		expect(h.engine.attachment(LANE_A)).toBeUndefined();
+		release();
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([]);
+	});
+
 	it('keeps a lane it yielded to off the attachments a boot restores', async () => {
 		const { h, repo, stackId } = await setup();
 		h.lanes.lanes = [

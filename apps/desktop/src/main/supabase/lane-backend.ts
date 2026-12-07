@@ -426,6 +426,7 @@ export async function ensureSupabaseForLane(
 /**
  * The answer from what main already knows, for a Metro restart asking with
  * waitMs 0: the lane's attached stack when it runs, or the job starting it.
+ * A lane whose app lists a mapped name yields at once, job or not.
  */
 function fromRecords(
 	engine: SupabaseEngine,
@@ -440,6 +441,8 @@ function fromRecords(
 		.stacks.find((candidate) => candidate.id === stackId);
 	const facts = engine.factsForStack(stackId);
 	if (!stack || !facts) return undefined;
+	const yielded = yieldedAnswer(engine, input);
+	if (yielded) return { summary: yielded.summary };
 	if (
 		stack.state === 'running' ||
 		stack.state === 'partial' ||

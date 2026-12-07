@@ -4827,6 +4827,186 @@ describe('LaneService', () => {
 					);
 				});
 
+				it("restarts Metro without the backend's values once a restart's late attach yields, and reopens the dev client", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app });
+					const opens = () =>
+						kinds().filter((kind) => kind === 'url.open').length;
+					expect(opens()).toBe(1);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					// The stack starts again and moves its ports: the restart asks
+					// during that job, and the backend yields once it ends.
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					expect(spawnedEnv).toHaveLength(1);
+					late.resolve({
+						summary: laneBackendYieldedSummary('auto', [URL_NAME]),
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'restarted',
+						})
+					);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					await eventually(() => expect(opens()).toBe(2));
+				});
+
+				it("restarts Metro without the backend's values when its app comes to list a name while a restart's stack starts", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					late.resolve(ready(MOVED_API_URL));
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'restarted',
+						})
+					);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(backends.yielded).toEqual([started.lane?.id]);
+				});
+
+				it("restarts Metro without the backend's values when its app comes to list a name while a lane up's stack starts", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const resumed = await up({ worktreePath: app, launch: false });
+					expect(resumed.backend?.status).toBe('starting');
+					expect(spawnedEnv).toHaveLength(1);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					late.resolve(ready(MOVED_API_URL));
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'restarted',
+						})
+					);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+				});
+
+				it("says why a late attach that yields could not restart Metro without the backend's values", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					// The app lists the name, but its .env.local does not set it.
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						['EXAMPLE_VARIANT=development']
+					);
+					late.resolve({
+						summary: laneBackendYieldedSummary('auto', [URL_NAME]),
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'needs-restart',
+						})
+					);
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						`Metro could not be restarted without the backend's values: App .env.local is missing lane variables: ${URL_NAME}.`
+					);
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+				});
+
+				it("starts no Metro for a lane whose Metro is gone when a restart's late attach yields", async () => {
+					const started = await servedThenListed();
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					metro.deadPids.add(started.lane?.metroPid as number);
+					late.resolve({
+						summary: laneBackendYieldedSummary('auto', [URL_NAME]),
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+						})
+					);
+					// Queued behind that late attach.
+					await expect(
+						lanes.restartMetro(started.lane?.id as string, 'operator')
+					).rejects.toThrow("Metro isn't running");
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("keeps an auto lane's Metro as it was when a restart's late attach fails", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					late.resolve({
+						summary: {
+							policy: 'auto',
+							status: 'failed',
+							reason: 'failed',
+							reasonText: 'The local backend did not start.',
+							appEnvNames: [],
+							warnings: [],
+						},
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend?.status).toBe('failed')
+					);
+					// Queued behind that late attach; the stack is back with the same
+					// values, so this Metro needs no restart.
+					await up({ worktreePath: app, launch: false });
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
 				it('tells the port to let go of a lane it yields to at a late attach', async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const late = deferred<LaneBackendLateAttach>();
@@ -4848,6 +5028,9 @@ describe('LaneService', () => {
 					);
 					expect(backends.yielded).toEqual([receipt.lane?.id]);
 					expect(backends.detached).toEqual([]);
+					// Its Metro never had the backend's values: it is left as it was.
+					expect(spawnedEnv).toHaveLength(1);
+					expect(metro.stopped).toEqual([]);
 				});
 
 				it('refuses a required lane up on a running lane whose app lists a name the backend sets, before the Simulator boots', async () => {

@@ -4016,6 +4016,17 @@ export class LaneService {
 			record.deferredLaunch = false;
 			record.deferredRestart = false;
 			await this.#stopMetroWithoutBackend(lane, record);
+		} else if (
+			isYieldedSummary(read.summary) &&
+			this.#isMetroRunning(lane) &&
+			metroHasBackendEnv(lane, record)
+		) {
+			// Its Metro still has an earlier answer's values: as at a lane up.
+			// One that cannot restart says why (needs-restart) and keeps a
+			// held-back launch held back.
+			await this.#restartYieldedMetro(lane, environment, record, signal).catch(
+				() => undefined
+			);
 		} else if (record.deferredLaunch) {
 			// An auto lane launches without the backend, which says why.
 			await this.#launchInBackground(laneId, record, signal);
