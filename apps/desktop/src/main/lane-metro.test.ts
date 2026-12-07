@@ -200,6 +200,72 @@ describe('Metro launch', () => {
 		expect(spawned).toHaveLength(0);
 	});
 
+	it('refuses a NUL in a declared value before spawning, naming only the variable', async () => {
+		await declareProjectEnv(['EXPO_PUBLIC_EXAMPLE_KEY']);
+		await writeFile(
+			path.join(root, '.env.local'),
+			'EXPO_PUBLIC_EXAMPLE_KEY=pk_example_value_0123456789\u0000tail\n'
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		for (const attempt of [
+			metro.checkStart({ worktreePath: root }),
+			launch(metro),
+		]) {
+			const error = await attempt.then(
+				() => undefined,
+				(caught: unknown) => caught as Error
+			);
+			expect(error?.message).toBe(
+				'Lane variable EXPO_PUBLIC_EXAMPLE_KEY holds a control character other than a tab or a line break, and Metro takes text only.'
+			);
+		}
+		expect(spawned).toEqual([]);
+	});
+
+	it('reports a spawn Node refuses without quoting the environment it was given', async () => {
+		// Node checks a spawn's command and environment before it creates a
+		// process, and its message quotes the value it refused.
+		const metro = createMetroSupervisor({
+			environment: { PATH: nodeBin },
+			toolPath: inheritedToolPath,
+			spawnProcess: spawn,
+		});
+		const error = await launch(metro, {
+			metroEnv: { EXAMPLE_FLAG: 'example-flag-value\u0000tail' },
+		}).then(
+			() => undefined,
+			(caught: unknown) => caught as Error
+		);
+		expect(error?.message).toBe(
+			'Metro could not start: Node refused to spawn it (ERR_INVALID_ARG_VALUE).'
+		);
+		expect(error?.cause).toBeUndefined();
+		expect(String(error?.stack)).not.toContain('example-flag-value');
+	});
+
+	it('keeps only a well-formed code from a spawn that throws', async () => {
+		const thrown = Object.assign(
+			new Error("Received 'pk_example_value_0123456789'"),
+			{ code: 'pk_example_value_0123456789 quoted' }
+		);
+		const metro = createMetroSupervisor({
+			environment: { PATH: nodeBin },
+			toolPath: inheritedToolPath,
+			spawnProcess: () => {
+				throw thrown;
+			},
+		});
+		const error = await launch(metro).then(
+			() => undefined,
+			(caught: unknown) => caught as Error
+		);
+		expect(error?.message).toBe(
+			'Metro could not start: Node refused to spawn it.'
+		);
+		expect(error?.cause).toBeUndefined();
+		expect(String(error?.stack)).not.toContain('pk_example_value');
+	});
+
 	it.each([
 		['exit 17', 17, null],
 		['kill -TERM $$', null, 'SIGTERM'],
@@ -1664,6 +1730,28 @@ describe('laneEnvProblem', () => {
 		expect(laneEnvProblem({ SUPABASE_SERVICE_ROLE_KEY: 'x' })).toMatch(
 			/names a credential/
 		);
+	});
+
+	it('refuses a control character in a value by name, keeping tabs and line breaks', () => {
+		// A NUL would fail the spawn after the Simulator booted, and Node's
+		// error quotes the value.
+		for (const value of [
+			'pk_example_value\u0000tail',
+			'pk_example_value\u001btail',
+			'pk_example_value\u007ftail',
+			'pk_example_value\u0085tail',
+		]) {
+			const problem = laneEnvProblem({ EXPO_PUBLIC_EXAMPLE_KEY: value });
+			expect(problem).toBe(
+				'Lane variable EXPO_PUBLIC_EXAMPLE_KEY holds a control character other than a tab or a line break, and Metro takes text only.'
+			);
+			expect(problem).not.toContain('pk_example_value');
+		}
+		expect(
+			laneEnvProblem({
+				EXAMPLE_CERTIFICATE: 'line one\nline two\r\n\tindented',
+			})
+		).toBeUndefined();
 	});
 });
 

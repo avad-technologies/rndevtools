@@ -62,6 +62,15 @@ const SECRET_ENV_NAME =
 	/(?:SECRET|SERVICE_ROLE|PASSWORD|PASSWD|PRIVATE_KEY|ROOT_KEY|DB_URL|DATABASE_URL)/;
 const SECRET_ENV_VALUE = /sb_secret_|:\/\/[^/\s:@]+:[^/\s@]+@/;
 const PROJECT_CREDENTIAL_NAME = /(?:^|_)(?:ACCESS_TOKEN|AUTH_TOKEN)(?:_|$)/;
+/**
+ * A control character other than a tab or a line break. Node refuses a NUL
+ * in a spawn's environment only once the Simulator has booted, and its
+ * message quotes the value; a multi-line value, such as a certificate a
+ * dotenv file holds in double quotes, is text.
+ */
+const CONTROL_CHARACTER = /(?![\t\n\r])\p{Cc}/u;
+/** The error codes Node and libuv give, which never carry a value. */
+const SPAWN_ERROR_CODE = /^[A-Z0-9_]{1,64}$/;
 
 export type MetroLaunchInput = {
 	worktreePath: string;
@@ -252,6 +261,9 @@ export function laneEnvProblem(
 		) {
 			return `Lane variable ${name} must be a string of at most ${MAX_METRO_ENV_VALUE_LENGTH} characters.`;
 		}
+		if (CONTROL_CHARACTER.test(value)) {
+			return `Lane variable ${name} holds a control character other than a tab or a line break, and Metro takes text only.`;
+		}
 		if (SECRET_ENV_VALUE.test(value)) {
 			return `Lane variable ${name} holds a secret key or a URL with a password, and those never reach Metro.`;
 		}
@@ -435,24 +447,39 @@ async function startMetro(
 	env.RCT_METRO_PORT = String(input.port);
 	const log = openSync(input.logPath, 'a', 0o600);
 	try {
-		const child = spawnProcess(
-			expoBinary,
-			[
-				'start',
-				'--dev-client',
-				'--localhost',
-				'--port',
-				String(input.port),
-				'--max-workers',
-				String(input.maxWorkers ?? 2),
-			],
-			{
-				cwd: input.worktreePath,
-				detached: true,
-				stdio: ['ignore', log, log],
-				env,
-			}
-		);
+		let child: MetroChild;
+		try {
+			child = spawnProcess(
+				expoBinary,
+				[
+					'start',
+					'--dev-client',
+					'--localhost',
+					'--port',
+					String(input.port),
+					'--max-workers',
+					String(input.maxWorkers ?? 2),
+				],
+				{
+					cwd: input.worktreePath,
+					detached: true,
+					stdio: ['ignore', log, log],
+					env,
+				}
+			);
+		} catch (error) {
+			// Node refuses some spawns before it creates a process, and its
+			// message then quotes the environment value it refused. Only the
+			// code is kept, and not the error, so no value reaches a receipt.
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			throw new Error(
+				`Metro could not start: Node refused to spawn it${
+					typeof code === 'string' && SPAWN_ERROR_CODE.test(code)
+						? ` (${code})`
+						: ''
+				}.`
+			);
+		}
 		const startedAt = Date.now();
 		child.on('exit', (code, signal) => {
 			if (child.pid)
