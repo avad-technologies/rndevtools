@@ -2097,7 +2097,7 @@ describe('agent command router', () => {
 			// The lane service refuses a restart for a lane whose app.json named
 			// no ios.bundleIdentifier when it started: it has nothing to
 			// terminate the app by.
-			const afterward = `then \`rndevtools lane --operation launch --lane-id ${BUILD_LANE_ID}\`: the build opens the app against port 8081, since Expo refuses --port with --no-bundler. Lane ${BUILD_LANE_ID} cannot restart the app, as the worktree's app.json declared no ios.bundleIdentifier when the lane started, so quit the app before that launch with \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data; the launch then opens it with lane ${BUILD_LANE_ID}'s Metro on port 8107. Or declare ios.bundleIdentifier in app.json and replace the lane with \`rndevtools lane --operation down --lane-id ${BUILD_LANE_ID}\` and \`rndevtools lane --operation up --worktree /Users/dev/app\`, whose first launch restarts the app, or ask the user to quit the app before that launch`;
+			const afterward = `then \`rndevtools lane --operation launch --lane-id ${BUILD_LANE_ID}\`: the build opens the app against port 8081, since Expo refuses --port with --no-bundler. Lane ${BUILD_LANE_ID} cannot restart the app, as neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started, so quit the app before that launch with \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data; the launch then opens it with lane ${BUILD_LANE_ID}'s Metro on port 8107. Or set lane.ios in .rndevtools.json, or ios.bundleIdentifier in app.json, and replace the lane with \`rndevtools lane --operation down --lane-id ${BUILD_LANE_ID}\` and \`rndevtools lane --operation up --worktree /Users/dev/app\`, whose first launch restarts the app, or ask the user to quit the app before that launch`;
 			const build = `npx expo run:ios --device ${UDID} --no-bundler`;
 			const { dependencies } = fixture();
 			const { port } = simulatorWithApps([]);
@@ -2152,7 +2152,7 @@ describe('agent command router', () => {
 				// A lane reads its scheme from app.json only when it starts, and
 				// one with none opens its dev client only through a full URL.
 				const url = `'${scheme}://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8107&disableOnboarding=1&disableAutoLaunch=1'`;
-				const afterward = `then \`rndevtools lane --operation launch --lane-id ${BUILD_LANE_ID} --url ${url} --restart\`: the build opens the app against port 8081, since Expo refuses --port with --no-bundler, and the restart reopens it with lane ${BUILD_LANE_ID}'s Metro on port 8107. Lane ${BUILD_LANE_ID} has no URL scheme, as the worktree's app.json gave none when the lane started, so that launch names its dev client's full URL${placeholder}`;
+				const afterward = `then \`rndevtools lane --operation launch --lane-id ${BUILD_LANE_ID} --url ${url} --restart\`: the build opens the app against port 8081, since Expo refuses --port with --no-bundler, and the restart reopens it with lane ${BUILD_LANE_ID}'s Metro on port 8107. Lane ${BUILD_LANE_ID} has no URL scheme, as neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so that launch names its dev client's full URL${placeholder}`;
 				const build = `npx expo run:ios --device ${UDID} --no-bundler`;
 				const { dependencies } = fixture();
 				const { port } = simulatorWithApps([]);
@@ -4654,10 +4654,10 @@ describe('agent command router', () => {
 
 		it('sends a lane with no URL scheme to a launch with a full URL, which lane up cannot take', async () => {
 			const { scheme: _scheme, ...bare } = lane;
-			const error = `Lane ${lane.id} has no URL scheme: the worktree's app.json gave none when the lane started, so its dev client has no launch URL. Open it with \`${launchAgain} --url <full launch URL>\`; the up operation takes no URL.`;
+			const error = `Lane ${lane.id} has no URL scheme: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so its dev client has no launch URL. Open it with \`${launchAgain} --url <full launch URL>\`; the up operation takes no URL.`;
 			const url =
 				"'<scheme>://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8100&disableOnboarding=1&disableAutoLaunch=1'";
-			const recovery = `Lane ${lane.id} has no URL scheme for its dev client: the worktree's app.json gave none when the lane started, and a lane keeps what it started with. Only a launch with a full URL opens it: \`${launchAgain} --url ${url}\`, with <scheme> the URL scheme the app registers. Or declare a scheme in app.json and replace the lane: \`rndevtools lane --operation down --lane-id ${lane.id}\`, then \`${upAgain}\`. ${log}`;
+			const recovery = `Lane ${lane.id} has no URL scheme for its dev client: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, and a lane keeps what it started with. Only a launch with a full URL opens it: \`${launchAgain} --url ${url}\`, with <scheme> the URL scheme the app registers. Or set lane.ios in .rndevtools.json, or a scheme in app.json, and replace the lane: \`rndevtools lane --operation down --lane-id ${lane.id}\`, then \`${upAgain}\`. ${log}`;
 			const up = await failure(
 				{ completed: false, error, lane: bare },
 				upCommand

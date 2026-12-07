@@ -469,8 +469,8 @@ async function readProjectMetroEnv(
 			"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames."
 		);
 	}
-	// An editor may save the file with a byte order mark, which would
-	// otherwise become part of the first name, as Expo's own loader does not.
+	// An editor may save the file with a byte order mark. Expo's own loader
+	// reads past it; parseEnv would take it into the first name.
 	const parsed = parseEnv(file.text.replace(/^\uFEFF/, ''));
 	const entries = envNames.map((name) => [name, parsed[name] ?? ''] as const);
 	const missing = entries

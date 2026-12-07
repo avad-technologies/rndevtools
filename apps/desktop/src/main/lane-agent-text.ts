@@ -87,15 +87,15 @@ export function laneRetryRecovery(
 	const log = `\`rndevtools lane --operation log --lane-id ${lane.id}\` shows Metro's output.`;
 	const run = interrupted ? 'Run' : 'Once the cause is fixed, run';
 	if (opens && asked.url === undefined && !lane.scheme) {
-		// A lane reads its scheme from app.json only when it starts, so one
-		// with none never opens its dev client without a URL, however it is
-		// retried, and lane up takes no URL.
+		// A lane reads its scheme from .rndevtools.json lane.ios or app.json
+		// only when it starts, so one with none never opens its dev client
+		// without a URL, however it is retried, and lane up takes no URL.
 		const url = shellWord(laneDevClientLaunchUrl('<scheme>', lane.port));
 		const first =
 			lane.metro === 'stopped' || backendFailed
 				? `, once \`${upBare} --launch=false\` has started ${backendFailed ? 'its backend' : 'Metro'} again`
 				: '';
-		return `Lane ${lane.id} has no URL scheme for its dev client: the worktree's app.json gave none when the lane started, and a lane keeps what it started with. Only a launch with a full URL opens it${first}: \`${launch} --url ${url}${restart}\`, with <scheme> the URL scheme the app registers. Or declare a scheme in app.json and replace the lane: \`rndevtools lane --operation down --lane-id ${lane.id}\`, then \`${upBare}\`. ${log}`;
+		return `Lane ${lane.id} has no URL scheme for its dev client: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, and a lane keeps what it started with. Only a launch with a full URL opens it${first}: \`${launch} --url ${url}${restart}\`, with <scheme> the URL scheme the app registers. Or set lane.ios in .rndevtools.json, or a scheme in app.json, and replace the lane: \`rndevtools lane --operation down --lane-id ${lane.id}\`, then \`${upBare}\`. ${log}`;
 	}
 	if (asked.operation === 'up') {
 		return `The lane keeps its Simulator and port ${lane.port}. ${run} \`${up}\` to ${opens ? 'launch' : 'start'} it again; it starts Metro again first if Metro exited. ${log}`;

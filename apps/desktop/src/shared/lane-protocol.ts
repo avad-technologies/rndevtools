@@ -111,6 +111,8 @@ const laneAgentKindSchema = z.enum(['claude', 'codex', 'other']);
  * it when it can and never fails the lane over it; `required` fails the start
  * before Metro spawns when the backend cannot serve the lane; `off` leaves
  * the backend alone. A start that names none gets its environment's default.
+ * Unless it is `off`, a start is refused when the app's lane.envNames lists a
+ * variable the backend sets on a worktree it manages (lane-metro.ts).
  */
 const laneBackendPolicySchema = z.enum(['auto', 'off', 'required']);
 export type LaneBackendPolicy = z.infer<typeof laneBackendPolicySchema>;
@@ -313,8 +315,8 @@ export const laneOperationSchema = z.discriminatedUnion('kind', [
 		 * lets it; this asks for it, so a terminate that fails fails the
 		 * launch, and asks for it when the start resumes a lane whose dev
 		 * client has opened before. It needs the bundle identifier the
-		 * worktree's app.json declared when the lane started, and a start that
-		 * does not launch ignores it.
+		 * worktree's .rndevtools.json lane.ios or app.json declared when the
+		 * lane started, and a start that does not launch ignores it.
 		 */
 		restart: z.boolean().optional(),
 		/**

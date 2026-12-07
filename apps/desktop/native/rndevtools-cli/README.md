@@ -489,10 +489,11 @@ rndevtools lane --operation down --worktree "$PWD"
 
 An operation is always the `--operation` flag; the CLI rejects one written as
 a positional word. `up` requires `--worktree`, and takes no `--url`: a lane
-reads the worktree's scheme (`expo.scheme`) and bundle identifier from its
-static `app.json` when it starts, and one started without a scheme opens its
-dev client only through `launch --url` with a full launch URL, which the
-error's `recovery` gives. Without `--udid` the desktop picks a free iPhone
+reads the worktree's scheme and bundle identifier when it starts, from
+`lane.ios` in the app directory's `.rndevtools.json`, or else from its static
+`app.json` (`expo.scheme`, `expo.ios.bundleIdentifier`), and one started
+without a scheme opens its dev client only through `launch --url` with a full
+launch URL, which the error's `recovery` gives. Without `--udid` the desktop picks a free iPhone
 (nobody's lane, nobody's claim), booted ones first; when none is free it parks
 a device request for the user and `lane --operation ls` reports how it was
 settled. A request fulfilled with a lane whose launch then failed says so in
@@ -517,8 +518,9 @@ opens, so the app starts fresh with only this lane's Metro, and a terminate
 that fails fails the launch. A lane does that without the flag on its first
 dev-client launch, from whichever of `up` and `launch` opens the dev client
 first (a lane started with `--launch=false` included), as far as it can: it
-names the app by the `ios.bundleIdentifier` the worktree's `app.json`
-declared when the lane started, and when there is none, or the Simulator
+names the app by the bundle identifier the worktree declared when the lane
+started (`.rndevtools.json` `lane.ios`, else `app.json`
+`ios.bundleIdentifier`), and when there is none, or the Simulator
 cannot terminate the app, the launch goes ahead and the receipt's `warnings`
 say so; a launch held back until the lane's local backend is ready opens
 after `up` has returned, and only the lane's log (`lane --operation log`) says
@@ -538,8 +540,8 @@ target on whatever Metro later takes the old port.
 A `lane --operation up` or `launch` result may carry `warnings`, at most 4
 strings of at most 4 KiB, each saying what the lane's first dev-client launch
 could not do of what it does unasked: terminate a copy of the app already
-running, or name the app at all when `app.json` declares no
-`ios.bundleIdentifier`. The launch went ahead, and the lane's log says the
+running, or name the app at all when the worktree declares no bundle
+identifier in either file. The launch went ahead, and the lane's log says the
 same. A launch held back for the local backend, which opens after its `up`
 has returned, leaves that note in the log alone. (A Simulator job, wherever
 one is returned, may carry `warnings` of its own: at most 8 redacted
@@ -568,12 +570,13 @@ lane's Metro is ready (reserve the lane with `up --launch=false` first):
 `rndevtools lane --operation launch --lane-id <laneId> --restart`. The build
 names no port, because Expo CLI refuses `--port` with `--no-bundler`, and it
 opens the app it installs against port 8081; the restart reopens the app with
-the lane's Metro. A lane started without an `ios.bundleIdentifier` in
-`app.json` refuses `--restart`, so for it the plan gives the launch without
+the lane's Metro. A lane started without a bundle identifier
+(`.rndevtools.json` `lane.ios`, else `app.json` `ios.bundleIdentifier`)
+refuses `--restart`, so for it the plan gives the launch without
 the flag and says how to quit the app before it: shut the Simulator down
 with `rndevtools simulator --operation shutdown --udid <UDID>` and boot it
 again with `--operation boot`, which keep the lane, its Metro and the
-Simulator's data; or declare `ios.bundleIdentifier` and replace the lane,
+Simulator's data; or declare a bundle identifier and replace the lane,
 whose first dev-client launch restarts the app; or ask the user to quit it.
 For a lane started without a scheme, the launch carries `--url` with the dev
 client's full launch URL, built from the scheme the plan reads from the
@@ -583,11 +586,15 @@ in when that config names no URL scheme.
 `lane --operation up --backend auto|off|required` decides the worktree's local
 Supabase. `auto`, the default for the `development` environment, starts the
 worktree's own stack when RN Devtools manages its Supabase project and hands
-Metro the stack's URL and publishable key, and never fails the lane; `required`
-fails the lane when the stack cannot start; `off` skips it. Without the flag
-the desktop applies the environment's default. The receipt's `lane.backend`
-reports `ready`, `starting` (the app launches once the stack is ready),
-`skipped`, `shadowed`, `refused`, or `failed`, with the reason. A `starting`
+Metro the stack's URL and publishable key, and never fails the lane over the
+stack; `required` fails the lane when the stack cannot start; `off` skips it.
+Without the flag the desktop applies the environment's default. Unless the
+policy is `off`, a lane on a worktree whose Supabase RN Devtools manages is
+refused when `.rndevtools.json` `lane.envNames` lists a variable the stack
+sets: remove the name from `lane.envNames` and from the app's `.env` files,
+or start the lane with `--backend off`. The receipt's `lane.backend` reports
+`ready`, `starting` (the app launches once the stack is ready), `skipped`,
+`shadowed`, `refused`, or `failed`, with the reason. A `starting`
 backend usually carries a `jobId` (follow it with `wait --condition job`); one
 queued behind RN Devtools' own automatic start has none, and `lane --operation up` again,
 which is idempotent, picks it up a few seconds later.

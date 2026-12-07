@@ -299,17 +299,17 @@ function quitBySimulatorRestart(lane: Pick<Lane, 'simulatorUdid'>): string {
 
 /**
  * A restart terminates the app by its bundle identifier, which a lane reads
- * from the worktree's app.json only when it starts; without it nothing names
- * the app. A lane that started without one keeps having none, but its app
- * still quits with its Simulator.
+ * from the worktree's .rndevtools.json lane.ios or app.json only when it
+ * starts; without it nothing names the app. A lane that started without one
+ * keeps having none, but its app still quits with its Simulator.
  */
 function restartWithoutBundleIdentifier(
 	lane?: Pick<Lane, 'id' | 'simulatorUdid'>
 ): Error {
 	return new Error(
 		lane
-			? `A restart terminates the app by its bundle identifier, and lane ${lane.id} has none: the worktree's app.json declared no ios.bundleIdentifier when the lane started. To start the app fresh anyway, run ${quitBySimulatorRestart(lane)}, and then this without restart. Or declare it, then replace the lane with \`rndevtools lane --operation down --lane-id ${lane.id}\` and ${LANE_UP}: a new lane's first dev-client launch restarts the app. Or ask the user to quit the app, and run this without restart.`
-			: "A restart terminates the app by its bundle identifier, and the worktree's app.json declares no ios.bundleIdentifier. Declare it there, or run this without restart."
+			? `A restart terminates the app by its bundle identifier, and lane ${lane.id} has none: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started. To start the app fresh anyway, run ${quitBySimulatorRestart(lane)}, and then this without restart. Or set one, then replace the lane with \`rndevtools lane --operation down --lane-id ${lane.id}\` and ${LANE_UP}: a new lane's first dev-client launch restarts the app. Or ask the user to quit the app, and run this without restart.`
+			: "A restart terminates the app by its bundle identifier, and neither the worktree's .rndevtools.json lane.ios nor its app.json names a bundle identifier. Set lane.ios in .rndevtools.json or ios.bundleIdentifier in app.json, or run this without restart."
 	);
 }
 
@@ -356,11 +356,11 @@ export type LaneStartOutcome =
 
 /**
  * What the lane's first dev-client launch says when it had no app to
- * terminate: a lane reads its bundle identifier from app.json only when it
- * starts.
+ * terminate: a lane reads its bundle identifier from .rndevtools.json
+ * lane.ios or app.json only when it starts.
  */
 function firstLaunchUnnamed(lane: Pick<Lane, 'simulatorUdid'>): string {
-	return `The lane's first launch did not restart the app: the worktree's app.json declared no ios.bundleIdentifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run ${quitBySimulatorRestart(lane)}, and launch the lane again; or declare ios.bundleIdentifier in app.json and replace the lane; or ask the user to quit the app.`;
+	return `The lane's first launch did not restart the app: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run ${quitBySimulatorRestart(lane)}, and launch the lane again; or set lane.ios in .rndevtools.json, or ios.bundleIdentifier in app.json, and replace the lane; or ask the user to quit the app.`;
 }
 
 /**
@@ -534,8 +534,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  * attach restarts Metro with them and launches. `auto` never fails a lane
  * over its backend. `required` fails the start before Metro spawns when the
  * backend cannot serve the lane, and stops the lane's Metro when a late
- * attach fails. What the lane knows about its backend lives in memory and on
- * the wire only.
+ * attach fails. Either refuses an app whose lane.envNames lists a name the
+ * backend sets (#backendEnvNames), as one name cannot have two owners. What
+ * the lane knows about its backend lives in memory and on the wire only.
  */
 export class LaneService {
 	readonly #store: LaneStore;
@@ -1484,7 +1485,7 @@ export class LaneService {
 	/**
 	 * Refuses a new lane for `appDirectory` over what no Simulator changes,
 	 * before one is picked, a device request parked, or a clone made: a
-	 * restart its app.json cannot name the app for (a new lane's first launch
+	 * restart its lane config cannot name the app for (a new lane's first launch
 	 * restarts the app anyway, but one asked to must be able to), a SimSlim
 	 * profile this build cannot apply, a backend this lane cannot have, and a
 	 * desktop environment no Metro starts with. A typo fails at once instead
@@ -2352,7 +2353,7 @@ export class LaneService {
 			// A lane reads its scheme only when it starts, so declaring one now
 			// gives this lane none: only a launch with a URL of its own opens it.
 			throw new Error(
-				`Lane ${laneId} has no URL scheme: the worktree's app.json gave none when the lane started, so its dev client has no launch URL. Open it with \`rndevtools lane --operation launch --lane-id ${laneId} --url <full launch URL>\`; the up operation takes no URL.`
+				`Lane ${laneId} has no URL scheme: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so its dev client has no launch URL. Open it with \`rndevtools lane --operation launch --lane-id ${laneId} --url <full launch URL>\`; the up operation takes no URL.`
 			);
 		}
 		// A URL that opens the dev client against this lane's Metro, as a lane
@@ -2500,7 +2501,7 @@ export class LaneService {
 	 * dev client or URL that opens next starts fresh against this lane's Metro
 	 * alone. An app that is not running counts as terminated (the Simulator
 	 * service says so), and the wait follows the launch's signal, cancelling
-	 * the job when it fires. A lane whose app.json named no bundle identifier
+	 * the job when it fires. A lane whose lane config named no bundle identifier
 	 * has nothing to name; an explicit restart was refused before it got here.
 	 *
 	 * A terminate someone `asked` for that fails, rejected or not, stops the

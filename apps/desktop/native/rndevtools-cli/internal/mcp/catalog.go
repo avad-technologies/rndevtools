@@ -92,9 +92,9 @@ var toolMeta = map[protocol.Command]meta{
 			"absolute worktree path; udid is optional (omit it and RN Devtools picks a free iPhone, booted first; " +
 			"when none is free the result has completed=true, no lane, and a deviceRequest for the user to settle in the app: poll " +
 			"ls until it is fulfilled with a laneId, or dismissed; its message says if the launch failed, and how to retry). It boots the device, starts Metro, and opens the dev client; if it is " +
-			"not installed, call the native tool (operation plan) before building, as the error says. " +
+			"not installed, call the native tool (operation plan) before building. " +
 			"up again for the same worktree returns its lane and relaunches. " +
-			"A lane's first dev-client launch restarts the app (only with ios.bundleIdentifier in app.json; the result's " +
+			"A lane's first dev-client launch restarts the app (only with a bundle identifier from lane.ios or app.json; the result's " +
 			"warnings say when it could not, or, for a launch held back for the local backend, only the lane's log); " +
 			"pass restart to up or launch when another lane or a person started it. " +
 			"A failed launch names the lane and the command that retries it. " +
@@ -187,7 +187,7 @@ var toolMeta = map[protocol.Command]meta{
 			"client is missing, and before running expo run:ios yourself. operation \"install\" puts a cached " +
 			"build on the Simulator (udid), refreshing an older copy of the same bundle. Reserve a lane first when asked (lane with operation up and launch=false). " +
 			"The build command names no port, because Expo CLI refuses --port with --no-bundler, and the build opens the app against port 8081: " +
-			"after it, call lane with operation launch, the lane-id, and restart, so the app starts with the lane's Metro; the recommendation leaves restart out for a lane started without an ios.bundleIdentifier in app.json, which cannot restart the app, " +
+			"after it, call lane with operation launch, the lane-id, and restart, so the app starts with the lane's Metro; the recommendation leaves restart out for a lane started without a bundle identifier (.rndevtools.json lane.ios or app.json ios.bundleIdentifier), which cannot restart the app, " +
 			"and gives a url for a lane started without a URL scheme. worktree is the absolute app directory; configuration Debug (default) " +
 			"or Release. A first native build takes 5-15 minutes; tell the user it is running rather than waiting " +
 			"silently, and do not restart it. If the user asked you not to build, report the command instead.",

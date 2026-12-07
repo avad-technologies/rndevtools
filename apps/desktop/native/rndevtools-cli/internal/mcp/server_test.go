@@ -396,9 +396,9 @@ func TestLaneToolTakesRestartAndTheInstructionsSayWhen(t *testing.T) {
 		}
 	}
 	// A lane's first dev-client launch restarts the app by itself, as far as
-	// app.json names the app and the Simulator lets it.
+	// the worktree names the app and the Simulator lets it.
 	for _, phrase := range []string{
-		"first dev-client launch restarts the app (only with ios.bundleIdentifier in app.json; the result's warnings say when it could not, " + heldBack + ")",
+		"first dev-client launch restarts the app (only with a bundle identifier from lane.ios or app.json; the result's warnings say when it could not, " + heldBack + ")",
 		"pass restart to up or launch", "names the lane and the command that retries it", "(lane-id, url, restart)",
 		// A parked lane up completes: the desktop parks the start as a
 		// receipt with a deviceRequest and no lane.
@@ -858,7 +858,7 @@ func TestNativeToolGivesTheBuildWithoutAPort(t *testing.T) {
 		}
 		for _, phrase := range []string{
 			"names no port", "Expo CLI refuses --port with --no-bundler", "lane with operation launch, the lane-id, and restart",
-			"leaves restart out for a lane started without an ios.bundleIdentifier", "a url for a lane started without a URL scheme",
+			"leaves restart out for a lane started without a bundle identifier", "a url for a lane started without a URL scheme",
 		} {
 			if !strings.Contains(tool.Description, phrase) {
 				t.Fatalf("native description lacks %q: %s", phrase, tool.Description)

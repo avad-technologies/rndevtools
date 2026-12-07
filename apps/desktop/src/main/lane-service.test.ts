@@ -6073,7 +6073,7 @@ describe('LaneService', () => {
 				[
 					'a restart cannot name the app',
 					{ launch: true, restart: true },
-					"A restart terminates the app by its bundle identifier, and the worktree's app.json declares no ios.bundleIdentifier. Declare it there, or run this without restart.",
+					"A restart terminates the app by its bundle identifier, and neither the worktree's .rndevtools.json lane.ios nor its app.json names a bundle identifier. Set lane.ios in .rndevtools.json or ios.bundleIdentifier in app.json, or run this without restart.",
 				],
 				[
 					'the SimSlim profile is unknown',
@@ -6098,7 +6098,7 @@ describe('LaneService', () => {
 				['RNDEVTOOLS_CHILD_ENV_STRIP is malformed now', MALFORMED_STRIP],
 				[
 					'the app.json lost the bundle identifier a restart needs',
-					"A restart terminates the app by its bundle identifier, and the worktree's app.json declares no ios.bundleIdentifier. Declare it there, or run this without restart.",
+					"A restart terminates the app by its bundle identifier, and neither the worktree's .rndevtools.json lane.ios nor its app.json names a bundle identifier. Set lane.ios in .rndevtools.json or ios.bundleIdentifier in app.json, or run this without restart.",
 				],
 			] as const)(
 				'settles no request with a clone when %s, and clones nothing',
@@ -6457,7 +6457,7 @@ describe('LaneService', () => {
 			const laneId = receipt.lane?.id as string;
 			expect(laneId).toBeDefined();
 			expect(receipt.error).toBe(
-				`Lane ${laneId} has no URL scheme: the worktree's app.json gave none when the lane started, so its dev client has no launch URL. Open it with \`rndevtools lane --operation launch --lane-id ${laneId} --url <full launch URL>\`; the up operation takes no URL.`
+				`Lane ${laneId} has no URL scheme: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so its dev client has no launch URL. Open it with \`rndevtools lane --operation launch --lane-id ${laneId} --url <full launch URL>\`; the up operation takes no URL.`
 			);
 			// A full launch URL opens it.
 			const opened = await service.runOperation({
@@ -6577,7 +6577,7 @@ describe('LaneService', () => {
 				expect(opened.kinds).toEqual(['url.open']);
 				expect(opened.receipt.warnings).toEqual([
 					expect.stringMatching(
-						/^The lane's first launch did not restart the app: the worktree's app\.json declared no ios\.bundleIdentifier/
+						/^The lane's first launch did not restart the app: neither the worktree's \.rndevtools\.json lane\.ios nor its app\.json named a bundle identifier/
 					),
 				]);
 				expect(metro.notes.map(({ note }) => note)).toEqual(
@@ -6983,7 +6983,7 @@ describe('LaneService', () => {
 
 		it('says on the receipt when a first launch had no bundle identifier to restart the app by', async () => {
 			worktrees.identity = { scheme: 'exampleapp' };
-			const note = `The lane's first launch did not restart the app: the worktree's app.json declared no ios.bundleIdentifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data, and launch the lane again; or declare ios.bundleIdentifier in app.json and replace the lane; or ask the user to quit the app.`;
+			const note = `The lane's first launch did not restart the app: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data, and launch the lane again; or set lane.ios in .rndevtools.json, or ios.bundleIdentifier in app.json, and replace the lane; or ask the user to quit the app.`;
 			const started = await start();
 			expect(started.completed).toBe(true);
 			expect(kinds()).toEqual(['device.boot', 'url.open']);
@@ -7101,7 +7101,7 @@ describe('LaneService', () => {
 			const refused = await start({ restart: true });
 			expect(refused.completed).toBe(false);
 			expect(refused.error).toBe(
-				"A restart terminates the app by its bundle identifier, and the worktree's app.json declares no ios.bundleIdentifier. Declare it there, or run this without restart."
+				"A restart terminates the app by its bundle identifier, and neither the worktree's .rndevtools.json lane.ios nor its app.json names a bundle identifier. Set lane.ios in .rndevtools.json or ios.bundleIdentifier in app.json, or run this without restart."
 			);
 			expect(simulator.actions).toEqual([]);
 			expect(metro.started).toEqual([]);
@@ -7126,7 +7126,7 @@ describe('LaneService', () => {
 			]) {
 				expect(refusedAgain.completed).toBe(false);
 				expect(refusedAgain.error).toBe(
-					`A restart terminates the app by its bundle identifier, and lane ${laneId} has none: the worktree's app.json declared no ios.bundleIdentifier when the lane started. To start the app fresh anyway, run \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data, and then this without restart. Or declare it, then replace the lane with \`rndevtools lane --operation down --lane-id ${laneId}\` and \`rndevtools lane --operation up --worktree <app directory>\`: a new lane's first dev-client launch restarts the app. Or ask the user to quit the app, and run this without restart.`
+					`A restart terminates the app by its bundle identifier, and lane ${laneId} has none: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started. To start the app fresh anyway, run \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data, and then this without restart. Or set one, then replace the lane with \`rndevtools lane --operation down --lane-id ${laneId}\` and \`rndevtools lane --operation up --worktree <app directory>\`: a new lane's first dev-client launch restarts the app. Or ask the user to quit the app, and run this without restart.`
 				);
 				// Not a failed launch: retrying it as one would fail again.
 				expect(refusedAgain.lane).toBeUndefined();
