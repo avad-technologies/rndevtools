@@ -4671,6 +4671,11 @@ describe('LaneService', () => {
 						[URL_NAME]: 'https://example.supabase.co',
 					});
 					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					// That Metro has no backend values: the next lane up keeps it.
+					backends.answers.push(yielded([URL_NAME]));
+					await up({ worktreePath: app, launch: false });
+					expect(spawnedEnv).toHaveLength(2);
+					expect(metro.stopped).toHaveLength(1);
 				});
 
 				it("says why a lane up could not restart Metro without the backend's values, and keeps that Metro", async () => {
@@ -4850,11 +4855,41 @@ describe('LaneService', () => {
 						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
 					);
 					expect(simulator.actions).toEqual([]);
-					// The lane keeps its auto backend: a plain lane up completes.
+					// The lane keeps its auto backend: a plain lane up completes, and
+					// keeps the Metro that never had the backend's values.
 					backends.answers.push(yielded([URL_NAME]));
 					expect(
 						(await up({ worktreePath: app, launch: false })).completed
 					).toBe(true);
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("leaves a restored lane whose Metro never had the backend's values as it was", async () => {
+					await declare(
+						[URL_NAME],
+						[`${URL_NAME}=https://example.supabase.co`]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					backends.answers.push(yielded([URL_NAME]));
+					await restart();
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+						})
+					);
+					expect(lanes.getState().lanes[0]?.backend).not.toHaveProperty(
+						'metro'
+					);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
 				});
 
 				it('refuses a lane.ios bundle identifier a lane record would refuse, before the Simulator boots', async () => {
