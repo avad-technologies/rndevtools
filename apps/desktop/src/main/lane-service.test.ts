@@ -57,9 +57,10 @@ import {
 	type LaneSlimmingPort,
 } from './lane-service';
 import { LaneStore } from './lane-store';
-import type {
-	DiscoveredWorktree,
-	WorktreeInspectorPort,
+import {
+	type DiscoveredWorktree,
+	readExpoIdentity,
+	type WorktreeInspectorPort,
 } from './lane-worktree';
 import { SimulatorCommandError } from './simulator-command-runner';
 import type { SimulatorMutationLease } from './simulator-mutation-coordinator';
@@ -435,7 +436,8 @@ class FakeWorktrees implements WorktreeInspectorPort {
 			paths.map((checkout) => [checkout, dirty.get(checkout) ?? false])
 		);
 	};
-	readExpoIdentity = async () => this.identity;
+	readExpoIdentity: WorktreeInspectorPort['readExpoIdentity'] = async () =>
+		this.identity;
 }
 
 /** Why no Metro can start while RNDEVTOOLS_CHILD_ENV_STRIP is malformed. */
@@ -4368,6 +4370,31 @@ describe('LaneService', () => {
 						[URL_NAME]: 'https://example.supabase.co',
 						[KEY_NAME]: 'sb_publishable_hosted_example',
 					});
+				});
+
+				it('refuses a lane.ios bundle identifier a lane record would refuse, before the Simulator boots', async () => {
+					worktrees.readExpoIdentity = readExpoIdentity;
+					await writeFile(
+						path.join(app, '.rndevtools.json'),
+						JSON.stringify({
+							lane: {
+								ios: { scheme: 'exampleapp', bundleIdentifier: '-example.app' },
+							},
+						})
+					);
+					const refused = await up({
+						worktreePath: app,
+						backend: 'off',
+						launch: false,
+					});
+					expect(refused).toMatchObject({
+						completed: false,
+						error:
+							'Invalid .rndevtools.json. Check lane.envNames and the lane.ios scheme and bundle identifier.',
+					});
+					expect(simulator.actions).toEqual([]);
+					expect(spawnedEnv).toEqual([]);
+					expect(lanes.getState().lanes).toEqual([]);
 				});
 
 				it('gives a required backend’s values to an app that leaves its names out of lane.envNames', async () => {

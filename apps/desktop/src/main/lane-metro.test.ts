@@ -1,5 +1,6 @@
 import {
 	type ChildProcess,
+	execFileSync,
 	type SpawnOptions,
 	spawn,
 } from 'node:child_process';
@@ -254,6 +255,134 @@ describe('Metro launch', () => {
 			'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.'
 		);
 		expect(spawned).toHaveLength(0);
+	});
+
+	/** Both ways a start reads .env.local: the preflight and the spawn. */
+	async function bothRefusals(
+		metro: ReturnType<typeof supervisor>['metro']
+	): Promise<Array<string | undefined>> {
+		const messages: Array<string | undefined> = [];
+		for (const attempt of [
+			metro.checkStart({ worktreePath: root }),
+			launch(metro),
+		]) {
+			messages.push(
+				await attempt.then(
+					() => undefined,
+					(caught: unknown) => (caught as Error).message
+				)
+			);
+		}
+		return messages;
+	}
+
+	it.each([
+		'a symlink out of the worktree',
+		'a FIFO',
+		'a directory',
+		'over 256 KiB',
+	] as const)(
+		'refuses a .env.local that is %s, before spawning and without its values',
+		async (kind) => {
+			await declareProjectEnv(['EXAMPLE_VARIANT']);
+			const dotenv = path.join(root, '.env.local');
+			const line = 'EXAMPLE_VARIANT=outside-value-0123456789\n';
+			const outside = await mkdtemp(
+				path.join(os.tmpdir(), 'rndevtools-outside-')
+			);
+			try {
+				if (kind === 'a symlink out of the worktree') {
+					await writeFile(path.join(outside, 'secrets.env'), line);
+					await symlink(path.join(outside, 'secrets.env'), dotenv);
+				} else if (kind === 'a FIFO') {
+					execFileSync('/usr/bin/mkfifo', [dotenv]);
+				} else if (kind === 'a directory') {
+					await mkdir(dotenv);
+				} else {
+					await writeFile(dotenv, `${line}#${'x'.repeat(256 * 1024)}\n`);
+				}
+				const { metro, spawned } = supervisor({ PATH: nodeBin });
+				expect(await bothRefusals(metro)).toEqual([
+					'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.',
+					'The app worktree’s .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.',
+				]);
+				expect(spawned).toEqual([]);
+			} finally {
+				await rm(outside, { recursive: true, force: true });
+			}
+		}
+	);
+
+	it('reads a .env.local of exactly 256 KiB', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		const line = 'EXAMPLE_VARIANT=development\n#';
+		await writeFile(
+			path.join(root, '.env.local'),
+			`${line}${'x'.repeat(256 * 1024 - line.length)}`
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await launch(metro);
+		expect(spawned[0]?.options.env).toMatchObject({
+			EXAMPLE_VARIANT: 'development',
+		});
+	});
+
+	it.each([
+		['no line', 'EXAMPLE_OTHER=present\n'],
+		['an empty value', 'EXAMPLE_VARIANT=\n'],
+		['a quoted blank', 'EXAMPLE_VARIANT=""\n'],
+		['only whitespace', 'EXAMPLE_VARIANT="   "\n'],
+	])('counts a declared variable with %s as missing', async (_kind, text) => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		await writeFile(path.join(root, '.env.local'), text);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		expect(await bothRefusals(metro)).toEqual([
+			'App .env.local is missing lane variables: EXAMPLE_VARIANT. Set them there, or remove them from lane.envNames in .rndevtools.json.',
+			'App .env.local is missing lane variables: EXAMPLE_VARIANT. Set them there, or remove them from lane.envNames in .rndevtools.json.',
+		]);
+		expect(spawned).toEqual([]);
+	});
+
+	it.each([
+		[
+			'a Supabase secret key',
+			'sb_secret_example0123456789',
+			'Lane variable EXPO_PUBLIC_EXAMPLE holds a secret key or a URL with a password, and those never reach Metro.',
+		],
+		[
+			'a URL with a password',
+			'postgresql://postgres:example-password@127.0.0.1:54322/postgres',
+			'Lane variable EXPO_PUBLIC_EXAMPLE holds a secret key or a URL with a password, and those never reach Metro.',
+		],
+		[
+			'over 1,024 characters',
+			`example-long-value-${'x'.repeat(1_006)}`,
+			'Lane variable EXPO_PUBLIC_EXAMPLE must be a string of at most 1024 characters.',
+		],
+	])(
+		'refuses a declared value that is %s, naming only the variable',
+		async (_kind, value, message) => {
+			await declareProjectEnv(['EXPO_PUBLIC_EXAMPLE']);
+			await writeFile(
+				path.join(root, '.env.local'),
+				`EXPO_PUBLIC_EXAMPLE=${value}\n`
+			);
+			const { metro, spawned } = supervisor({ PATH: nodeBin });
+			expect(await bothRefusals(metro)).toEqual([message, message]);
+			expect(spawned).toEqual([]);
+		}
+	);
+
+	it('reads a value of exactly 1,024 characters', async () => {
+		await declareProjectEnv(['EXPO_PUBLIC_EXAMPLE']);
+		const value = 'v'.repeat(1_024);
+		await writeFile(
+			path.join(root, '.env.local'),
+			`EXPO_PUBLIC_EXAMPLE=${value}\n`
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await launch(metro);
+		expect(spawned[0]?.options.env?.EXPO_PUBLIC_EXAMPLE).toBe(value);
 	});
 
 	it('reads a .env.local an editor saved with a byte order mark', async () => {

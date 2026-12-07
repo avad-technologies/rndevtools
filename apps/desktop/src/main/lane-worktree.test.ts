@@ -1,4 +1,5 @@
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -228,6 +229,27 @@ describe('readExpoIdentity', () => {
 		]);
 	});
 
+	it('keeps app.json’s identity when the lane config only lists variable names', async () => {
+		await writeFile(
+			path.join(root, 'app.json'),
+			JSON.stringify({
+				expo: {
+					slug: 'example',
+					scheme: 'exampleapp',
+					ios: { bundleIdentifier: 'com.example.app' },
+				},
+			})
+		);
+		await writeFile(
+			path.join(root, '.rndevtools.json'),
+			JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } })
+		);
+		expect(await readExpoIdentity(root)).toEqual({
+			scheme: 'exampleapp',
+			bundleIdentifier: 'com.example.app',
+		});
+	});
+
 	it('reports an incomplete lane identity before falling back to the static app', async () => {
 		await writeFile(
 			path.join(root, '.rndevtools.json'),
@@ -337,6 +359,134 @@ describe('readWorktreeLaneConfig', () => {
 		await expect(readWorktreeLaneConfig(root)).rejects.toThrow(
 			'Read .rndevtools.json as a regular file of at most 16 KiB, not a symlink.'
 		);
+	});
+
+	it.each([
+		['a lowercase name', { lane: { envNames: ['example_variant'] } }],
+		[
+			'a name over 64 characters',
+			{ lane: { envNames: [`A${'B'.repeat(64)}`] } },
+		],
+		['an empty name list', { lane: { envNames: [] } }],
+		[
+			'33 names',
+			{
+				lane: {
+					envNames: Array.from(
+						{ length: 33 },
+						(_, index) => `EXAMPLE_${index}`
+					),
+				},
+			},
+		],
+		[
+			'an unknown root key',
+			{ $schema: 'https://example.com/schema.json', lane: {} },
+		],
+		[
+			'an unknown lane key',
+			{ lane: { envNames: ['EXAMPLE_VARIANT'], extra: 1 } },
+		],
+		[
+			'an unknown ios key',
+			{
+				lane: {
+					ios: {
+						scheme: 'exampleapp',
+						bundleIdentifier: 'com.example.app',
+						team: 'EXAMPLE',
+					},
+				},
+			},
+		],
+		[
+			'a scheme a lane cannot hold',
+			{
+				lane: {
+					ios: { scheme: 'example app', bundleIdentifier: 'com.example.app' },
+				},
+			},
+		],
+		['no lane', {}],
+	])('refuses a config with %s', async (_kind, config) => {
+		await writeFile(
+			path.join(root, '.rndevtools.json'),
+			JSON.stringify(config)
+		);
+		await expect(readWorktreeLaneConfig(root)).rejects.toThrow(
+			'Invalid .rndevtools.json. Check lane.envNames and the lane.ios scheme and bundle identifier.'
+		);
+	});
+
+	it('refuses a config that is not JSON, without quoting it', async () => {
+		await writeFile(
+			path.join(root, '.rndevtools.json'),
+			'{ "lane": { "envNames": ["EXAMPLE_VARIANT"], example-unquoted'
+		);
+		const error = await readWorktreeLaneConfig(root).then(
+			() => undefined,
+			(caught: unknown) => caught as Error
+		);
+		expect(error?.message).toBe(
+			'Invalid .rndevtools.json. Check lane.envNames and the lane.ios scheme and bundle identifier.'
+		);
+		expect(String(error?.stack)).not.toContain('example-unquoted');
+	});
+
+	it('takes 32 names and an empty lane', async () => {
+		const envNames = Array.from(
+			{ length: 32 },
+			(_, index) => `EXAMPLE_${index}`
+		);
+		await declare({ envNames });
+		expect((await readWorktreeLaneConfig(root)).envNames).toEqual(envNames);
+		await declare({});
+		expect(await readWorktreeLaneConfig(root)).toEqual({});
+	});
+
+	it.each([
+		'a symlink out of the worktree',
+		'a FIFO',
+		'a directory',
+		'over 16 KiB',
+	] as const)('refuses a .rndevtools.json that is %s', async (kind) => {
+		const config = path.join(root, '.rndevtools.json');
+		const text = JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } });
+		const outside = await mkdtemp(
+			path.join(os.tmpdir(), 'rndevtools-outside-')
+		);
+		try {
+			if (kind === 'a symlink out of the worktree') {
+				await writeFile(path.join(outside, 'lane.json'), text);
+				await symlink(path.join(outside, 'lane.json'), config);
+			} else if (kind === 'a FIFO') {
+				execFileSync('/usr/bin/mkfifo', [config]);
+			} else if (kind === 'a directory') {
+				await mkdir(config);
+			} else {
+				await writeFile(config, `${text}${' '.repeat(16 * 1024)}`);
+			}
+			await expect(readWorktreeLaneConfig(root)).rejects.toThrow(
+				'Read .rndevtools.json as a regular file of at most 16 KiB, not a symlink.'
+			);
+			// The identity reader refuses it too, instead of falling back.
+			await expect(readExpoIdentity(root)).rejects.toThrow(
+				'Read .rndevtools.json as a regular file of at most 16 KiB, not a symlink.'
+			);
+		} finally {
+			await rm(outside, { recursive: true, force: true });
+		}
+	});
+
+	it('reads a .rndevtools.json of exactly 16 KiB', async () => {
+		const text = JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } });
+		await writeFile(
+			path.join(root, '.rndevtools.json'),
+			`${text}${' '.repeat(16 * 1024 - text.length)}`
+		);
+		expect((await readWorktreeLaneConfig(root)).envNames).toEqual([
+			'EXAMPLE_VARIANT',
+		]);
 	});
 
 	it('reads a file an editor saved with a byte order mark', async () => {
