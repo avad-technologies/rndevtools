@@ -1639,6 +1639,9 @@ if (!app.requestSingleInstanceLock()) {
 					detachLane: (laneId) => {
 						supabaseService?.detachLane(laneId);
 					},
+					yieldLane: (laneId) => {
+						supabaseService?.yieldLane(laneId);
+					},
 					// Lanes default to no backend unless the feature is on and the
 					// Mac supports it; otherwise every development lane would ask.
 					defaultPolicy: (environmentId) => {

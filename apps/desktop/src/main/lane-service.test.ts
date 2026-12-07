@@ -74,6 +74,7 @@ import {
 	type LaneBackendEnsureInput,
 	type LaneBackendEnsureResult,
 	type LaneBackendLateAttach,
+	laneBackendYieldedSummary,
 } from './supabase/service-ports';
 
 const UDID = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE';
@@ -506,6 +507,8 @@ function starting(
 class FakeBackends implements LaneBackendPort {
 	readonly ensured: LaneBackendEnsureInput[] = [];
 	readonly detached: string[] = [];
+	/** Lanes the lane service yielded to their app (yieldLane). */
+	readonly yielded: string[] = [];
 	readonly answers: Array<
 		LaneBackendEnsureResult | Promise<LaneBackendEnsureResult>
 	> = [];
@@ -528,6 +531,9 @@ class FakeBackends implements LaneBackendPort {
 	detachLane = (laneId: string) => {
 		this.detached.push(laneId);
 		if (this.detachError) throw this.detachError;
+	};
+	yieldLane = (laneId: string) => {
+		this.yielded.push(laneId);
 	};
 	defaultPolicy = () => this.policy;
 	/** None unless a test says which names the backend may set. */
@@ -4325,6 +4331,33 @@ describe('LaneService', () => {
 				]);
 			});
 
+			it('reads the names from the app directory again at a late attach', async () => {
+				const { mobile } = await monorepoApp();
+				const config = path.join(mobile, '.rndevtools.json');
+				await writeFile(
+					config,
+					JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } })
+				);
+				const late = deferred<LaneBackendLateAttach>();
+				backends.answers.push(starting(late.promise));
+				const receipt = await up({ worktreePath: mobile, launch: false });
+				expect(receipt.backend?.status).toBe('starting');
+				await writeFile(
+					config,
+					JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT', URL_NAME] } })
+				);
+				late.resolve(ready());
+				await eventually(() =>
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					})
+				);
+				expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+					`lists ${URL_NAME}, which the local backend sets`
+				);
+			});
+
 			it('names them to the preflight of a lane up that resumes a stopped Metro', async () => {
 				const checked = recordPreflights();
 				backends.appEnvNames = () => [URL_NAME];
@@ -4593,6 +4626,215 @@ describe('LaneService', () => {
 					);
 					expect(spawnedEnv).toHaveLength(1);
 					expect(lanes.getState().lanes[0]?.lastLaunchedAt).toBeUndefined();
+				});
+
+				/** What the backend port answers once the app lists `names`. */
+				function yielded(names: string[]): LaneBackendEnsureResult {
+					return { summary: laneBackendYieldedSummary('auto', names) };
+				}
+
+				/** A lane the backend served, whose app then came to list URL_NAME. */
+				async function servedThenListed() {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					expect(spawnedEnv[0]).toMatchObject({
+						[URL_NAME]: API_URL,
+						[KEY_NAME]: PUBLISHABLE_KEY,
+					});
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					return started;
+				}
+
+				it("restarts a running lane's Metro without the backend's values at a lane up once its app lists one", async () => {
+					const started = await servedThenListed();
+					backends.answers.push(yielded([URL_NAME]));
+					const resumed = await up({ worktreePath: app, launch: false });
+					expect(resumed.completed).toBe(true);
+					expect(resumed.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'restarted',
+					});
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						EXAMPLE_VARIANT: 'development',
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+				});
+
+				it("says why a lane up could not restart Metro without the backend's values, and keeps that Metro", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					// The app lists the name, but its .env.local does not set it.
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						['EXAMPLE_VARIANT=development']
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					const resumed = await up({ worktreePath: app, launch: false });
+					const missing = `App .env.local is missing lane variables: ${URL_NAME}.`;
+					expect(resumed.completed).toBe(false);
+					expect(resumed.error).toContain(missing);
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'needs-restart',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						`Metro could not be restarted without the backend's values: ${missing}`
+					);
+				});
+
+				it("restarts Metro without the backend's values when a restart finds its app lists one", async () => {
+					const started = await servedThenListed();
+					backends.answers.push(yielded([URL_NAME]));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'restarted',
+					});
+				});
+
+				it("marks a restored Metro that still has the backend's values for a restart once its app lists one", async () => {
+					const started = await servedThenListed();
+					backends.answers.push(yielded([URL_NAME]));
+					await restart();
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'needs-restart',
+						})
+					);
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						"Its Metro still has the local backend's values."
+					);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+					expect(spawnedEnv).toHaveLength(1);
+					backends.answers.push(yielded([URL_NAME]));
+					const resumed = await up({ worktreePath: app, launch: false });
+					expect(resumed.backend).toMatchObject({
+						status: 'skipped',
+						metro: 'restarted',
+					});
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+				});
+
+				it("stops a required lane's Metro when a restart finds its app lists a name the backend sets", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					await lanes.restartMetro(started.lane?.id as string, 'operator');
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.metro).toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'The lane requires its local backend, so its Metro was stopped.'
+					);
+				});
+
+				it('tells the port to let go of a lane it yields to at a late attach', async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({ worktreePath: app });
+					await declare(
+						['EXAMPLE_VARIANT', KEY_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					late.resolve(ready());
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+						})
+					);
+					expect(backends.yielded).toEqual([receipt.lane?.id]);
+					expect(backends.detached).toEqual([]);
+				});
+
+				it('refuses a required lane up on a running lane whose app lists a name the backend sets, before the Simulator boots', async () => {
+					await declare(
+						[URL_NAME],
+						[`${URL_NAME}=https://example.supabase.co`]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					simulator.state = simulatorState([
+						{ udid: UDID, state: 'shutdown' },
+						{ udid: OTHER_UDID, state: 'booted' },
+					]);
+					simulator.actions.length = 0;
+					backends.appEnvNames = () => [URL_NAME, KEY_NAME];
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toBe(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
+					);
+					expect(simulator.actions).toEqual([]);
+					// The lane keeps its auto backend: a plain lane up completes.
+					backends.answers.push(yielded([URL_NAME]));
+					expect(
+						(await up({ worktreePath: app, launch: false })).completed
+					).toBe(true);
 				});
 
 				it('refuses a lane.ios bundle identifier a lane record would refuse, before the Simulator boots', async () => {

@@ -92,6 +92,14 @@ function attached(h: EngineHarness, stackId: string): string[] {
 	);
 }
 
+/** Turns local Supabase off, keeping its stacks, and on again: a boot. */
+async function offAndOn(h: EngineHarness): Promise<void> {
+	await h.engine.policyStore.setEnabled(false, h.clock.now);
+	h.engine.syncActivation();
+	await h.settle();
+	await h.enable();
+}
+
 describe('supabaseLaneEnv', () => {
 	it('maps public values only, and leaves out what is unknown', () => {
 		const lane = supabaseLaneEnv(
@@ -355,7 +363,9 @@ describe('ensureForLane', () => {
 					status: 'skipped',
 					reason: 'dotenv-shadowed',
 					reasonText:
-						".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets, so the lane keeps the app's value from .env.local and gets none from the backend. To use the local backend, remove it from lane.envNames and from the app's .env files.",
+						policy === 'auto'
+							? ".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets, so the lane keeps the app's value from .env.local and gets none from the backend. To use the local backend, remove it from lane.envNames and from the app's .env files."
+							: ".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets, so a required lane gets none of its values. To keep the app's value, start the lane with backend auto or off; to use the local backend, remove it from lane.envNames and from the app's .env files.",
 					appEnvNames: [],
 					warnings: ['dotenv-shadowed'],
 				},
@@ -418,6 +428,85 @@ describe('ensureForLane', () => {
 		expect(h.processCalls()).toBe(calls);
 		await h.settle();
 		expect(attached(h, stackId)).toEqual([]);
+	});
+
+	it('keeps a lane it yielded to off the attachments a boot restores', async () => {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_A, worktreePath: repo, backendPolicy: 'auto' }),
+		];
+		checked(await h.engine.ensureForLane(input(repo)));
+		await h.settle();
+		checked(
+			await h.engine.ensureForLane(
+				input(repo, {
+					waitMs: 0,
+					declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+				})
+			)
+		);
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([]);
+		// The stack keeps running; turning local Supabase on again restores
+		// attachments, but not this lane's.
+		await offAndOn(h);
+		expect(attached(h, stackId)).toEqual([]);
+	});
+
+	it('keeps a lane that yields while a boot lists the stacks off what that boot restores', async () => {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_A, worktreePath: repo, backendPolicy: 'auto' }),
+		];
+		checked(await h.engine.ensureForLane(input(repo)));
+		await h.settle();
+		// As after a desktop restart: the lane is attached to nothing, and its
+		// restore asks while the boot is still listing the stacks.
+		h.engine.detachLane(LANE_A);
+		await h.engine.policyStore.setEnabled(false, h.clock.now);
+		h.engine.syncActivation();
+		await h.settle();
+		const release = h.cli.hold('stack list');
+		await h.engine.policyStore.setEnabled(true, h.clock.now);
+		h.engine.syncActivation();
+		await h.cli.waitForCall('stack list');
+		const yielded = checked(
+			await h.engine.ensureForLane(
+				input(repo, {
+					waitMs: 0,
+					declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+				})
+			)
+		);
+		expect(yielded.summary).toMatchObject({
+			status: 'skipped',
+			reason: 'dotenv-shadowed',
+		});
+		release();
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([]);
+	});
+
+	it('lets go of a lane the lane service yields, until an ensure serves it again', async () => {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_A, worktreePath: repo, backendPolicy: 'auto' }),
+		];
+		checked(await h.engine.ensureForLane(input(repo)));
+		await h.settle();
+		h.engine.yieldLane(LANE_A);
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([]);
+		await offAndOn(h);
+		expect(attached(h, stackId)).toEqual([]);
+		// The app no longer lists a mapped name: the next ensure serves it,
+		// and a boot restores it as any other lane.
+		checked(await h.engine.ensureForLane(input(repo, { waitMs: 0 })));
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([LANE_A]);
+		h.engine.detachLane(LANE_A);
+		await offAndOn(h);
+		expect(attached(h, stackId)).toEqual([LANE_A]);
 	});
 
 	it('makes no call for a lane whose backend is off', async () => {

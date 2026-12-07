@@ -158,7 +158,7 @@ function yieldedAnswer(
 		.policy.appEnv.map((entry) => entry.name)
 		.filter((name) => declared.has(name));
 	if (names.length === 0) return undefined;
-	if (input.laneId) engine.detachLane(input.laneId);
+	if (input.laneId) engine.yieldLane(input.laneId);
 	return { summary: laneBackendYieldedSummary(input.policy, names) };
 }
 

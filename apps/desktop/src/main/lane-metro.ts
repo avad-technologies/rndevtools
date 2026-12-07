@@ -452,12 +452,18 @@ function declaredNameProblem(
 		return refused("the lane's environment sets in metroEnv");
 	}
 	if (owners.backend.has(name)) {
-		return refused(
-			'the local backend sets when it serves a lane',
-			"To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off."
-		);
+		return backendOwnedNameProblem(name);
 	}
 	return undefined;
+}
+
+/**
+ * Why a `required` lane's app may not list `name`, which its local backend
+ * sets: the preflight's word, which the lane service gives as well for a
+ * lane whose Metro runs and so needs no preflight.
+ */
+export function backendOwnedNameProblem(name: string): string {
+	return `.rndevtools.json lane.envNames lists ${name}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`;
 }
 
 /** Explicit app inputs from the current worktree, used only at Metro spawn. */

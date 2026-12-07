@@ -338,9 +338,9 @@ describe('laneBackendAppEnvNames', () => {
 describe('laneBackendYieldedSummary', () => {
 	it('names what the app lists, and parses on the lane wire for every mapped name', () => {
 		expect(
-			laneBackendYieldedSummary('required', ['EXPO_PUBLIC_SUPABASE_URL'])
+			laneBackendYieldedSummary('auto', ['EXPO_PUBLIC_SUPABASE_URL'])
 		).toEqual({
-			policy: 'required',
+			policy: 'auto',
 			status: 'skipped',
 			reason: 'dotenv-shadowed',
 			reasonText:
@@ -352,11 +352,30 @@ describe('laneBackendYieldedSummary', () => {
 			{ length: 8 },
 			(_, index) => `EXPO_PUBLIC_${String(index).repeat(52)}`
 		);
+		for (const policy of ['auto', 'required'] as const) {
+			expect(
+				laneBackendSummarySchema.safeParse(
+					laneBackendYieldedSummary(policy, longest)
+				).success
+			).toBe(true);
+		}
+	});
+
+	it("tells a required lane how to keep the app's values or use the backend", () => {
 		expect(
-			laneBackendSummarySchema.safeParse(
-				laneBackendYieldedSummary('auto', longest)
-			).success
-		).toBe(true);
+			laneBackendYieldedSummary('required', ['EXPO_PUBLIC_SUPABASE_URL'])
+				.reasonText
+		).toBe(
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets, so a required lane gets none of its values. To keep the app's value, start the lane with backend auto or off; to use the local backend, remove it from lane.envNames and from the app's .env files."
+		);
+		expect(
+			laneBackendYieldedSummary('required', [
+				'EXPO_PUBLIC_SUPABASE_URL',
+				'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+			]).reasonText
+		).toBe(
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, which the local backend sets, so a required lane gets none of its values. To keep the app's values, start the lane with backend auto or off; to use the local backend, remove them from lane.envNames and from the app's .env files."
+		);
 	});
 });
 

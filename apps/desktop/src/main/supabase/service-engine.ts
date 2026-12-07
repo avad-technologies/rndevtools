@@ -599,6 +599,8 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	readonly #pathChecks = new Map<string, SupabasePathCheck>();
 	#heads = new Map<string, Readonly<{ ref: string; since: number }>>();
 	readonly #attachments = new Map<string, LaneAttachment>();
+	/** Lanes whose latest ensure yielded to their app (yieldLane). */
+	readonly #yieldedLanes = new Set<string>();
 	readonly #cliChanged = new Set<string>();
 	readonly #stackFolders = new Map<string, boolean>();
 	readonly #interests = new Map<string, SupabaseInterest>();
@@ -2440,6 +2442,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			agent?: DeviceHolder | undefined;
 		}>
 	): void {
+		this.#yieldedLanes.delete(attachment.laneId);
 		const existing = this.#attachments.get(attachment.laneId);
 		const same = existing?.stackId === attachment.stackId;
 		this.#attachments.set(attachment.laneId, {
@@ -2551,6 +2554,21 @@ export class SupabaseEngine implements SupabaseServiceApi {
 
 	/** Lane down: drops the lane's hold without waiting; idempotent. */
 	detachLane(laneId: string): void {
+		this.#yieldedLanes.delete(laneId);
+		this.#dropAttachment(laneId);
+	}
+
+	/**
+	 * A lane whose app lists a mapped name takes it from its .env.local: it
+	 * holds no stack, and a boot restores no attachment for it until an
+	 * ensure serves it again (attachLane) or the lane goes down (detachLane).
+	 */
+	yieldLane(laneId: string): void {
+		this.#yieldedLanes.add(laneId);
+		this.#dropAttachment(laneId);
+	}
+
+	#dropAttachment(laneId: string): void {
 		if (!this.#attachments.delete(laneId)) return;
 		this.markDirty();
 		if (this.#active) this.#schedule('holds', 0, () => this.reconcileHolds());
@@ -2569,11 +2587,17 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	/**
 	 * Restore only an explicit durable backend choice, on the lane's own app
 	 * and current branch. An off or legacy lane must not gain a backend hold
-	 * just because its environment defaults to auto.
+	 * just because its environment defaults to auto, nor a lane that yielded.
 	 */
 	#deriveLaneAttachments(): void {
 		for (const lane of this.#lanes()) {
-			if (this.#attachments.has(lane.id) || lane.metro === 'stopped') continue;
+			if (
+				this.#attachments.has(lane.id) ||
+				this.#yieldedLanes.has(lane.id) ||
+				lane.metro === 'stopped'
+			) {
+				continue;
+			}
 			if (lane.backendPolicy !== 'auto' && lane.backendPolicy !== 'required') {
 				continue;
 			}
