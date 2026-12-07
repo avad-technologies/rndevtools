@@ -1,5 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+	chmod,
+	mkdir,
+	mkdtemp,
+	rm,
+	symlink,
+	writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -357,9 +364,25 @@ describe('readWorktreeLaneConfig', () => {
 		);
 		await symlink(elsewhere, path.join(root, '.rndevtools.json'));
 		await expect(readWorktreeLaneConfig(root)).rejects.toThrow(
-			'Read .rndevtools.json as a regular file of at most 16 KiB, not a symlink.'
+			"The app worktree's .rndevtools.json is a symlink. RN Devtools reads only a regular file there."
 		);
 	});
+
+	it.skipIf(process.getuid?.() === 0)(
+		'names the error code of a .rndevtools.json it cannot read',
+		async () => {
+			const config = path.join(root, '.rndevtools.json');
+			await writeFile(config, JSON.stringify({ lane: {} }));
+			await chmod(config, 0o000);
+			try {
+				await expect(readWorktreeLaneConfig(root)).rejects.toThrow(
+					"The app worktree's .rndevtools.json could not be read (EACCES)."
+				);
+			} finally {
+				await chmod(config, 0o600);
+			}
+		}
+	);
 
 	it.each([
 		['a lowercase name', { lane: { envNames: ['example_variant'] } }],
@@ -445,38 +468,49 @@ describe('readWorktreeLaneConfig', () => {
 	});
 
 	it.each([
-		'a symlink out of the worktree',
-		'a FIFO',
-		'a directory',
-		'over 16 KiB',
-	] as const)('refuses a .rndevtools.json that is %s', async (kind) => {
-		const config = path.join(root, '.rndevtools.json');
-		const text = JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } });
-		const outside = await mkdtemp(
-			path.join(os.tmpdir(), 'rndevtools-outside-')
-		);
-		try {
-			if (kind === 'a symlink out of the worktree') {
-				await writeFile(path.join(outside, 'lane.json'), text);
-				await symlink(path.join(outside, 'lane.json'), config);
-			} else if (kind === 'a FIFO') {
-				execFileSync('/usr/bin/mkfifo', [config]);
-			} else if (kind === 'a directory') {
-				await mkdir(config);
-			} else {
-				await writeFile(config, `${text}${' '.repeat(16 * 1024)}`);
+		[
+			'a symlink out of the worktree',
+			"The app worktree's .rndevtools.json is a symlink. RN Devtools reads only a regular file there.",
+		],
+		[
+			'a FIFO',
+			"The app worktree's .rndevtools.json is not a regular file. RN Devtools reads only a regular file there.",
+		],
+		[
+			'a directory',
+			"The app worktree's .rndevtools.json is not a regular file. RN Devtools reads only a regular file there.",
+		],
+		[
+			'over 16 KiB',
+			"The app worktree's .rndevtools.json is larger than 16 KiB. RN Devtools reads at most 16 KiB there.",
+		],
+	] as const)(
+		'refuses a .rndevtools.json that is %s',
+		async (kind, message) => {
+			const config = path.join(root, '.rndevtools.json');
+			const text = JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } });
+			const outside = await mkdtemp(
+				path.join(os.tmpdir(), 'rndevtools-outside-')
+			);
+			try {
+				if (kind === 'a symlink out of the worktree') {
+					await writeFile(path.join(outside, 'lane.json'), text);
+					await symlink(path.join(outside, 'lane.json'), config);
+				} else if (kind === 'a FIFO') {
+					execFileSync('/usr/bin/mkfifo', [config]);
+				} else if (kind === 'a directory') {
+					await mkdir(config);
+				} else {
+					await writeFile(config, `${text}${' '.repeat(16 * 1024)}`);
+				}
+				await expect(readWorktreeLaneConfig(root)).rejects.toThrow(message);
+				// The identity reader refuses it too, instead of falling back.
+				await expect(readExpoIdentity(root)).rejects.toThrow(message);
+			} finally {
+				await rm(outside, { recursive: true, force: true });
 			}
-			await expect(readWorktreeLaneConfig(root)).rejects.toThrow(
-				'Read .rndevtools.json as a regular file of at most 16 KiB, not a symlink.'
-			);
-			// The identity reader refuses it too, instead of falling back.
-			await expect(readExpoIdentity(root)).rejects.toThrow(
-				'Read .rndevtools.json as a regular file of at most 16 KiB, not a symlink.'
-			);
-		} finally {
-			await rm(outside, { recursive: true, force: true });
 		}
-	});
+	);
 
 	it('reads a .rndevtools.json of exactly 16 KiB', async () => {
 		const text = JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } });

@@ -251,12 +251,12 @@ error that says what to change:
 
 | Error starts with | Do |
 | --- | --- |
-| `.rndevtools.json lane.envNames lists <NAME>, which ...` | Remove the name from `lane.envNames`: RN Devtools sets it, Expo refuses it, it names a credential, or the lane's environment sets it. For a name the lane's local backend sets, also remove it from the app's `.env` files to use the backend, or start the lane with `--backend off` to keep the app's own value. |
+| `.rndevtools.json lane.envNames lists <NAME>, which ...` | Remove the name from `lane.envNames`: RN Devtools sets it or keeps it out of every lane's Metro, Expo refuses it, it names a credential, or the lane's environment sets it. For a name the local backend sets (a `--backend required` start), remove it from `lane.envNames` and from the app's `.env` files to use the backend, or start the lane with `--backend auto` or `--backend off` to keep the app's own value. |
 | `Populate the app worktree's .env.local` | The app directory has no `.env.local`. Ask the user for it, or where this worktree's copy comes from; never invent values. |
-| `The app worktree's .env.local must be a regular file` | Replace a symlink with a copy of the file it points to, and keep the file under 256 KiB. |
-| `App .env.local is missing lane variables` | Set each listed variable in `.env.local`, or remove its name from `lane.envNames`. A blank value counts as missing. |
-| `Lane variable <NAME> ...` | Fix that value in `.env.local`: text of at most 1,024 characters, with no secret key and no URL with a password. |
-| `Read .rndevtools.json as a regular file` or `Invalid .rndevtools.json` | Fix the file: a regular file of at most 16 KiB, not a symlink; names of capital letters, digits and underscores; `lane.ios` with both `scheme` and `bundleIdentifier`. |
+| `The app worktree's .env.local` | It is a symlink, not a regular file, larger than 256 KiB, or unreadable. Tell the user what the error says. Do not copy, move, replace, or edit the file yourself: it holds the user's values. |
+| `App .env.local is missing lane variables` | Ask the user for each missing value, or remove its name from `lane.envNames`. Never invent a value or copy one from another file. A blank value counts as missing. |
+| `Lane variable <NAME> ...` | Tell the user which variable to fix in `.env.local`: text of at most 1,024 characters, with no control character other than a tab or a line break, no secret key, and no URL with a password. Never echo the value. |
+| `The app worktree's .rndevtools.json` or `Invalid .rndevtools.json` | Fix the file: a regular file of at most 16 KiB, not a symlink; names of capital letters, digits and underscores; `lane.ios` with both `scheme` and `bundleIdentifier`. For a symlink or a file that cannot be read, tell the user. |
 
 If the dev client is not installed on that Simulator, `lane --operation up`
 fails with `<bundle id> is not installed on this Simulator` and leaves Metro

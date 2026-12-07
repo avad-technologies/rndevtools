@@ -252,10 +252,30 @@ describe('Metro launch', () => {
 		await symlink(elsewhere, path.join(root, '.env.local'));
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
 		await expect(metro.checkStart({ worktreePath: root })).rejects.toThrow(
-			"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames."
+			"The app worktree's .env.local is a symlink. RN Devtools reads only a regular file there for the variables .rndevtools.json lists in lane.envNames."
 		);
 		expect(spawned).toHaveLength(0);
 	});
+
+	it.skipIf(process.getuid?.() === 0)(
+		'names the error code of a .env.local it cannot read',
+		async () => {
+			await declareProjectEnv(['EXAMPLE_VARIANT']);
+			const dotenv = path.join(root, '.env.local');
+			await writeFile(dotenv, 'EXAMPLE_VARIANT=development\n');
+			await chmod(dotenv, 0o000);
+			try {
+				const { metro, spawned } = supervisor({ PATH: nodeBin });
+				expect(await bothRefusals(metro)).toEqual([
+					"The app worktree's .env.local could not be read (EACCES).",
+					"The app worktree's .env.local could not be read (EACCES).",
+				]);
+				expect(spawned).toEqual([]);
+			} finally {
+				await chmod(dotenv, 0o600);
+			}
+		}
+	);
 
 	/**
 	 * Both ways a start reads .env.local: the preflight and the spawn, one
@@ -280,13 +300,25 @@ describe('Metro launch', () => {
 	}
 
 	it.each([
-		'a symlink out of the worktree',
-		'a FIFO',
-		'a directory',
-		'over 256 KiB',
+		[
+			'a symlink out of the worktree',
+			"The app worktree's .env.local is a symlink. RN Devtools reads only a regular file there for the variables .rndevtools.json lists in lane.envNames.",
+		],
+		[
+			'a FIFO',
+			"The app worktree's .env.local is not a regular file. RN Devtools reads only a regular file there for the variables .rndevtools.json lists in lane.envNames.",
+		],
+		[
+			'a directory',
+			"The app worktree's .env.local is not a regular file. RN Devtools reads only a regular file there for the variables .rndevtools.json lists in lane.envNames.",
+		],
+		[
+			'over 256 KiB',
+			"The app worktree's .env.local is larger than 256 KiB. RN Devtools reads at most 256 KiB there for the variables .rndevtools.json lists in lane.envNames.",
+		],
 	] as const)(
 		'refuses a .env.local that is %s, before spawning and without its values',
-		async (kind) => {
+		async (kind, message) => {
 			await declareProjectEnv(['EXAMPLE_VARIANT']);
 			const dotenv = path.join(root, '.env.local');
 			const line = 'EXAMPLE_VARIANT=outside-value-0123456789\n';
@@ -305,10 +337,7 @@ describe('Metro launch', () => {
 					await writeFile(dotenv, `${line}#${'x'.repeat(256 * 1024)}\n`);
 				}
 				const { metro, spawned } = supervisor({ PATH: nodeBin });
-				expect(await bothRefusals(metro)).toEqual([
-					"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.",
-					"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames.",
-				]);
+				expect(await bothRefusals(metro)).toEqual([message, message]);
 				expect(spawned).toEqual([]);
 			} finally {
 				await rm(outside, { recursive: true, force: true });

@@ -17,7 +17,7 @@ import {
 	resolveToolPath,
 	type ToolPathResolver,
 } from './lane-tool-path';
-import { readWorktreeLaneConfig } from './lane-worktree';
+import { laneFileProblem, readWorktreeLaneConfig } from './lane-worktree';
 import { runSimulatorCommand } from './simulator-command-runner';
 import {
 	readBoundedText,
@@ -466,7 +466,12 @@ async function readProjectMetroEnv(
 	}
 	if (file.status !== 'ok') {
 		throw new Error(
-			"The app worktree's .env.local must be a regular file of at most 256 KiB, not a symlink, to load the variables .rndevtools.json lists in lane.envNames."
+			laneFileProblem(
+				'.env.local',
+				file,
+				'256 KiB',
+				' for the variables .rndevtools.json lists in lane.envNames'
+			)
 		);
 	}
 	// An editor may save the file with a byte order mark. Expo's own loader

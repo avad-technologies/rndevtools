@@ -10,7 +10,10 @@ import {
 	runSimulatorCommand,
 	SimulatorCommandError,
 } from './simulator-command-runner';
-import { readBoundedText } from './supabase/bounded-read';
+import {
+	type BoundedTextResult,
+	readBoundedText,
+} from './supabase/bounded-read';
 
 const GIT_PATH = '/usr/bin/git';
 const GIT_TIMEOUT_MS = 10_000;
@@ -48,6 +51,30 @@ const worktreeConfigSchema = z.strictObject({
 	}),
 });
 
+/**
+ * Why a lane cannot use one of the app's files, for every way
+ * readBoundedText refuses it but a missing file. Names the file, its limit
+ * and an errno code at most, never its content. `purpose` ends the sentence.
+ */
+export function laneFileProblem(
+	file: string,
+	result: Exclude<BoundedTextResult, { status: 'ok' | 'missing' }>,
+	limit: string,
+	purpose = ''
+): string {
+	const subject = `The app worktree's ${file}`;
+	switch (result.status) {
+		case 'too-large':
+			return `${subject} is larger than ${limit}. RN Devtools reads at most ${limit} there${purpose}.`;
+		case 'not-a-file':
+			return `${subject} is not a regular file. RN Devtools reads only a regular file there${purpose}.`;
+		case 'error':
+			return result.code === 'ELOOP'
+				? `${subject} is a symlink. RN Devtools reads only a regular file there${purpose}.`
+				: `${subject} could not be read${result.code ? ` (${result.code})` : ''}.`;
+	}
+}
+
 /** Optional lane settings next to the Expo config, outside the app manifest. */
 export async function readWorktreeLaneConfig(
 	appDirectory: string
@@ -59,9 +86,7 @@ export async function readWorktreeLaneConfig(
 	);
 	if (file.status === 'missing') return {};
 	if (file.status !== 'ok') {
-		throw new Error(
-			`Read ${LANE_CONFIG_FILE} as a regular file of at most 16 KiB, not a symlink.`
-		);
+		throw new Error(laneFileProblem(LANE_CONFIG_FILE, file, '16 KiB'));
 	}
 	try {
 		// An editor may save the file with a byte order mark; JSON has none.
