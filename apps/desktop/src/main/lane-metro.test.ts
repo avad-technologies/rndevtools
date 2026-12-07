@@ -508,6 +508,22 @@ describe('Metro launch', () => {
 		}
 	});
 
+	it('refuses a declared name Expo CLI or Node reads only as it starts', async () => {
+		// Expo CLI 57 reads these only from the environment it started with,
+		// and Node reads OPENSSL_CONF as it starts: a lane would hand them over.
+		for (const name of [
+			'EXPO_OVERRIDE_METRO_CONFIG',
+			'EXPO_PACKAGER_PROXY_URL',
+			'EXPO_UNSTABLE_MCP_SERVER',
+			'EXPO_UNIVERSE_DIR',
+			'OPENSSL_CONF',
+		]) {
+			expect(await declaredRefusal(name)).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which Expo CLI or Node reads only as it starts, never from an .env file. Remove it from lane.envNames.`
+			);
+		}
+	});
+
 	it('refuses a declared credential or agent session name before reading the file', async () => {
 		for (const name of [
 			'EXAMPLE_SECRET',

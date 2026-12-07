@@ -178,6 +178,19 @@ const DOTENV_REFUSED_ENV_NAMES: ReadonlySet<string> = new Set([
 ]);
 /** Every macOS dynamic-loader variable, which @expo/env refuses as a prefix. */
 const DOTENV_REFUSED_ENV_PREFIX = 'DYLD_';
+/**
+ * Names Expo CLI 57 reads only from the environment it started with
+ * (getOriginalEnvValue), and OPENSSL_CONF, which Node reads as it starts:
+ * @expo/env would load them from an .env file to no effect, but a lane
+ * hands them to Metro's process, where they take effect.
+ */
+const STARTUP_ONLY_ENV_NAMES: ReadonlySet<string> = new Set([
+	'EXPO_OVERRIDE_METRO_CONFIG',
+	'EXPO_PACKAGER_PROXY_URL',
+	'EXPO_UNIVERSE_DIR',
+	'EXPO_UNSTABLE_MCP_SERVER',
+	'OPENSSL_CONF',
+]);
 
 export type MetroLaunchInput = {
 	worktreePath: string;
@@ -423,6 +436,11 @@ function declaredNameProblem(
 		name.startsWith(DOTENV_REFUSED_ENV_PREFIX)
 	) {
 		return refused('Expo refuses to load from .env files');
+	}
+	if (STARTUP_ONLY_ENV_NAMES.has(name)) {
+		return refused(
+			'Expo CLI or Node reads only as it starts, never from an .env file'
+		);
 	}
 	if (SECRET_ENV_NAME.test(name) || PROJECT_CREDENTIAL_NAME.test(name)) {
 		return refused('names a credential, and credentials never reach Metro');

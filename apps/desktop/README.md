@@ -151,6 +151,9 @@ RN Devtools refuses a listed name that:
   `EXPO_UNSTABLE_BONJOUR`, `CI` and `NODE_OPTIONS`;
 - Expo refuses to load from `.env` files, such as `NODE_PATH`, `LD_PRELOAD`
   and every `DYLD_*`;
+- Expo CLI or Node reads only as it starts, never from an `.env` file:
+  `EXPO_OVERRIDE_METRO_CONFIG`, `EXPO_PACKAGER_PROXY_URL`,
+  `EXPO_UNIVERSE_DIR`, `EXPO_UNSTABLE_MCP_SERVER` and `OPENSSL_CONF`;
 - names a credential: it contains `SECRET`, `SERVICE_ROLE`, `PASSWORD`,
   `PASSWD`, `PRIVATE_KEY`, `ROOT_KEY`, `DB_URL` or `DATABASE_URL`, or has an
   `ACCESS_TOKEN` or `AUTH_TOKEN` part. Keep upload credentials and server keys
