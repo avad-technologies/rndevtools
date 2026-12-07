@@ -166,16 +166,16 @@ function yieldedAnswer(
  * The summary and values for a stack that serves the lane now. An app
  * dotenv file that defines a mapped name wins over Metro's value in Expo's
  * dev bundles: `auto` still gets the values with a warning, `required`
- * gets none and fails. An app that lists a mapped name in lane.envNames
- * gets nothing (yieldedAnswer).
+ * gets none and fails. An ask whose app lists a mapped name in
+ * lane.envNames yields before any stack starts (yieldedAnswer). An answer
+ * that comes later never yields: a newer ask may have been served since,
+ * and the lane service yields for its latest ask (#readBackend).
  */
 function servedAnswer(
 	engine: SupabaseEngine,
 	input: LaneBackendEnsureInput,
 	result: Extract<SupabaseEnsureResult, { kind: 'ready' }>
 ): LaneBackendLateAttach {
-	const yielded = yieldedAnswer(engine, input);
-	if (yielded) return yielded;
 	const policy = engine.policySnapshot().policy;
 	const endpoints = engine.endpointsOf(result.stackId);
 	const lane = supabaseLaneEnv(

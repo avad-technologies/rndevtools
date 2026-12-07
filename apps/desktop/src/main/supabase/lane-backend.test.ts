@@ -459,6 +459,45 @@ describe('ensureForLane', () => {
 		expect(attached(h, stackId)).toEqual([]);
 	});
 
+	it('never yields a lane at a late answer, which may be older than its latest ask', async () => {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_A, worktreePath: repo, backendPolicy: 'auto' }),
+		];
+		const release = h.cli.hold('stack start');
+		// The app lists a name the backend does not map yet: it is served.
+		const first = h.engine.ensureForLane(
+			input(repo, { waitMs: 1_000, declaredEnvNames: ['EXAMPLE_API_URL'] })
+		);
+		await h.cli.waitForCall('stack start');
+		await h.advance(1_000);
+		const older = checked(await first);
+		expect(older.summary.status).toBe('starting');
+		// The backend comes to map that name, and the app no longer lists it.
+		const mapped = await h.engine.policyStore.updatePolicy({
+			appEnv: [
+				...SUPABASE_APP_ENV_PRESET,
+				{ name: 'EXAMPLE_API_URL', source: 'API_URL' },
+			],
+		});
+		expect(mapped.ok).toBe(true);
+		const newer = checked(
+			await h.engine.ensureForLane(input(repo, { waitMs: 0 }))
+		);
+		expect(newer.summary.status).toBe('starting');
+		release();
+		const late = await Promise.all([older.lateAttach, newer.lateAttach]);
+		// Both serve: the lane service yields for its latest ask only.
+		expect(late.map((answer) => answer?.summary.status)).toEqual([
+			'ready',
+			'ready',
+		]);
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([LANE_A]);
+		await offAndOn(h);
+		expect(attached(h, stackId)).toEqual([LANE_A]);
+	});
+
 	it('keeps a lane it yielded to off the attachments a boot restores', async () => {
 		const { h, repo, stackId } = await setup();
 		h.lanes.lanes = [
