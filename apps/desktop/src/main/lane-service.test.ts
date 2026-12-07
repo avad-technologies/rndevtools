@@ -4746,6 +4746,26 @@ describe('LaneService', () => {
 					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
 				});
 
+				it("reopens the dev client once a restart has dropped the backend's values", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app });
+					const opens = () =>
+						kinds().filter((kind) => kind === 'url.open').length;
+					expect(opens()).toBe(1);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					await lanes.restartMetro(started.lane?.id as string, 'operator');
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(opens()).toBe(2);
+				});
+
 				it("stops a required lane's Metro when a restart finds its app lists a name the backend sets", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({
