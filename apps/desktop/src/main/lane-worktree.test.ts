@@ -384,6 +384,15 @@ describe('readWorktreeLaneConfig', () => {
 		}
 	);
 
+	it('names no code but an errno code when it cannot read .rndevtools.json', async () => {
+		// A NUL in the path fails the open with ERR_INVALID_ARG_VALUE.
+		await expect(
+			readWorktreeLaneConfig(path.join(root, 'app\u0000name'))
+		).rejects.toThrow(
+			new Error("The app worktree's .rndevtools.json could not be read.")
+		);
+	});
+
 	it.each([
 		['a lowercase name', { lane: { envNames: ['example_variant'] } }],
 		[

@@ -4269,7 +4269,11 @@ describe('LaneService', () => {
 				expect(asked).toBe(1);
 			});
 
-			it('gives the backend port the names the app lists, read from the app directory', async () => {
+			/** An app in a monorepo whose checkout root lists other names. */
+			async function monorepoApp(): Promise<{
+				checkout: string;
+				mobile: string;
+			}> {
 				const checkout = path.join(root, 'monorepo');
 				const mobile = path.join(checkout, 'apps', 'mobile');
 				await mkdir(mobile, { recursive: true });
@@ -4277,7 +4281,6 @@ describe('LaneService', () => {
 					path.join(mobile, '.rndevtools.json'),
 					JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT', URL_NAME] } })
 				);
-				// The checkout root lists other names, which this app does not.
 				await writeFile(
 					path.join(checkout, '.rndevtools.json'),
 					JSON.stringify({ lane: { envNames: [KEY_NAME] } })
@@ -4291,6 +4294,11 @@ describe('LaneService', () => {
 						dirty: false,
 					},
 				];
+				return { checkout, mobile };
+			}
+
+			it('gives the backend port the names the app lists, read from the app directory', async () => {
+				const { checkout, mobile } = await monorepoApp();
 				expect(
 					(await up({ worktreePath: mobile, launch: false })).completed
 				).toBe(true);
@@ -4300,6 +4308,21 @@ describe('LaneService', () => {
 					appPath: mobile,
 					declaredEnvNames: ['EXAMPLE_VARIANT', URL_NAME],
 				});
+			});
+
+			it('reads the names from the app directory again for a lane up that resumes a stopped Metro', async () => {
+				const { mobile } = await monorepoApp();
+				const started = await up({ worktreePath: mobile, launch: false });
+				expect(started.completed).toBe(true);
+				metro.deadPids.add(started.lane?.metroPid as number);
+				expect(
+					(await up({ worktreePath: mobile, launch: false })).completed
+				).toBe(true);
+				expect(backends.ensured).toHaveLength(2);
+				expect(backends.ensured[1]?.declaredEnvNames).toEqual([
+					'EXAMPLE_VARIANT',
+					URL_NAME,
+				]);
 			});
 
 			it('names them to the preflight of a lane up that resumes a stopped Metro', async () => {
@@ -4512,6 +4535,64 @@ describe('LaneService', () => {
 					expect(lanes.getState().lanes[0]?.backend?.reasonText).toMatch(
 						/^\.rndevtools\.json lane\.envNames lists EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, /
 					);
+				});
+
+				it("keeps a restored lane on the app's values once its app lists a name the backend sets", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', KEY_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					// This port serves the restored lane anyway; the lane still yields.
+					await restart();
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+						})
+					);
+					expect(backends.ensured[1]).toMatchObject({
+						waitMs: 0,
+						declaredEnvNames: ['EXAMPLE_VARIANT', KEY_NAME],
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						`lists ${KEY_NAME}, which the local backend sets`
+					);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it('says why a late attach cannot restart Metro once .rndevtools.json is invalid, rather than leave the lane starting', async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({ worktreePath: app });
+					expect(receipt.backend).toMatchObject({
+						status: 'starting',
+						launch: 'deferred',
+					});
+					await writeFile(path.join(app, '.rndevtools.json'), '{');
+					late.resolve(ready());
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'ready',
+							metro: 'needs-restart',
+							launch: 'deferred',
+						})
+					);
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'Metro could not be restarted with the backend: Invalid .rndevtools.json.'
+					);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.lastLaunchedAt).toBeUndefined();
 				});
 
 				it('refuses a lane.ios bundle identifier a lane record would refuse, before the Simulator boots', async () => {
