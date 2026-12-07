@@ -499,6 +499,10 @@ describe('ensureForLane', () => {
 		expect(attached(h, stackId)).toEqual([]);
 		await offAndOn(h);
 		expect(attached(h, stackId)).toEqual([]);
+		// A refused ensure detaches a lane that still runs: its yield stays.
+		h.engine.detachLane(LANE_A);
+		await offAndOn(h);
+		expect(attached(h, stackId)).toEqual([]);
 		// The app no longer lists a mapped name: the next ensure serves it,
 		// and a boot restores it as any other lane.
 		checked(await h.engine.ensureForLane(input(repo, { waitMs: 0 })));

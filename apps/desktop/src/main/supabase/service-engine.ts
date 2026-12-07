@@ -2554,14 +2554,17 @@ export class SupabaseEngine implements SupabaseServiceApi {
 
 	/** Lane down: drops the lane's hold without waiting; idempotent. */
 	detachLane(laneId: string): void {
-		this.#yieldedLanes.delete(laneId);
+		// A refused ensure detaches a lane that still runs: its yield stays.
+		if (!this.#lanes().some((lane) => lane.id === laneId)) {
+			this.#yieldedLanes.delete(laneId);
+		}
 		this.#dropAttachment(laneId);
 	}
 
 	/**
 	 * A lane whose app lists a mapped name takes it from its .env.local: it
 	 * holds no stack, and a boot restores no attachment for it until an
-	 * ensure serves it again (attachLane) or the lane goes down (detachLane).
+	 * ensure serves it again (attachLane), or it is detached once gone.
 	 */
 	yieldLane(laneId: string): void {
 		this.#yieldedLanes.add(laneId);

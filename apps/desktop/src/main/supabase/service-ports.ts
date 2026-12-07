@@ -559,7 +559,7 @@ export interface SupabaseServiceApi {
 	/**
 	 * A lane whose app lists a mapped name in lane.envNames: drop its hold,
 	 * and keep it off the attachments a boot restores until an ensure serves
-	 * it again or the lane goes down.
+	 * it again or the lane is gone.
 	 */
 	yieldLane(laneId: string): void;
 	/**
