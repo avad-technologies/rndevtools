@@ -2571,6 +2571,11 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		this.#dropAttachment(laneId);
 	}
 
+	/** Whether the lane yielded and no ensure has served it since. */
+	laneYielded(laneId: string): boolean {
+		return this.#yieldedLanes.has(laneId);
+	}
+
 	#dropAttachment(laneId: string): void {
 		if (!this.#attachments.delete(laneId)) return;
 		this.markDirty();

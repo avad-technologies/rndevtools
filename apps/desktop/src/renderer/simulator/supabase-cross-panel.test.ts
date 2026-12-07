@@ -239,6 +239,26 @@ describe('the lane detail Backend section', () => {
 		expect(laneBackendView(lane(), listed, now)?.needsMetroRestart).toBe(true);
 	});
 
+	it('offers no Restart Metro to attach for a lane whose app keeps a name the backend sets', () => {
+		// The lane yielded, so it is on no stack and a restart operation is
+		// refused; its note says what to run instead.
+		for (const policy of ['auto', 'required'] as const) {
+			const view = laneBackendView(
+				lane({
+					id: 'lane-00000000-0000-4000-8000-000000000000',
+					backend: bare({
+						policy,
+						reason: 'dotenv-shadowed',
+						metro: 'needs-restart',
+					}),
+				}),
+				demo,
+				now
+			);
+			expect(view?.needsMetroRestart).toBe(false);
+		}
+	});
+
 	it('reads a skipped backend from its summary and reason', () => {
 		const skipped = bare({ reason: 'capacity' });
 		const view = laneBackendView(

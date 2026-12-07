@@ -253,7 +253,10 @@ type LaneBackendView = Readonly<{
 	holder?: LaneBackendHolder;
 	/** Other holders, e.g. `Codex 5d1b8f40 · gone · stops in 7 min`. */
 	others: readonly string[];
-	/** The stack attached after Metro started, or its ports moved since. */
+	/**
+	 * The stack attached after Metro started, or its ports moved since. Never
+	 * for a lane that yielded (`dotenv-shadowed`): it is on no stack.
+	 */
 	needsMetroRestart: boolean;
 	/** The lane's Simulator last ran against another stack (sb-127-auth-token). */
 	carryOver: boolean;
@@ -346,8 +349,11 @@ export function laneBackendView(
 		appEnvNames: summary?.appEnvNames ?? [],
 		...(holder ? { holder } : {}),
 		others: [...new Set(others)].slice(0, 3),
+		// A lane that yielded is on no stack, so a restart operation is refused;
+		// its note says to run lane up instead.
 		needsMetroRestart:
-			summary?.metro === 'needs-restart' ||
+			(summary?.metro === 'needs-restart' &&
+				summary.reason !== 'dotenv-shadowed') ||
 			stack?.lanes.some(
 				(candidate) =>
 					candidate.laneId === lane.id && candidate.needsMetroRestart
