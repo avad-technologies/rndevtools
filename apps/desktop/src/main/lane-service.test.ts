@@ -4827,6 +4827,79 @@ describe('LaneService', () => {
 					);
 				});
 
+				it("stops a required lane's Metro when a lane up finds its app lists a name the backend sets, and refuses that lane up", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					simulator.state = simulatorState([
+						{ udid: UDID, state: 'shutdown' },
+						{ udid: OTHER_UDID, state: 'booted' },
+					]);
+					simulator.actions.length = 0;
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toBe(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
+					);
+					expect(simulator.actions).toEqual([]);
+					expect(backends.ensured).toHaveLength(1);
+					expect(backends.yielded).toEqual([started.lane?.id]);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(lanes.getState().lanes[0]?.metro).toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'The lane requires its local backend, so its Metro was stopped.'
+					);
+					// The next lane up is refused the same way, and starts no Metro.
+					const again = await up({ worktreePath: app, launch: false });
+					expect(again.error).toBe(refused.error);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("keeps an auto lane's Metro as it was when a lane up that asks for backend required is refused for a name its app lists", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toContain(`lane.envNames lists ${URL_NAME}`);
+					expect(metro.stopped).toEqual([]);
+					expect(backends.yielded).toEqual([]);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'auto',
+						status: 'ready',
+					});
+				});
+
 				it("restarts Metro without the backend's values once a restart's late attach yields, and reopens the dev client", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({ worktreePath: app });

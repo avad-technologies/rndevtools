@@ -2110,12 +2110,14 @@ export class LaneService {
 			const { backendEnvNames } = this.#backendEnvNames(startPolicy);
 			if (backendEnvNames) {
 				const declared = await this.#declaredEnvNames(laneAppDirectory(lane));
-				const owned = declared.find((name) => backendEnvNames.includes(name));
-				if (owned !== undefined) {
-					throw new Error(backendOwnedNameProblem(owned));
-				}
 				this.#assertOperationActive(signal);
-				this.#requireLane(lane.id);
+				const current = this.#requireLane(lane.id);
+				const owned = declared.filter((name) => backendEnvNames.includes(name));
+				const [first] = owned;
+				if (first !== undefined) {
+					await this.#stopYieldedRequiredMetro(current, owned);
+					throw new Error(backendOwnedNameProblem(first));
+				}
 			}
 		}
 		const inventory = await this.#simulator.refresh();
@@ -2895,6 +2897,31 @@ export class LaneService {
 		if (record.deferredLaunch || reopensDevClient(restarted)) {
 			await this.#launchInBackground(lane.id, record, signal);
 		}
+	}
+
+	/**
+	 * A lane up refused for a lane that runs `required` once its app lists
+	 * `names` its backend sets: such a lane cannot run, so its Metro stops,
+	 * as at a Metro restart (#restartYieldedMetro), the lane's backend says
+	 * why, and the port lets go of the lane. A lane only asked to turn
+	 * `required` keeps its Metro as it was.
+	 */
+	async #stopYieldedRequiredMetro(
+		lane: Lane,
+		names: readonly string[]
+	): Promise<void> {
+		const previous = this.#backendRecords.get(lane.id);
+		if ((previous?.policy ?? lane.backendPolicy) !== 'required') return;
+		const record = this.#recordBackend(
+			lane.id,
+			'required',
+			laneBackendYieldedSummary('required', names)
+		);
+		this.#yieldBackend(lane.id);
+		record.deferredLaunch = false;
+		record.deferredRestart = false;
+		await this.#stopMetroWithoutBackend(lane, record);
+		this.#touch();
 	}
 
 	/**
