@@ -257,17 +257,20 @@ describe('Metro launch', () => {
 		expect(spawned).toHaveLength(0);
 	});
 
-	/** Both ways a start reads .env.local: the preflight and the spawn. */
+	/**
+	 * Both ways a start reads .env.local: the preflight and the spawn, one
+	 * after the other, so neither rejects before it has a handler.
+	 */
 	async function bothRefusals(
 		metro: ReturnType<typeof supervisor>['metro']
 	): Promise<Array<string | undefined>> {
 		const messages: Array<string | undefined> = [];
 		for (const attempt of [
-			metro.checkStart({ worktreePath: root }),
-			launch(metro),
+			() => metro.checkStart({ worktreePath: root }),
+			() => launch(metro),
 		]) {
 			messages.push(
-				await attempt.then(
+				await attempt().then(
 					() => undefined,
 					(caught: unknown) => (caught as Error).message
 				)
@@ -507,10 +510,10 @@ describe('Metro launch', () => {
 		);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
 		for (const attempt of [
-			metro.checkStart({ worktreePath: root }),
-			launch(metro),
+			() => metro.checkStart({ worktreePath: root }),
+			() => launch(metro),
 		]) {
-			const error = await attempt.then(
+			const error = await attempt().then(
 				() => undefined,
 				(caught: unknown) => caught as Error
 			);
