@@ -1308,11 +1308,7 @@ export class LaneService {
 		// What no Simulator can change fails the start before one is picked,
 		// so a start that cannot work never waits on the user for a device.
 		const { identity, slimRequest, backendPolicy, declaredEnvNames } =
-			await this.#checkNewLane(
-				input,
-				{ worktreePath, appDirectory: appPath ?? worktreePath },
-				environment
-			);
+			await this.#checkNewLane(input, appPath ?? worktreePath, environment);
 		this.#assertOperationActive(signal);
 
 		// From the inventory to the reservation there is no await: the device
@@ -1523,7 +1519,7 @@ export class LaneService {
 	 */
 	async #checkNewLane(
 		input: LaneStartInput,
-		target: { worktreePath: string; appDirectory: string },
+		appDirectory: string,
 		environment: LaneEnvironment
 	): Promise<{
 		identity: WorktreeExpoIdentity;
@@ -1532,9 +1528,7 @@ export class LaneService {
 		/** The app's lane.envNames, for the backend; none when it is off. */
 		declaredEnvNames: readonly string[];
 	}> {
-		const identity = await this.#worktrees.readExpoIdentity(
-			target.appDirectory
-		);
+		const identity = await this.#worktrees.readExpoIdentity(appDirectory);
 		if (input.restart && input.launch && !identity.bundleIdentifier) {
 			throw restartWithoutBundleIdentifier();
 		}
@@ -1543,14 +1537,12 @@ export class LaneService {
 			: undefined;
 		const backendPolicy = this.#backendPolicy(input.backend, environment);
 		await this.#metro.checkStart({
-			worktreePath: target.appDirectory,
+			worktreePath: appDirectory,
 			...(environment.metroEnv ? { metroEnv: environment.metroEnv } : {}),
 			...this.#backendEnvNames(backendPolicy),
 		});
 		const declaredEnvNames =
-			backendPolicy === 'off'
-				? []
-				: await this.#declaredEnvNames(target.appDirectory);
+			backendPolicy === 'off' ? [] : await this.#declaredEnvNames(appDirectory);
 		return { identity, slimRequest, backendPolicy, declaredEnvNames };
 	}
 
@@ -1907,10 +1899,7 @@ export class LaneService {
 			if (input.decision === 'clone') {
 				await this.#checkNewLane(
 					start,
-					{
-						worktreePath: current.worktreePath,
-						appDirectory: laneAppDirectory(current),
-					},
+					laneAppDirectory(current),
 					this.#laneEnvironment(current.environment)
 				);
 			}
