@@ -5838,6 +5838,7 @@ describe('LaneService', () => {
 					status: 'shadowed',
 					reason: 'dotenv-shadowed',
 					stackId: STACK_ID,
+					apiUrl: API_URL,
 					appEnvNames: [],
 					warnings: ['dotenv-shadowed'],
 					reasonText: `.env:1 sets ${URL_NAME}; Expo reads it instead of the lane's value. Remove it from the app's .env files.`,
@@ -5847,8 +5848,8 @@ describe('LaneService', () => {
 			expect(refused.completed).toBe(false);
 			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
 			// A lane that runs off holds no stack: the port lets go of it at
-			// once, and the refused ask stays recorded for its retry, naming no
-			// stack.
+			// once, and the refused ask stays recorded for its retry, naming
+			// neither the stack nor its URL.
 			expect(backends.detached).toEqual([laneId]);
 			const refusal = lanes.getState().lanes[0]?.backend;
 			expect(refusal).toMatchObject({
@@ -5857,6 +5858,7 @@ describe('LaneService', () => {
 				reasonText: expect.stringContaining('.env:1 sets'),
 			});
 			expect(refusal).not.toHaveProperty('stackId');
+			expect(refusal).not.toHaveProperty('apiUrl');
 			// Nothing holds the stack now, so it stops. The lane still says why
 			// its ask was refused, and so does a launch, which waits for that
 			// backend.
