@@ -592,7 +592,8 @@ Without the flag the desktop applies the environment's default. When
 `.rndevtools.json` `lane.envNames` lists a variable the stack sets, the app
 keeps its own value: under `auto` the lane gets nothing from the stack and
 its backend is `skipped` (reason `dotenv-shadowed`), and a `required` lane is
-refused before its Simulator boots. A running lane whose app comes to list
+refused before its Simulator boots, or, while local Supabase is off, once it
+has booted. A running lane whose app comes to list
 one gets a Metro without the stack's values at its next `lane --operation up`
 or Metro restart; a `required` lane's Metro stops instead, and its
 `lane --operation up` is refused. To use the stack, remove the name from

@@ -113,7 +113,8 @@ const laneAgentKindSchema = z.enum(['claude', 'codex', 'other']);
  * the backend alone. A start that names none gets its environment's default.
  * When the app's lane.envNames lists a variable the backend sets, the app
  * keeps it: an `auto` lane gets no backend values, and a `required` start is
- * refused before its Simulator boots (lane-service.ts).
+ * refused, before its Simulator boots while local Supabase is on and once it
+ * has booted while Supabase is off (lane-service.ts).
  */
 const laneBackendPolicySchema = z.enum(['auto', 'off', 'required']);
 export type LaneBackendPolicy = z.infer<typeof laneBackendPolicySchema>;
