@@ -205,6 +205,18 @@ describe('Metro launch', () => {
 				backendEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
 			})
 		).rejects.toThrow(refusal);
+		// Every name the backend sets, in one refusal.
+		await expect(
+			metro.checkStart({
+				worktreePath: root,
+				backendEnvNames: [
+					'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+					'EXPO_PUBLIC_SUPABASE_URL',
+				],
+			})
+		).rejects.toThrow(
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, which the local backend sets when it serves a lane. To use the local backend, remove them from lane.envNames and from the app's .env files; to keep the app's values, start the lane with backend auto or off."
+		);
 		await writeFile(
 			path.join(root, '.env.local'),
 			[

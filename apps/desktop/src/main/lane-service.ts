@@ -1566,7 +1566,7 @@ export class LaneService {
 		} catch (error) {
 			if (error instanceof BackendOwnedNameError) {
 				throw new LaneBackendError(
-					laneBackendYieldedSummary('required', [error.envName]),
+					laneBackendYieldedSummary('required', error.envNames),
 					error.message
 				);
 			}
@@ -2134,15 +2134,14 @@ export class LaneService {
 				this.#assertOperationActive(signal);
 				const current = this.#requireLane(lane.id);
 				const owned = declared.filter((name) => backendEnvNames.includes(name));
-				const [first] = owned;
-				if (first !== undefined) {
+				if (owned.length > 0) {
 					await this.#stopYieldedRequiredMetro(
 						current,
 						laneBackendYieldedSummary('required', owned)
 					);
 					throw new LaneBackendError(
 						laneBackendYieldedSummary('required', owned),
-						backendOwnedNameProblem(first)
+						backendOwnedNameProblem(owned)
 					);
 				}
 			}

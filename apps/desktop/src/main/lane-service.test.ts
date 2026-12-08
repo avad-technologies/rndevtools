@@ -4459,7 +4459,7 @@ describe('LaneService', () => {
 					});
 					expect(refused.completed).toBe(false);
 					expect(refused.error).toBe(
-						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, ${KEY_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove them from lane.envNames and from the app's .env files; to keep the app's values, start the lane with backend auto or off.`
 					);
 					// The receipt carries the yield, so whoever asked is told that
 					// keeping the app's value or using the backend is the user's call.
@@ -4467,6 +4467,9 @@ describe('LaneService', () => {
 						policy: 'required',
 						status: 'skipped',
 						reason: 'dotenv-shadowed',
+						reasonText: expect.stringContaining(
+							`lists ${URL_NAME}, ${KEY_NAME}, which the local backend sets`
+						),
 					});
 					expect(simulator.actions).toEqual([]);
 					expect(backends.ensured).toEqual([]);
@@ -5632,8 +5635,11 @@ describe('LaneService', () => {
 
 				it('refuses a required lane up on a running lane whose app lists a name the backend sets, before the Simulator boots', async () => {
 					await declare(
-						[URL_NAME],
-						[`${URL_NAME}=https://example.supabase.co`]
+						[URL_NAME, KEY_NAME],
+						[
+							`${URL_NAME}=https://example.supabase.co`,
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
 					);
 					backends.answers.push(yielded([URL_NAME]));
 					const started = await up({ worktreePath: app, launch: false });
@@ -5654,7 +5660,7 @@ describe('LaneService', () => {
 					});
 					expect(refused.completed).toBe(false);
 					expect(refused.error).toBe(
-						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, ${KEY_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove them from lane.envNames and from the app's .env files; to keep the app's values, start the lane with backend auto or off.`
 					);
 					// The receipt carries the yield, so whoever asked is told that
 					// keeping the app's value or using the backend is the user's call.

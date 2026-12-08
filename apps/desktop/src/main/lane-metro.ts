@@ -419,9 +419,10 @@ function checkedLaneEnv(
  * is read, so a refused name is never reported as missing from it. A name a
  * layer above the app's sets is that layer's alone: Expo's dev bundle reads
  * EXPO_PUBLIC_* from the app's .env files over Metro's environment, so the
- * app would see the file's value and the lane would report the other. A name
- * the local backend sets is refused after these, as the lane's backend
- * refusal (BackendOwnedNameError).
+ * app would see the file's value and the lane would report the other. The
+ * names the local backend sets are refused once every name has passed
+ * these, all in one refusal, as the lane's backend refusal
+ * (BackendOwnedNameError).
  */
 function declaredNameProblem(
 	name: string,
@@ -457,12 +458,13 @@ function declaredNameProblem(
 }
 
 /**
- * Why a `required` lane's app may not list `name`, which its local backend
+ * Why a `required` lane's app may not list `names`, which its local backend
  * sets: the preflight's word, which the lane service gives as well for a
  * lane whose Metro runs and so needs no preflight.
  */
-export function backendOwnedNameProblem(name: string): string {
-	return `.rndevtools.json lane.envNames lists ${name}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`;
+export function backendOwnedNameProblem(names: readonly string[]): string {
+	const one = names.length === 1;
+	return `.rndevtools.json lane.envNames lists ${names.join(', ')}, which the local backend sets when it serves a lane. To use the local backend, remove ${one ? 'it' : 'them'} from lane.envNames and from the app's .env files; to keep the app's ${one ? 'value' : 'values'}, start the lane with backend auto or off.`;
 }
 
 /**
@@ -471,11 +473,11 @@ export function backendOwnedNameProblem(name: string): string {
  * asked is told that the choice is the user's.
  */
 export class BackendOwnedNameError extends Error {
-	readonly envName: string;
+	readonly envNames: readonly string[];
 
-	constructor(name: string) {
-		super(backendOwnedNameProblem(name));
-		this.envName = name;
+	constructor(names: readonly string[]) {
+		super(backendOwnedNameProblem(names));
+		this.envNames = names;
 	}
 }
 
@@ -490,8 +492,9 @@ async function readProjectMetroEnv(
 	for (const name of envNames) {
 		const problem = declaredNameProblem(name, stripped, owners);
 		if (problem) throw new Error(problem);
-		if (owners.backend.has(name)) throw new BackendOwnedNameError(name);
 	}
+	const owned = envNames.filter((name) => owners.backend.has(name));
+	if (owned.length > 0) throw new BackendOwnedNameError(owned);
 	const file = await readBoundedText(
 		path.join(appDirectory, '.env.local'),
 		STATIC_READ_LIMIT_BYTES,
