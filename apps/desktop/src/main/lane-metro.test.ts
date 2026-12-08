@@ -256,6 +256,21 @@ describe('Metro launch', () => {
 		);
 	});
 
+	it('refuses a name no lane may list before the names the local backend sets', async () => {
+		// The backend's refusal offers backend auto or off, which would only
+		// meet this one.
+		await declareProjectEnv(['EXPO_PUBLIC_SUPABASE_URL', 'EXAMPLE_AUTH_TOKEN']);
+		const { metro } = supervisor({ PATH: nodeBin });
+		await expect(
+			metro.checkStart({
+				worktreePath: root,
+				backendEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+			})
+		).rejects.toThrow(
+			'.rndevtools.json lane.envNames lists EXAMPLE_AUTH_TOKEN, which names a credential, and credentials never reach Metro. Remove it from lane.envNames.'
+		);
+	});
+
 	it('preflights a missing dotenv file or declared variable before spawning', async () => {
 		await declareProjectEnv(['EXAMPLE_VARIANT']);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
