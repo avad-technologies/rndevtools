@@ -1628,7 +1628,7 @@ function supabaseDoctor(
  * app's own value may point at a hosted project, so the user decides.
  */
 const LANE_BACKEND_YIELD_RECOVERY =
-	"The app sets that name itself in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's value, or to use the local backend, which needs the steps the message gives. Switch the backend only on their word, and leave the .env files to them.";
+	"The app sets those names itself, in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's values, or to use the local backend: take the steps the message gives, then run `rndevtools lane --operation up --worktree <app directory> --backend required`. Switch the backend only on their word, and leave the .env files to them.";
 
 /**
  * For a required lane whose app's .env file sets a name the local backend
@@ -1636,7 +1636,7 @@ const LANE_BACKEND_YIELD_RECOVERY =
  * over the lane's under any backend, so the user decides.
  */
 const LANE_BACKEND_SHADOWED_RECOVERY =
-	"An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take that name out of the app's .env files and run this lane up again, or to start the lane with `--backend off`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.";
+	"An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take the names the message gives out of the app's .env files, then run `rndevtools lane --operation up --worktree <app directory> --backend required`, or to start the lane with `--backend off`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.";
 
 /**
  * What lane up says about the worktree's local Supabase: the job to follow
