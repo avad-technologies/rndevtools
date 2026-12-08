@@ -41,6 +41,8 @@ const worktreeConfigSchema = z.strictObject({
 			.array(z.string().regex(METRO_ENV_NAME))
 			.min(1)
 			.max(32)
+			// A name listed twice is one name, in every check and message.
+			.transform((names) => [...new Set(names)])
 			.optional(),
 		ios: z
 			.strictObject({

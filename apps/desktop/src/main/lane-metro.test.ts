@@ -239,6 +239,23 @@ describe('Metro launch', () => {
 		});
 	});
 
+	it('reads a name lane.envNames lists twice as one name', async () => {
+		await declareProjectEnv([
+			'EXPO_PUBLIC_SUPABASE_URL',
+			'EXAMPLE_VARIANT',
+			'EXPO_PUBLIC_SUPABASE_URL',
+		]);
+		const { metro } = supervisor({ PATH: nodeBin });
+		await expect(
+			metro.checkStart({
+				worktreePath: root,
+				backendEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+			})
+		).rejects.toThrow(
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off."
+		);
+	});
+
 	it('preflights a missing dotenv file or declared variable before spawning', async () => {
 		await declareProjectEnv(['EXAMPLE_VARIANT']);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
