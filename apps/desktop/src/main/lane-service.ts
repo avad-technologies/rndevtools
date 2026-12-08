@@ -2828,7 +2828,8 @@ export class LaneService {
 	 * `detach` the new Metro gets no backend values. For every other reason
 	 * the backend port is asked for the lane's values again (ensureForLane
 	 * with waitMs 0, which must answer from the port's own records rather than
-	 * wait on the work that asked for this restart). A lane that a refused
+	 * wait on the work that asked for this restart), as `auto` for a lane
+	 * stored with no policy, which keeps that policy. A lane that a refused
 	 * ask let go of holds no stack, so every other reason leaves it as it
 	 * is: the stack asked for such a restart while the ask held the lane.
 	 * The lane keeps its id, port, and log, the old Metro is stopped only
@@ -2892,13 +2893,21 @@ export class LaneService {
 				`Lane ${laneId} holds no stack since its ask for a local backend was refused, so its Metro was left as it was.`
 			);
 		}
-		const policy = this.#runningPolicy(lane) ?? 'auto';
+		const running = this.#runningPolicy(lane);
+		const policy = running ?? 'auto';
 		if (policy === 'off') {
 			const restarted = await this.#respawnMetro(lane, environment, undefined);
 			if (reopensDevClient(restarted)) {
 				await this.launchLane(laneId, undefined, undefined, signal);
 			}
 			return;
+		}
+		if (running === undefined) {
+			// A lane stored before lanes kept a policy restarts as auto, and runs
+			// as auto from now on: the port holds it and its Metro gets the
+			// stack's values, so a refused ask keeps that hold and a desktop
+			// restart gives it back.
+			await this.#store.upsert({ ...lane, backendPolicy: policy });
 		}
 		const decision = await this.#decideBackend(
 			this.#ensureBackend(
@@ -2995,9 +3004,10 @@ export class LaneService {
 	/**
 	 * The backend policy a lane runs: the one its start, or its last lane up
 	 * that went through, gave it, and none for a lane stored before lanes
-	 * kept one. A refused lane up records the policy it asked for, so that
-	 * its retry asks the same and a launch waits for that backend, but the
-	 * lane runs on as it was: its Metro restarts, and stops for a yield, by
+	 * kept one, until a Metro restart runs it as `auto` and stores that. A
+	 * refused lane up records the policy it asked for, so that its retry
+	 * asks the same and a launch waits for that backend, but the lane runs
+	 * on as it was: its Metro restarts, and stops for a yield, by
 	 * the policy it runs, never by that record. Its next lane up that goes
 	 * through ends such an ask. A lane that runs `auto` or `required` keeps
 	 * its hold meanwhile, and a Metro restart ends the ask too, recording the

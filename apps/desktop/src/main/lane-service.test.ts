@@ -5967,8 +5967,9 @@ describe('LaneService', () => {
 			const refused = await up({ backend: 'required', launch: false });
 			expect(refused.completed).toBe(false);
 			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
-			// It held no stack before the ask, so the port lets go of it, as of
-			// a lane that runs off, and the refused ask stays recorded.
+			// It held no stack before the ask (a Metro restart that gives such a
+			// lane a hold stores auto), so the port lets go of it, as of a lane
+			// that runs off, and the refused ask stays recorded.
 			expect(backends.detached).toEqual([laneId]);
 			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
 				policy: 'required',
@@ -6053,6 +6054,50 @@ describe('LaneService', () => {
 				status: 'shadowed',
 			});
 			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+		});
+
+		it('keeps the hold of a lane stored with no backend policy once a Metro restart ran it as auto', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			// A restart runs a lane with no policy as auto: the port holds it,
+			// and its Metro gets the stack's values.
+			await lanes.restartMetro(laneId, 'operator');
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+			// So a refused ask for required keeps the hold those values need, as
+			// for any lane that runs auto, and the lane runs as auto from then on.
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([]);
+			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+				stackId: STACK_ID,
+			});
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('auto');
+			// A desktop restart gives it its hold back, as any lane that runs auto.
+			const asked = backends.ensured.length;
+			await restart();
+			await eventually(() => expect(backends.ensured).toHaveLength(asked + 1));
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
 		});
 
 		it('restores a late backend without restarting the surviving Metro or launching', async () => {
