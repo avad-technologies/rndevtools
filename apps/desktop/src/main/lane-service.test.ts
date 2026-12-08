@@ -5893,6 +5893,61 @@ describe('LaneService', () => {
 			expect(metro.stopped).toEqual([]);
 		});
 
+		it('runs a lane stored with no backend policy as before when its ask for backend required is refused, holding no stack', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			// A lane stored before lanes kept a policy holds no stack: none is
+			// restored for it.
+			expect(backends.ensured).toEqual([]);
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `.env:1 sets ${URL_NAME}; Expo reads it instead of the lane's value. Remove it from the app's .env files.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+			// It held no stack before the ask, so the port lets go of it, as of
+			// a lane that runs off, and the refused ask stays recorded.
+			expect(backends.detached).toEqual([laneId]);
+			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+			});
+			// Its app comes to list a name the backend sets. The retry asks for
+			// required again and is refused with the yield, but the lane never
+			// ran required: its Metro, which has no backend values, stays.
+			backends.answers.push({
+				summary: laneBackendYieldedSummary('required', [URL_NAME]),
+			});
+			const retried = await up({ launch: false });
+			expect(retried.completed).toBe(false);
+			expect(backends.ensured.at(-1)).toMatchObject({ policy: 'required' });
+			expect(metro.stopped).toEqual([]);
+			expect(backends.yielded).toEqual([]);
+			expect(backends.detached).toEqual([laneId, laneId]);
+			// Should a Metro restart come all the same (the engine and the
+			// panels restart only the lanes a stack holds), it asks for auto,
+			// what a lane with no policy restarts with, not the refused required.
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.ensured.at(-1)).toMatchObject({
+				laneId,
+				policy: 'auto',
+			});
+		});
+
 		it('restores a late backend without restarting the surviving Metro or launching', async () => {
 			await up({ launch: false });
 			const late = deferred<LaneBackendLateAttach>();

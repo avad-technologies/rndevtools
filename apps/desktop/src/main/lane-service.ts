@@ -2212,10 +2212,11 @@ export class LaneService {
 					(await this.#stopYieldedRequiredMetro(current, error.summary));
 				if (!stopped) {
 					this.#recordBackend(lane.id, policy, error.summary);
-					// A lane that runs off holds no stack, though one served the
-					// refused ask: the port lets go of it, and the ask stays
-					// recorded.
-					if (this.#runningPolicy(current) === 'off') {
+					// A lane that runs off, or one stored before lanes kept a
+					// policy, holds no stack, though one served the refused ask:
+					// the port lets go of it, and the ask stays recorded.
+					const running = this.#runningPolicy(current);
+					if (running !== 'auto' && running !== 'required') {
 						this.#detachBackend(lane.id);
 					}
 					this.#touch();
@@ -2967,16 +2968,17 @@ export class LaneService {
 
 	/**
 	 * The backend policy a lane runs: the one its start, or its last lane up
-	 * that went through, gave it. A refused lane up records the policy it
-	 * asked for, so that its retry asks the same and a launch waits for that
-	 * backend, but the lane runs on as it was: its Metro restarts, and stops
-	 * for a yield, by the policy it runs. A lane that runs `off` holds no
-	 * stack meanwhile. A Metro restart ends such an ask: it records the
-	 * policy the lane runs, and lets go of the backend of a lane that runs
-	 * `off`.
+	 * that went through, gave it, and none for a lane stored before lanes
+	 * kept one. A refused lane up records the policy it asked for, so that
+	 * its retry asks the same and a launch waits for that backend, but the
+	 * lane runs on as it was: its Metro restarts, and stops for a yield, by
+	 * the policy it runs, never by that record. A lane that runs `off`, or
+	 * none, holds no stack meanwhile. Its next lane up that goes through
+	 * ends such an ask, as does a Metro restart: it records the policy the
+	 * lane runs, and lets go of the backend of a lane that runs `off`.
 	 */
 	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
-		return lane.backendPolicy ?? this.#backendRecords.get(lane.id)?.policy;
+		return lane.backendPolicy;
 	}
 
 	/**
