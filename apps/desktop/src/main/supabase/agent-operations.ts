@@ -53,6 +53,8 @@ import type { SupabaseStoredHold } from './stack-store';
 const REQUEST_TTL_MS = 30 * 60_000;
 const RESET_WAIT_MS = 45_000;
 const METRO_RESTART_WAIT_MS = 5_000;
+/** The bound of an agent result's `next` on the wire. */
+const MAX_AGENT_NEXT_LENGTH = 1_024;
 const MAX_LOG_RECORDS = 5_000;
 
 type AgentWarning = (typeof LANE_BACKEND_WARNINGS)[number];
@@ -443,30 +445,62 @@ async function up(
 	}
 	let metro: 'restarted' | 'unchanged' | 'no-lane' | 'pending' =
 		lanes.length === 0 ? 'no-lane' : 'unchanged';
+	// Each lane whose Metro did not restart with this stack's values, and why.
+	const notes: string[] = [];
+	const warnings: string[] = [...settled.warnings];
 	const stale = lanes.filter((lane) => lane.needsMetroRestart && !lane.pending);
 	if (stale.length > 0) {
 		// Not inside a lane's queue here, so waiting a moment is safe.
 		const restarts = Promise.allSettled(
 			stale.map((lane) => engine.deps.lanes.restartMetro(lane.laneId, 'attach'))
 		);
-		const done = await supabaseWithin(
+		const outcomes = await supabaseWithin(
 			engine.timers,
 			restarts,
 			METRO_RESTART_WAIT_MS,
 			signal
 		);
-		metro = done ? 'restarted' : 'pending';
+		metro = outcomes ? 'restarted' : 'pending';
+		for (const [index, outcome] of (outcomes ?? []).entries()) {
+			const laneId = stale[index]?.laneId;
+			if (laneId === undefined) continue;
+			if (outcome.status === 'rejected') {
+				const why =
+					outcome.reason instanceof Error
+						? outcome.reason.message
+						: 'Metro could not be restarted.';
+				notes.push(
+					`Lane ${laneId}'s Metro did not restart: ${sanitizeSupabaseDisplayText(why, 320)}`
+				);
+			} else if (engine.laneYielded(laneId)) {
+				// The lane yielded at its restart: its app keeps its own value.
+				warnings.push('dotenv-shadowed');
+				notes.push(
+					`Lane ${laneId}'s Metro restarted without this stack's values: its app sets a name the backend maps in .rndevtools.json lane.envNames.`
+				);
+			}
+		}
+		// Every restart failed, so no lane's Metro restarted.
+		if (outcomes?.every((outcome) => outcome.status === 'rejected')) {
+			metro = 'unchanged';
+		}
 	}
+	const next = projectRoot
+		? `Run \`${runner ?? 'supabase'} migration up --local\`, \`db reset --local\` or \`gen types typescript --local\` from ${projectRoot}. Call supabase with operation env for the URL and publishable key.`
+		: 'Call supabase with operation env for the URL and publishable key.';
 	return {
 		operation: 'up',
 		stack: supabaseAgentStack(engine, stack, holder),
 		appEnv,
 		metro,
 		...(cli ? { cli } : {}),
-		next: projectRoot
-			? `Run \`${runner ?? 'supabase'} migration up --local\`, \`db reset --local\` or \`gen types typescript --local\` from ${projectRoot}. Call supabase with operation env for the URL and publishable key.`
-			: 'Call supabase with operation env for the URL and publishable key.',
-		warnings: warningsFor(engine, stack, settled.warnings),
+		// What a lane did not get comes first, so the bound cuts the lanes'
+		// notes, never the next step.
+		next:
+			notes.length > 0
+				? `${sanitizeSupabaseDisplayText(notes.join(' '), MAX_AGENT_NEXT_LENGTH - next.length - 1)} ${next}`
+				: next,
+		warnings: warningsFor(engine, stack, warnings),
 	};
 }
 

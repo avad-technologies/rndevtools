@@ -298,6 +298,78 @@ describe('supabase up', () => {
 	});
 });
 
+describe("supabase up for a stack whose lanes' Metro must restart", () => {
+	/** A lane served by the worktree's stack, whose API port then moved. */
+	async function stale() {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [fakeLane({ id: LANE_ID, worktreePath: repo })];
+		await h.engine.ensureForLane({
+			laneId: LANE_ID,
+			worktreePath: repo,
+			branch: 'main',
+			environmentId: 'development',
+			policy: 'auto',
+		});
+		await h.settle();
+		const stack = h.cli.stacks.get(stackId);
+		if (stack) stack.apiPort = 27_001;
+		await h.engine.readStatus(stackId);
+		expect(
+			h.engine.getState().stacks.find((candidate) => candidate.id === stackId)
+				?.lanes[0]?.needsMetroRestart
+		).toBe(true);
+		return { h, repo };
+	}
+
+	it("says a lane's Metro restarted without the stack's values when its app lists a name the backend sets", async () => {
+		const { h, repo } = await stale();
+		// The lane service asks the backend again, and the lane yields.
+		h.lanes.restartMetroImpl = async (laneId) => {
+			h.engine.yieldLane(laneId);
+		};
+		const result = await agent(h, up(repo));
+		if (result.operation !== 'up') throw new Error('not up');
+		expect(result.metro).toBe('restarted');
+		expect(result.warnings).toContain('dotenv-shadowed');
+		expect(result.next).toMatch(
+			new RegExp(
+				`^Lane ${LANE_ID}'s Metro restarted without this stack's values: its app sets a name the backend maps in \\.rndevtools\\.json lane\\.envNames\\. Run `
+			)
+		);
+	});
+
+	it("says why a lane's Metro did not restart, and that none did", async () => {
+		const { h, repo } = await stale();
+		h.lanes.restartMetroImpl = async () => {
+			throw new Error(
+				'The lane requires its local backend, so its Metro was stopped.'
+			);
+		};
+		const result = await agent(h, up(repo));
+		if (result.operation !== 'up') throw new Error('not up');
+		expect(result.metro).toBe('unchanged');
+		expect(result.next).toMatch(
+			new RegExp(
+				`^Lane ${LANE_ID}'s Metro did not restart: The lane requires its local backend, so its Metro was stopped\\. Run `
+			)
+		);
+		expect(result.warnings).not.toContain('dotenv-shadowed');
+	});
+
+	it("says nothing more when every lane's Metro restarted with the stack's values", async () => {
+		const { h, repo } = await stale();
+		const result = await agent(h, up(repo));
+		if (result.operation !== 'up') throw new Error('not up');
+		expect(result.metro).toBe('restarted');
+		expect(result.next).toMatch(
+			/^Run `pnpm exec supabase migration up --local`/
+		);
+		expect(h.lanes.metroRestarts).toEqual([
+			{ laneId: LANE_ID, reason: 'attach' },
+		]);
+	});
+});
+
 describe('supabase down, ls, status, env, log', () => {
 	it('stops a lane-only stack after explicit down even while the releasing Codex chat stays in its worktree', async () => {
 		const { h, repo, stackId } = await setup();
