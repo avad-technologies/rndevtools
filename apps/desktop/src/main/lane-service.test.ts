@@ -5016,6 +5016,74 @@ describe('LaneService', () => {
 					});
 				});
 
+				it("leaves a lane down's stop alone when a required lane up's ensure yields while the lane stops", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					const laneId = started.lane?.id as string;
+					// As when the app comes to list the name after the check before
+					// boot read lane.envNames: that check refuses no name.
+					backends.appEnvNames = () => [];
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					let answer: (result: LaneBackendEnsureResult) => void = () =>
+						undefined;
+					backends.answers.push(
+						new Promise<LaneBackendEnsureResult>((resolve) => {
+							answer = resolve;
+						})
+					);
+					const ensuring = new Promise<void>((resolve) => {
+						backends.onEnsure = () => resolve();
+					});
+					const refused = up({ worktreePath: app, launch: false });
+					await ensuring;
+					// The lane down's Metro takes its time to exit.
+					const stop = metro.stop;
+					let stops = 0;
+					let exit: () => void = () => undefined;
+					let stopping: () => void = () => undefined;
+					const stopReached = new Promise<void>((resolve) => {
+						stopping = resolve;
+					});
+					metro.stop = async (pid, port, directory, options) => {
+						stops += 1;
+						if (stops === 1) {
+							stopping();
+							await new Promise<void>((resolve) => {
+								exit = resolve;
+							});
+						}
+						return stop(pid, port, directory, options);
+					};
+					const down = lanes.stopLane(laneId);
+					await stopReached;
+					answer({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					const result = await refused;
+					exit();
+					await down;
+					expect(result.completed).toBe(false);
+					expect(result.error).toBe(
+						`Lane ${laneId} stopped while its backend was being ensured.`
+					);
+					// The lane down's stop is the only one, and its reason stands.
+					expect(stops).toBe(1);
+					expect(metroStops).toEqual(['Explicit lane stop or session release']);
+					expect(backends.yielded).toEqual([]);
+					expect(lanes.getState().lanes).toEqual([]);
+				});
+
 				it("stops a required lane's Metro when its lane up's ensure finds a name the check before boot did not see", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({

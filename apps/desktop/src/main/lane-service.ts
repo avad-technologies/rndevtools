@@ -2169,9 +2169,15 @@ export class LaneService {
 			// there.
 			if (error instanceof LaneBackendError) {
 				const current = this.#store.get(lane.id);
+				// A lane stopped meanwhile stays stopped, by its own stop, as below.
+				if (!current || this.#stoppingLanes.has(lane.id)) {
+					this.#releaseBackend(lane.id);
+					throw new Error(
+						`Lane ${lane.id} stopped while its backend was being ensured.`
+					);
+				}
 				const stopped =
 					metroAlive &&
-					current !== undefined &&
 					isYieldedSummary(error.summary) &&
 					(await this.#stopYieldedRequiredMetro(current, error.summary));
 				if (!stopped) {
