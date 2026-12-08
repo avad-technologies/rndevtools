@@ -4461,6 +4461,13 @@ describe('LaneService', () => {
 					expect(refused.error).toBe(
 						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
 					);
+					// The receipt carries the yield, so whoever asked is told that
+					// keeping the app's value or using the backend is the user's call.
+					expect(refused.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
 					expect(simulator.actions).toEqual([]);
 					expect(backends.ensured).toEqual([]);
 					expect(spawnedEnv).toEqual([]);
@@ -4844,6 +4851,45 @@ describe('LaneService', () => {
 					]);
 				});
 
+				it("refuses a required lane up that resumes a stopped Metro whose app came to list a name the backend sets, as the user's call", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					metro.deadPids.add(started.lane?.metroPid as number);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					simulator.state = simulatorState([
+						{ udid: UDID, state: 'shutdown' },
+						{ udid: OTHER_UDID, state: 'booted' },
+					]);
+					simulator.actions.length = 0;
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toBe(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
+					);
+					expect(refused.lane?.id).toBe(started.lane?.id);
+					// The receipt carries the yield, so whoever asked is told that
+					// keeping the app's value or using the backend is the user's call.
+					expect(refused.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(simulator.actions).toEqual([]);
+					expect(backends.ensured).toHaveLength(1);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
 				it("stops a required lane's Metro when a lane up finds its app lists a name the backend sets, and refuses that lane up", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({
@@ -4869,6 +4915,13 @@ describe('LaneService', () => {
 					expect(refused.error).toBe(
 						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
 					);
+					// The receipt carries the yield, so whoever asked is told that
+					// keeping the app's value or using the backend is the user's call.
+					expect(refused.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
 					expect(simulator.actions).toEqual([]);
 					expect(backends.ensured).toHaveLength(1);
 					expect(backends.yielded).toEqual([started.lane?.id]);
@@ -5555,6 +5608,13 @@ describe('LaneService', () => {
 					expect(refused.error).toBe(
 						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
 					);
+					// The receipt carries the yield, so whoever asked is told that
+					// keeping the app's value or using the backend is the user's call.
+					expect(refused.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
 					expect(simulator.actions).toEqual([]);
 					// The lane keeps its auto backend: a plain lane up completes, and
 					// keeps the Metro that never had the backend's values.

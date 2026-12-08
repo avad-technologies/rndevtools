@@ -59,6 +59,7 @@ import {
 import { waitForJob } from './job-wait';
 import { laneRetryRecovery, laneUpCommand, shellWord } from './lane-agent-text';
 import {
+	BackendOwnedNameError,
 	backendOwnedNameProblem,
 	laneEnvProblem,
 	METRO_OWNERSHIP_PROOF_TIMEOUT_MS,
@@ -255,16 +256,20 @@ type BackendDecision = {
 	late?: Promise<LaneBackendLateAttach> | undefined;
 };
 
-/** A `required` lane start refused over its backend; the receipt carries why. */
+/**
+ * A `required` lane start refused over its backend; the receipt carries
+ * why. `message` stands for the summary's words, for a refusal before boot.
+ */
 class LaneBackendError extends Error {
 	readonly summary: LaneBackendSummary;
 
-	constructor(summary: LaneBackendSummary) {
+	constructor(summary: LaneBackendSummary, message?: string) {
 		const state = summary.reason
 			? `${summary.status} (${summary.reason})`
 			: summary.status;
 		super(
-			`This lane requires its local backend, which is ${state}.${summary.reasonText ? ` ${summary.reasonText}` : ''}`
+			message ??
+				`This lane requires its local backend, which is ${state}.${summary.reasonText ? ` ${summary.reasonText}` : ''}`
 		);
 		this.summary = summary;
 	}
@@ -1536,7 +1541,7 @@ export class LaneService {
 			? this.#slimRequest(input.slimProfileId)
 			: undefined;
 		const backendPolicy = this.#backendPolicy(input.backend, environment);
-		await this.#metro.checkStart({
+		await this.#checkMetroStart({
 			worktreePath: appDirectory,
 			...(environment.metroEnv ? { metroEnv: environment.metroEnv } : {}),
 			...this.#backendEnvNames(backendPolicy),
@@ -1544,6 +1549,29 @@ export class LaneService {
 		const declaredEnvNames =
 			backendPolicy === 'off' ? [] : await this.#declaredEnvNames(appDirectory);
 		return { identity, slimRequest, backendPolicy, declaredEnvNames };
+	}
+
+	/**
+	 * The Metro preflight of a lane start. A `required` lane whose app lists
+	 * a name its backend sets is refused in the preflight's words, as the
+	 * lane's backend refusal: the receipt carries the yield, so whoever
+	 * asked is told that keeping the app's value or using the backend is the
+	 * user's call.
+	 */
+	async #checkMetroStart(
+		input: Parameters<MetroSupervisorPort['checkStart']>[0]
+	): Promise<void> {
+		try {
+			await this.#metro.checkStart(input);
+		} catch (error) {
+			if (error instanceof BackendOwnedNameError) {
+				throw new LaneBackendError(
+					laneBackendYieldedSummary('required', [error.envName]),
+					error.message
+				);
+			}
+			throw error;
+		}
 	}
 
 	/**
@@ -2089,7 +2117,7 @@ export class LaneService {
 			reservation.port = lane.port;
 			// As for a new lane, a Metro the desktop's environment would refuse
 			// fails the lane up before its Simulator boots or its backend starts.
-			await this.#metro.checkStart({
+			await this.#checkMetroStart({
 				worktreePath: laneAppDirectory(lane),
 				...(environment.metroEnv ? { metroEnv: environment.metroEnv } : {}),
 				...this.#backendEnvNames(startPolicy),
@@ -2112,7 +2140,10 @@ export class LaneService {
 						current,
 						laneBackendYieldedSummary('required', owned)
 					);
-					throw new Error(backendOwnedNameProblem(first));
+					throw new LaneBackendError(
+						laneBackendYieldedSummary('required', owned),
+						backendOwnedNameProblem(first)
+					);
 				}
 			}
 		}

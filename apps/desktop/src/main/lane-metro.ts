@@ -419,7 +419,9 @@ function checkedLaneEnv(
  * is read, so a refused name is never reported as missing from it. A name a
  * layer above the app's sets is that layer's alone: Expo's dev bundle reads
  * EXPO_PUBLIC_* from the app's .env files over Metro's environment, so the
- * app would see the file's value and the lane would report the other.
+ * app would see the file's value and the lane would report the other. A name
+ * the local backend sets is refused after these, as the lane's backend
+ * refusal (BackendOwnedNameError).
  */
 function declaredNameProblem(
 	name: string,
@@ -451,9 +453,6 @@ function declaredNameProblem(
 	if (owners.metroEnv.has(name)) {
 		return refused("the lane's environment sets in metroEnv");
 	}
-	if (owners.backend.has(name)) {
-		return backendOwnedNameProblem(name);
-	}
 	return undefined;
 }
 
@@ -464,6 +463,20 @@ function declaredNameProblem(
  */
 export function backendOwnedNameProblem(name: string): string {
 	return `.rndevtools.json lane.envNames lists ${name}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`;
+}
+
+/**
+ * The preflight's refusal of a name the local backend sets, in its words.
+ * The lane service gives it as the lane's backend refusal, so whoever
+ * asked is told that the choice is the user's.
+ */
+export class BackendOwnedNameError extends Error {
+	readonly envName: string;
+
+	constructor(name: string) {
+		super(backendOwnedNameProblem(name));
+		this.envName = name;
+	}
 }
 
 /** Explicit app inputs from the current worktree, used only at Metro spawn. */
@@ -477,6 +490,7 @@ async function readProjectMetroEnv(
 	for (const name of envNames) {
 		const problem = declaredNameProblem(name, stripped, owners);
 		if (problem) throw new Error(problem);
+		if (owners.backend.has(name)) throw new BackendOwnedNameError(name);
 	}
 	const file = await readBoundedText(
 		path.join(appDirectory, '.env.local'),
