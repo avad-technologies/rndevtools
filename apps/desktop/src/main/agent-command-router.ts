@@ -1653,9 +1653,10 @@ function laneUpResult(receipt: LaneOperationReceipt, asked: LaneLaunchAsk) {
 				? `Lane ${receipt.lane.id} did not ${laneVerb(asked)}: ${failure}`
 				: failure,
 			retryable: true,
-			// A name the app lists that the backend sets is the user's call.
+			// A name the app lists that the backend sets is the user's call: the
+			// yield, which `shadowed` (a name only an .env file sets) is not.
 			recovery:
-				backend.reason === 'dotenv-shadowed'
+				backend.status === 'skipped' && backend.reason === 'dotenv-shadowed'
 					? LANE_BACKEND_YIELD_RECOVERY
 					: 'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
 		});

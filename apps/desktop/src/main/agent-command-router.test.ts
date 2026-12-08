@@ -5693,6 +5693,29 @@ describe('agent command router', () => {
 			).rejects.toMatchObject({
 				recovery: expect.not.stringContaining('to start the lane without it'),
 			});
+
+			// An app .env file sets a name the app does not list: the stack
+			// serves the lane, and the generic recovery applies.
+			backend = {
+				policy: 'required',
+				status: 'shadowed',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+				warnings: ['dotenv-shadowed'],
+				reasonText:
+					".env:1 sets EXAMPLE_API_URL; Expo reads it instead of the lane's value. Remove it from the app's .env files.",
+			};
+			await expect(
+				handler({ ...up, backend: 'required' }, context)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery: expect.stringContaining('to start the lane without it'),
+			});
+			await expect(
+				handler({ ...up, backend: 'required' }, context)
+			).rejects.toMatchObject({
+				recovery: expect.not.stringContaining('lane.envNames'),
+			});
 		});
 	});
 });
