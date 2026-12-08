@@ -685,6 +685,34 @@ describe('ensureForLane', () => {
 		expect(attached(h, stackId)).toEqual([]);
 	});
 
+	it('tells a lane that yields as local Supabase is turned off during its ask that the local backend needs it on', async () => {
+		const { h, repo } = await setup();
+		// Turned off while the ask reads the worktree, after it found it on.
+		const facts = h.engine.worktreeFacts.bind(h.engine);
+		vi.spyOn(h.engine, 'worktreeFacts').mockImplementation(async (...args) => {
+			const read = await facts(...args);
+			await h.engine.policyStore.setEnabled(false, h.clock.now);
+			h.engine.syncActivation();
+			return read;
+		});
+		const answer = checked(
+			await h.engine.ensureForLane(
+				input(repo, {
+					policy: 'required',
+					declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+				})
+			)
+		);
+		expect(answer.summary).toMatchObject({
+			policy: 'required',
+			status: 'skipped',
+			reason: 'dotenv-shadowed',
+		});
+		expect(answer.summary.reasonText).toContain(
+			"o use the local backend, turn local Supabase on in RN Devtools and remove it from lane.envNames and from the app's .env files."
+		);
+	});
+
 	it('lets go of a lane the lane service yields, until an ensure serves it again', async () => {
 		const { h, repo, stackId } = await setup();
 		h.lanes.lanes = [

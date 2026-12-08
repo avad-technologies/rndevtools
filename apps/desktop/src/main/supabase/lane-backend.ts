@@ -362,7 +362,11 @@ export async function ensureSupabaseForLane(
 		// the backend's values out of a Metro that still has them. An app with
 		// no backend here is answered as any such app.
 		if (!refused || !NO_BACKEND_REASONS.has(refused.reason)) {
-			const yielded = yieldedAnswer(engine, input);
+			// Local Supabase turned off as the worktree was read: the text says
+			// to turn it on, as above.
+			const yielded = yieldedAnswer(engine, input, {
+				off: refused?.reason === 'disabled',
+			});
 			if (yielded) return { summary: yielded.summary };
 		}
 		if (refused || !facts?.expectedStackId) {

@@ -1628,7 +1628,7 @@ function supabaseDoctor(
  * app's own value may point at a hosted project, so the user decides.
  */
 const LANE_BACKEND_YIELD_RECOVERY =
-	"The app sets that name itself in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's value, or to use the local backend, which needs the name out of lane.envNames and its value out of the app's .env files. Switch the backend only on their word, and leave the .env files to them.";
+	"The app sets that name itself in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's value, or to use the local backend, which needs the steps the message gives. Switch the backend only on their word, and leave the .env files to them.";
 
 /**
  * For a required lane whose app's .env file sets a name the local backend

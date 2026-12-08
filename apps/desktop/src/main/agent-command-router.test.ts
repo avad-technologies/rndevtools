@@ -5682,11 +5682,14 @@ describe('agent command router', () => {
 				reasonText:
 					'.rndevtools.json lane.envNames lists EXAMPLE_API_URL, which the local backend sets.',
 			};
+			// What the local backend needs is the message's: while local
+			// Supabase is off, that includes turning it on.
 			await expect(
 				handler({ ...up, backend: 'required' }, context)
 			).rejects.toMatchObject({
 				code: 'lane_failed',
-				recovery: expect.stringContaining('Ask the user whether'),
+				recovery:
+					"The app sets that name itself in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's value, or to use the local backend, which needs the steps the message gives. Switch the backend only on their word, and leave the .env files to them.",
 			});
 			await expect(
 				handler({ ...up, backend: 'required' }, context)
