@@ -347,23 +347,48 @@ describe('ensureForLane', () => {
 		expect(required.laneEnv).toBeUndefined();
 	});
 
-	it("names every name the app's .env files set over the lane's, where it is first set", async () => {
+	it("names every place the app's .env files set a name over the lane's, after the remedy", async () => {
 		const { h, repo } = await setup({
 			appDotenv: [
 				'EXPO_PUBLIC_SUPABASE_URL=https://example.com',
 				'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_hosted_example',
-				'EXPO_PUBLIC_SUPABASE_URL=https://example.com',
 				'',
 			].join('\n'),
 		});
+		// A name the app's .env.local sets as well: taking it out of .env
+		// alone would only be refused again for .env.local.
+		await writeFile(
+			path.join(repo, '.env.local'),
+			'EXPO_PUBLIC_SUPABASE_URL=https://example.com\n'
+		);
+		await h.engine.refreshRepositories({ fresh: true });
 		const required = checked(
 			await h.engine.ensureForLane(input(repo, { policy: 'required' }))
 		);
 		expect(required.summary).toMatchObject({
 			status: 'shadowed',
 			reasonText:
-				".env:1 sets EXPO_PUBLIC_SUPABASE_URL, .env:2 sets EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY; Expo reads them instead of the lane's values. Remove them from the app's .env files.",
+				"Remove from the app's .env files what Expo reads instead of the lane's values: .env:1 sets EXPO_PUBLIC_SUPABASE_URL, .env:2 sets EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, .env.local:1 sets EXPO_PUBLIC_SUPABASE_URL.",
 		});
+	});
+
+	it('keeps the remedy of a shadowed refusal whose places pass its bound', async () => {
+		const { h, repo } = await setup({
+			appDotenv: `${Array.from(
+				{ length: 40 },
+				() => 'EXPO_PUBLIC_SUPABASE_URL=https://example.com'
+			).join('\n')}\n`,
+		});
+		const required = checked(
+			await h.engine.ensureForLane(input(repo, { policy: 'required' }))
+		);
+		const text = required.summary.reasonText ?? '';
+		// One name in many places: the bound cuts places, never the remedy.
+		expect(text).toMatch(
+			/^Remove from the app's \.env files what Expo reads instead of the lane's value: \.env:1 sets EXPO_PUBLIC_SUPABASE_URL, \.env:2 sets EXPO_PUBLIC_SUPABASE_URL, /
+		);
+		expect(Array.from(text).length).toBeLessThanOrEqual(1024);
+		expect(text).not.toContain('.env:40 sets');
 	});
 
 	it('yields a lane whose app lists a mapped name: no values, no stack start, no hold', async () => {
