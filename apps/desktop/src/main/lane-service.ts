@@ -2859,6 +2859,9 @@ export class LaneService {
 		}
 		const policy = this.#runningPolicy(lane) ?? 'auto';
 		if (policy === 'off') {
+			// A lane that runs off has no backend, so a refused ask for one ends
+			// here and the port lets go of the lane: its app opens again.
+			this.#releaseBackend(laneId);
 			const restarted = await this.#respawnMetro(lane, environment, undefined);
 			if (reopensDevClient(restarted)) {
 				await this.launchLane(laneId, undefined, undefined, signal);
@@ -2962,7 +2965,9 @@ export class LaneService {
 	 * that went through, gave it. A refused lane up records the policy it
 	 * asked for, so that its retry asks the same and a launch waits for that
 	 * backend, but the lane runs on as it was: its Metro restarts, and stops
-	 * for a yield, by the policy it runs.
+	 * for a yield, by the policy it runs. A Metro restart ends such an ask:
+	 * it records the policy the lane runs, and lets go of the backend of a
+	 * lane that runs `off`.
 	 */
 	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
 		return lane.backendPolicy ?? this.#backendRecords.get(lane.id)?.policy;
