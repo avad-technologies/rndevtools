@@ -236,6 +236,12 @@ type LaneBackendRecord = {
 	metro?: 'restarted' | 'unchanged' | 'needs-restart' | undefined;
 	/** The lane's own word on its backend, such as a restart that failed. */
 	note?: string | undefined;
+	/**
+	 * Set when a refused ask let go of the lane, which then holds no stack:
+	 * a Metro restart leaves it as it is (#restartMetroNow). The port's next
+	 * answer for the lane makes a record without it.
+	 */
+	unheld?: true | undefined;
 };
 
 /** An ensure in flight; its answer never rejects. */
@@ -2219,13 +2225,16 @@ export class LaneService {
 						// policy, holds no stack, though one served the refused ask:
 						// the port lets go of it, and the ask stays recorded without
 						// that stack, so the lane goes on saying why it was refused
-						// whatever becomes of the stack.
+						// whatever becomes of the stack, until its next lane up that
+						// goes through. A Metro restart the stack asked for meanwhile
+						// leaves it as it is (#restartMetroNow).
 						const {
 							stackId: _stackId,
 							apiUrl: _apiUrl,
 							...unheld
 						} = error.summary;
-						this.#recordBackend(lane.id, policy, unheld);
+						const record = this.#recordBackend(lane.id, policy, unheld);
+						record.unheld = true;
 						this.#detachBackend(lane.id);
 					}
 					this.#touch();
@@ -2819,10 +2828,13 @@ export class LaneService {
 	 * `detach` the new Metro gets no backend values. For every other reason
 	 * the backend port is asked for the lane's values again (ensureForLane
 	 * with waitMs 0, which must answer from the port's own records rather than
-	 * wait on the work that asked for this restart). The lane keeps its id,
-	 * port, and log, the old Metro is stopped only once its PID is proven to
-	 * be this lane's, and a dev client that was open relaunches against the
-	 * new Metro. A launch still held back stays for launchDeferred.
+	 * wait on the work that asked for this restart). A lane that a refused
+	 * ask let go of holds no stack, so every other reason leaves it as it
+	 * is: the stack asked for such a restart while the ask held the lane.
+	 * The lane keeps its id, port, and log, the old Metro is stopped only
+	 * once its PID is proven to be this lane's, and a dev client that was
+	 * open relaunches against the new Metro. A launch still held back stays
+	 * for launchDeferred.
 	 */
 	async restartMetro(
 		laneId: string,
@@ -2872,11 +2884,16 @@ export class LaneService {
 			this.#touch();
 			return;
 		}
+		if (previous?.unheld) {
+			// A refused ask let go of the lane, which holds no stack. A restart
+			// the stack asked for while the ask held the lane comes after that,
+			// and leaves its Metro, its app and the refused ask as they were.
+			throw new Error(
+				`Lane ${laneId} holds no stack since its ask for a local backend was refused, so its Metro was left as it was.`
+			);
+		}
 		const policy = this.#runningPolicy(lane) ?? 'auto';
 		if (policy === 'off') {
-			// A lane that runs off has no backend, so a refused ask for one ends
-			// here and the port lets go of the lane: its app opens again.
-			this.#releaseBackend(laneId);
 			const restarted = await this.#respawnMetro(lane, environment, undefined);
 			if (reopensDevClient(restarted)) {
 				await this.launchLane(laneId, undefined, undefined, signal);
@@ -2981,10 +2998,11 @@ export class LaneService {
 	 * kept one. A refused lane up records the policy it asked for, so that
 	 * its retry asks the same and a launch waits for that backend, but the
 	 * lane runs on as it was: its Metro restarts, and stops for a yield, by
-	 * the policy it runs, never by that record. A lane that runs `off`, or
-	 * none, holds no stack meanwhile. Its next lane up that goes through
-	 * ends such an ask, as does a Metro restart: it records the policy the
-	 * lane runs, and lets go of the backend of a lane that runs `off`.
+	 * the policy it runs, never by that record. Its next lane up that goes
+	 * through ends such an ask. A lane that runs `auto` or `required` keeps
+	 * its hold meanwhile, and a Metro restart ends the ask too, recording the
+	 * policy the lane runs. One that runs `off`, or none, holds no stack
+	 * meanwhile, and a Metro restart leaves it as it is.
 	 */
 	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
 		return lane.backendPolicy;
