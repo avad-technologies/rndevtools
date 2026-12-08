@@ -462,6 +462,27 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 	return { promise, resolve };
 }
 
+/**
+ * Waits in real time, up to `timeoutMs`, for `assertion` to pass. Unlike
+ * vi.waitFor it leaves faked timers alone while it polls, so a test that
+ * fakes setInterval starts each timed pass itself.
+ */
+async function untilPasses(
+	assertion: () => void,
+	timeoutMs: number
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		try {
+			assertion();
+			return;
+		} catch (error) {
+			if (Date.now() > deadline) throw error;
+			await wait(10);
+		}
+	}
+}
+
 /** What the backend port maps for a lane's Metro: public values only. */
 function backendEnv(apiUrl = API_URL): Record<string, string> {
 	return { [URL_NAME]: apiUrl, [KEY_NAME]: PUBLISHABLE_KEY };
@@ -2838,32 +2859,33 @@ describe('LaneService', () => {
 				.spyOn(store, 'upsert')
 				.mockRejectedValue(new Error('Disk full.'));
 			vi.advanceTimersByTime(5_000);
-			// A pass can outlast waitFor's one-second default on a loaded
-			// machine, as when every test file runs at once.
-			await vi.waitFor(
+			// A pass can take seconds on a loaded machine, as when every test
+			// file runs at once. The waits poll in real time and start no pass
+			// of their own, and the test's timeout covers both.
+			await untilPasses(
 				() =>
 					expect(service.getState().error).toBe(
 						'Lane status could not be refreshed: Disk full.'
 					),
-				{ timeout: 10_000 }
+				10_000
 			);
 			failed.mockRestore();
 			vi.advanceTimersByTime(5_000);
-			await vi.waitFor(
-				() =>
-					expect(service.getState()).toMatchObject({
-						lanes: [{ id: started.lane?.id, metro: 'ready' }],
-					}),
-				{ timeout: 10_000 }
-			);
-			expect(service.getState().error).toBeUndefined();
+			// A pass shows the lane ready as it starts writing it down, and
+			// clears the error only when it ends, after that write.
+			await untilPasses(() => {
+				expect(service.getState()).toMatchObject({
+					lanes: [{ id: started.lane?.id, metro: 'ready' }],
+				});
+				expect(service.getState().error).toBeUndefined();
+			}, 10_000);
 			await nextTurn();
 			expect(unhandled).toEqual([]);
 		} finally {
 			vi.useRealTimers();
 			process.off('unhandledRejection', onUnhandled);
 		}
-	});
+	}, 30_000);
 
 	it('retries saving lane health the disk refused until a pass saves it', async () => {
 		await service.stop();
