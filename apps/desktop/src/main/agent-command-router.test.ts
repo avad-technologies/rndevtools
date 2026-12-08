@@ -5806,5 +5806,63 @@ describe('agent command router', () => {
 				),
 			});
 		});
+
+		it("retries a first lane up refused over the app's files with the flags it was given", async () => {
+			const { dependencies } = fixture();
+			const state: LaneState = {
+				revision: 1,
+				updatedAt: now,
+				environments: [...DEFAULT_LANE_ENVIRONMENTS],
+				lanes: [],
+				worktrees: [],
+				repositories: [],
+				deviceRequests: [],
+			};
+			// A first lane up refused for its backend stores no lane.
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				lanes: {
+					getState: () => state,
+					refresh: async () => state,
+					runOperation: async (operation: LaneOperation) => ({
+						actionId: operation.actionId,
+						kind: operation.kind,
+						completed: false,
+						backend: {
+							policy: 'required',
+							status: 'shadowed',
+							reason: 'dotenv-shadowed',
+							appEnvNames: [],
+							warnings: ['dotenv-shadowed'],
+							reasonText:
+								"Remove EXAMPLE_API_URL from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets EXAMPLE_API_URL.",
+						},
+					}),
+				},
+			});
+			// Its retry starts the lane it asked for: in its environment, on its
+			// Simulator and port, with its profile.
+			await expect(
+				handler(
+					{
+						kind: 'lane',
+						operation: 'up',
+						worktreePath: WORKTREE,
+						environment: 'staging',
+						udid: OTHER_UDID,
+						preferredPort: 8_210,
+						slimProfileId: 'example-profile',
+						backend: 'required',
+						launch: false,
+					},
+					context
+				)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery: expect.stringContaining(
+					`run \`rndevtools lane --operation up --worktree <app directory> --environment staging --udid ${OTHER_UDID} --preferred-port 8210 --slim example-profile --backend required --launch=false\`, or`
+				),
+			});
+		});
 	});
 });

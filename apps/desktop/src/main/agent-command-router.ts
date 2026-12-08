@@ -1624,16 +1624,46 @@ function supabaseDoctor(
 	}
 }
 
+/** What a lane up was given besides its app directory, launch and backend. */
+type LaneUpFlags = {
+	environment?: string | undefined;
+	udid?: string | undefined;
+	preferredPort?: number | undefined;
+	slimProfileId?: string | undefined;
+};
+
+/** `flags` as the CLI takes them, each with the space before it. */
+function laneUpFlags(flags: LaneUpFlags): string {
+	return [
+		flags.environment === undefined
+			? ''
+			: ` --environment ${shellWord(flags.environment)}`,
+		flags.udid === undefined ? '' : ` --udid ${shellWord(flags.udid)}`,
+		flags.preferredPort === undefined
+			? ''
+			: ` --preferred-port ${flags.preferredPort}`,
+		flags.slimProfileId === undefined
+			? ''
+			: ` --slim ${shellWord(flags.slimProfileId)}`,
+	].join('');
+}
+
 /**
  * The lane up to run once the user has fixed what kept a lane up from
- * its required backend: the refused one, with `--backend required`, as
- * the lane's own lane up when the lane exists, asking what the refused
- * one asked of its launch.
+ * its required backend: the refused one, with `--backend required`,
+ * asking what the refused one asked of its launch. For a stored lane it
+ * is the lane's own lane up, which resumes the lane on its Simulator.
+ * A first lane up stored no lane, so its retry is given again the
+ * `flags` it was given: its environment, Simulator, port and profile.
  */
-function laneUpRequired(lane: Lane | undefined, asked: LaneLaunchAsk): string {
+function laneUpRequired(
+	lane: Lane | undefined,
+	asked: LaneLaunchAsk,
+	flags: LaneUpFlags
+): string {
 	const up = lane
 		? laneUpCommand(lane)
-		: 'rndevtools lane --operation up --worktree <app directory>';
+		: `rndevtools lane --operation up --worktree <app directory>${laneUpFlags(flags)}`;
 	const launch =
 		laneVerb(asked) === 'start'
 			? ' --launch=false'
@@ -1664,9 +1694,14 @@ function laneBackendShadowedRecovery(retry: string): string {
 /**
  * What lane up says about the worktree's local Supabase: the job to follow
  * while it is still starting, and why a lane that required it failed.
- * `asked` is how the lane up asked for its launch (see laneReceiptResult).
+ * `asked` is how the lane up asked for its launch (see laneReceiptResult),
+ * and `flags` what else it was given.
  */
-function laneUpResult(receipt: LaneOperationReceipt, asked: LaneLaunchAsk) {
+function laneUpResult(
+	receipt: LaneOperationReceipt,
+	asked: LaneLaunchAsk,
+	flags: LaneUpFlags
+) {
 	const backend = receipt.backend;
 	if (
 		!receipt.completed &&
@@ -1689,9 +1724,11 @@ function laneUpResult(receipt: LaneOperationReceipt, asked: LaneLaunchAsk) {
 			// the lane's value (`shadowed`, whose stack did start).
 			recovery:
 				backend.status === 'skipped' && backend.reason === 'dotenv-shadowed'
-					? laneBackendYieldRecovery(laneUpRequired(receipt.lane, asked))
+					? laneBackendYieldRecovery(laneUpRequired(receipt.lane, asked, flags))
 					: backend.status === 'shadowed'
-						? laneBackendShadowedRecovery(laneUpRequired(receipt.lane, asked))
+						? laneBackendShadowedRecovery(
+								laneUpRequired(receipt.lane, asked, flags)
+							)
 						: 'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
 		});
 	}
@@ -2621,11 +2658,20 @@ function createRoutes({
 								next: `No free Simulator: ${receipt.deviceRequest.message} RN Devtools is asking the user to start this lane on an existing Simulator or a new clone. Poll \`rndevtools lane --operation ls\`; the deviceRequests entry with id ${receipt.deviceRequest.id} reports fulfilled with a laneId, or dismissed. A fulfilled request whose lane did not launch says so in its message, with the command that launches it again.`,
 							};
 						}
-						return laneUpResult(receipt, {
-							operation: 'up',
-							launch: command.launch ?? true,
-							restart: command.restart,
-						});
+						return laneUpResult(
+							receipt,
+							{
+								operation: 'up',
+								launch: command.launch ?? true,
+								restart: command.restart,
+							},
+							{
+								environment: command.environment,
+								udid: command.udid,
+								preferredPort: command.preferredPort,
+								slimProfileId: command.slimProfileId,
+							}
+						);
 					}
 					case 'launch': {
 						const lane = laneForTarget(lanes.getState(), command);
