@@ -5691,7 +5691,7 @@ describe('agent command router', () => {
 			).rejects.toMatchObject({
 				code: 'lane_failed',
 				recovery:
-					"The app sets those names itself, in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's values, or to use the local backend: take the steps the message gives, then run `rndevtools lane --operation up --worktree <app directory> --backend required`. Switch the backend only on their word, and leave the .env files to them.",
+					'The message names what the app sets itself, in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps what the app sets, or to use the local backend, which needs them to take the steps the message gives: once they have, run `rndevtools lane --operation up --worktree <app directory> --backend required`. Switch the backend only on their word, and leave the .env files to them.',
 			});
 			await expect(
 				handler({ ...up, backend: 'required' }, context)
@@ -5716,7 +5716,94 @@ describe('agent command router', () => {
 			).rejects.toMatchObject({
 				code: 'lane_failed',
 				recovery:
-					"An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take the names the message gives out of the app's .env files, then run `rndevtools lane --operation up --worktree <app directory> --backend required`, or to start the lane with `--backend off`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.",
+					"An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take the names the message gives out of the app's .env files themselves, after which run `rndevtools lane --operation up --worktree <app directory> --backend required`, or to start the lane with `--backend off`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.",
+			});
+		});
+
+		it("retries a lane up refused over the app's files as the lane up it was, with backend required", async () => {
+			const { dependencies } = fixture();
+			const lane: Lane = {
+				id: 'lane-11111111-2222-4333-8444-555555555555',
+				worktreePath: WORKTREE,
+				branch: 'feat-checkout',
+				simulatorUdid: UDID,
+				environment: 'staging',
+				port: 8_200,
+				metro: 'ready',
+				logPath: '/Users/dev/lane.log',
+				startedAt: now,
+			};
+			const state: LaneState = {
+				revision: 1,
+				updatedAt: now,
+				environments: [...DEFAULT_LANE_ENVIRONMENTS],
+				lanes: [],
+				worktrees: [],
+				repositories: [],
+				deviceRequests: [],
+			};
+			let backend: LaneOperationReceipt['backend'];
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				lanes: {
+					getState: () => state,
+					refresh: async () => state,
+					runOperation: async (operation: LaneOperation) => ({
+						actionId: operation.actionId,
+						kind: operation.kind,
+						completed: false,
+						lane,
+						...(backend ? { backend } : {}),
+					}),
+				},
+			});
+			const up = {
+				kind: 'lane',
+				operation: 'up',
+				worktreePath: WORKTREE,
+				environment: 'staging',
+				backend: 'required',
+			} as const;
+			const retry = `rndevtools lane --operation up --worktree ${WORKTREE} --environment staging --backend required`;
+			backend = {
+				policy: 'required',
+				status: 'shadowed',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+				warnings: ['dotenv-shadowed'],
+				reasonText:
+					"Remove from the app's .env files what Expo reads instead of the lane's value: .env:1 sets EXAMPLE_API_URL.",
+			};
+			// A lane up that asked for no launch is retried without one.
+			await expect(
+				handler({ ...up, launch: false }, context)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery: expect.stringContaining(
+					`run \`${retry} --launch=false\`, or`
+				),
+			});
+			// One that restarted the app is retried with a restart.
+			await expect(
+				handler({ ...up, restart: true }, context)
+			).rejects.toMatchObject({
+				recovery: expect.stringContaining(`run \`${retry} --restart\`, or`),
+			});
+			backend = {
+				policy: 'required',
+				status: 'skipped',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+				warnings: ['dotenv-shadowed'],
+				reasonText:
+					'.rndevtools.json lane.envNames lists EXAMPLE_API_URL, which the local backend sets.',
+			};
+			await expect(
+				handler({ ...up, launch: false }, context)
+			).rejects.toMatchObject({
+				recovery: expect.stringContaining(
+					`once they have, run \`${retry} --launch=false\`.`
+				),
 			});
 		});
 	});

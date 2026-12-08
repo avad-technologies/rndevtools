@@ -75,6 +75,7 @@ import { type JobService, TERMINAL_JOB_STATUSES, waitForJob } from './job-wait';
 import {
 	type LaneLaunchAsk,
 	laneRetryRecovery,
+	laneUpCommand,
 	laneVerb,
 	shellWord,
 } from './lane-agent-text';
@@ -1624,19 +1625,41 @@ function supabaseDoctor(
 }
 
 /**
- * For a required lane whose app lists a name the local backend sets: the
- * app's own value may point at a hosted project, so the user decides.
+ * The lane up to run once the user has fixed what kept a lane up from
+ * its required backend: the refused one, with `--backend required`, as
+ * the lane's own lane up when the lane exists, asking what the refused
+ * one asked of its launch.
  */
-const LANE_BACKEND_YIELD_RECOVERY =
-	"The app sets those names itself, in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's values, or to use the local backend: take the steps the message gives, then run `rndevtools lane --operation up --worktree <app directory> --backend required`. Switch the backend only on their word, and leave the .env files to them.";
+function laneUpRequired(lane: Lane | undefined, asked: LaneLaunchAsk): string {
+	const up = lane
+		? laneUpCommand(lane)
+		: 'rndevtools lane --operation up --worktree <app directory>';
+	const launch =
+		laneVerb(asked) === 'start'
+			? ' --launch=false'
+			: asked.restart
+				? ' --restart'
+				: '';
+	return `${up} --backend required${launch}`;
+}
+
+/**
+ * For a required lane whose app lists a name the local backend sets: the
+ * app's own value may point at a hosted project, so the user decides, and
+ * takes the steps, which change the app's own files.
+ */
+function laneBackendYieldRecovery(retry: string): string {
+	return `The message names what the app sets itself, in .rndevtools.json lane.envNames. Ask the user whether to start the lane with \`--backend auto\` or \`--backend off\`, which keeps what the app sets, or to use the local backend, which needs them to take the steps the message gives: once they have, run \`${retry}\`. Switch the backend only on their word, and leave the .env files to them.`;
+}
 
 /**
  * For a required lane whose app's .env file sets a name the local backend
  * sets that the app does not list: Expo's bundle reads the file's value
  * over the lane's under any backend, so the user decides.
  */
-const LANE_BACKEND_SHADOWED_RECOVERY =
-	"An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take the names the message gives out of the app's .env files, then run `rndevtools lane --operation up --worktree <app directory> --backend required`, or to start the lane with `--backend off`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.";
+function laneBackendShadowedRecovery(retry: string): string {
+	return `An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take the names the message gives out of the app's .env files themselves, after which run \`${retry}\`, or to start the lane with \`--backend off\`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.`;
+}
 
 /**
  * What lane up says about the worktree's local Supabase: the job to follow
@@ -1666,9 +1689,9 @@ function laneUpResult(receipt: LaneOperationReceipt, asked: LaneLaunchAsk) {
 			// the lane's value (`shadowed`, whose stack did start).
 			recovery:
 				backend.status === 'skipped' && backend.reason === 'dotenv-shadowed'
-					? LANE_BACKEND_YIELD_RECOVERY
+					? laneBackendYieldRecovery(laneUpRequired(receipt.lane, asked))
 					: backend.status === 'shadowed'
-						? LANE_BACKEND_SHADOWED_RECOVERY
+						? laneBackendShadowedRecovery(laneUpRequired(receipt.lane, asked))
 						: 'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
 		});
 	}
