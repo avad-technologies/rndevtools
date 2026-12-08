@@ -1631,6 +1631,14 @@ const LANE_BACKEND_YIELD_RECOVERY =
 	"The app sets that name itself in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's value, or to use the local backend, which needs the name out of lane.envNames and its value out of the app's .env files. Switch the backend only on their word, and leave the .env files to them.";
 
 /**
+ * For a required lane whose app's .env file sets a name the local backend
+ * sets that the app does not list: Expo's bundle reads the file's value
+ * over the lane's under any backend, so the user decides.
+ */
+const LANE_BACKEND_SHADOWED_RECOVERY =
+	"An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take that name out of the app's .env files and run this lane up again, or to start the lane with `--backend off`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.";
+
+/**
  * What lane up says about the worktree's local Supabase: the job to follow
  * while it is still starting, and why a lane that required it failed.
  * `asked` is how the lane up asked for its launch (see laneReceiptResult).
@@ -1653,12 +1661,15 @@ function laneUpResult(receipt: LaneOperationReceipt, asked: LaneLaunchAsk) {
 				? `Lane ${receipt.lane.id} did not ${laneVerb(asked)}: ${failure}`
 				: failure,
 			retryable: true,
-			// A name the app lists that the backend sets is the user's call: the
-			// yield, which `shadowed` (a name only an .env file sets) is not.
+			// What the app's own files set is the user's call: a name it lists
+			// that the backend sets (the yield), or one an .env file sets over
+			// the lane's value (`shadowed`, whose stack did start).
 			recovery:
 				backend.status === 'skipped' && backend.reason === 'dotenv-shadowed'
 					? LANE_BACKEND_YIELD_RECOVERY
-					: 'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
+					: backend.status === 'shadowed'
+						? LANE_BACKEND_SHADOWED_RECOVERY
+						: 'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
 		});
 	}
 	const result = laneReceiptResult(receipt, asked);

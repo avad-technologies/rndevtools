@@ -5695,7 +5695,8 @@ describe('agent command router', () => {
 			});
 
 			// An app .env file sets a name the app does not list: the stack
-			// serves the lane, and the generic recovery applies.
+			// serves the lane, but Expo reads the file's value under any
+			// backend, so the user decides and no switch to auto is offered.
 			backend = {
 				policy: 'required',
 				status: 'shadowed',
@@ -5709,12 +5710,8 @@ describe('agent command router', () => {
 				handler({ ...up, backend: 'required' }, context)
 			).rejects.toMatchObject({
 				code: 'lane_failed',
-				recovery: expect.stringContaining('to start the lane without it'),
-			});
-			await expect(
-				handler({ ...up, backend: 'required' }, context)
-			).rejects.toMatchObject({
-				recovery: expect.not.stringContaining('lane.envNames'),
+				recovery:
+					"An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take that name out of the app's .env files and run this lane up again, or to start the lane with `--backend off`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.",
 			});
 		});
 	});
