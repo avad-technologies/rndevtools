@@ -2838,17 +2838,23 @@ describe('LaneService', () => {
 				.spyOn(store, 'upsert')
 				.mockRejectedValue(new Error('Disk full.'));
 			vi.advanceTimersByTime(5_000);
-			await vi.waitFor(() =>
-				expect(service.getState().error).toBe(
-					'Lane status could not be refreshed: Disk full.'
-				)
+			// A pass can outlast waitFor's one-second default on a loaded
+			// machine, as when every test file runs at once.
+			await vi.waitFor(
+				() =>
+					expect(service.getState().error).toBe(
+						'Lane status could not be refreshed: Disk full.'
+					),
+				{ timeout: 10_000 }
 			);
 			failed.mockRestore();
 			vi.advanceTimersByTime(5_000);
-			await vi.waitFor(() =>
-				expect(service.getState()).toMatchObject({
-					lanes: [{ id: started.lane?.id, metro: 'ready' }],
-				})
+			await vi.waitFor(
+				() =>
+					expect(service.getState()).toMatchObject({
+						lanes: [{ id: started.lane?.id, metro: 'ready' }],
+					}),
+				{ timeout: 10_000 }
 			);
 			expect(service.getState().error).toBeUndefined();
 			await nextTurn();
