@@ -321,13 +321,23 @@ describe('agentNextWithNotes', () => {
 		}
 	});
 
-	it('leaves the notes out when, cut by code points, they would still pass the bound in UTF-16 units', () => {
+	it("counts code points, as the up result's schema does", () => {
+		const upResult = supabaseAgentResultSchema.options[0];
+		expect(upResult.shape.operation.value).toBe('up');
 		const next = 'x'.repeat(900);
+		// Two UTF-16 units each: the cut keeps 122 of them and the ellipsis,
+		// 1024 code points in all with the next step.
 		const wide = '\u{1F600}'.repeat(200);
-		expect(agentNextWithNotes([wide], next)).toBe(next);
-		// Notes that fit in UTF-16 units stay.
-		const fits = '\u{1F600}'.repeat(50);
-		expect(agentNextWithNotes([fits], next)).toBe(`${fits} ${next}`);
+		const text = agentNextWithNotes([wide], next);
+		expect(text).toBe(`${'\u{1F600}'.repeat(122)}\u2026 ${next}`);
+		expect(upResult.shape.next.safeParse(text).success).toBe(true);
+		// A next step outside the BMP leaves room by its code points too.
+		const wideNext = '\u{1F600}'.repeat(1_021);
+		const short = agentNextWithNotes([note], wideNext);
+		expect(short).toBe(`L\u2026 ${wideNext}`);
+		expect(upResult.shape.next.safeParse(short).success).toBe(true);
+		// One code point more is past the bound.
+		expect(upResult.shape.next.safeParse(`${short}x`).success).toBe(false);
 	});
 });
 

@@ -501,18 +501,17 @@ async function up(
 
 /**
  * What the lanes did not get (`notes`), then `next`: the bound cuts the
- * notes, never the next step. It counts UTF-16 units and the cut code
- * points, so notes that would still pass it, or that only an ellipsis
- * would fit, are left out.
+ * notes, never the next step. It counts code points, as the result's
+ * schema and the cut do. Notes that only an ellipsis would fit are left
+ * out.
  */
 export function agentNextWithNotes(
 	notes: readonly string[],
 	next: string
 ): string {
-	const room = MAX_AGENT_NEXT_LENGTH - next.length - 1;
+	const room = MAX_AGENT_NEXT_LENGTH - Array.from(next).length - 1;
 	if (notes.length === 0 || room < 2) return next;
-	const noted = `${sanitizeSupabaseDisplayText(notes.join(' '), room)} ${next}`;
-	return noted.length <= MAX_AGENT_NEXT_LENGTH ? noted : next;
+	return `${sanitizeSupabaseDisplayText(notes.join(' '), room)} ${next}`;
 }
 
 async function down(
