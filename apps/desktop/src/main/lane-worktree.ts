@@ -41,7 +41,8 @@ const worktreeConfigSchema = z.strictObject({
 			.array(z.string().regex(METRO_ENV_NAME))
 			.min(1)
 			.max(32)
-			// A name listed twice is one name, in every check and message.
+			// A name listed twice is one name in every check and message after
+			// this schema, whose limit of 32 counts the entries as listed.
 			.transform((names) => [...new Set(names)])
 			.optional(),
 		ios: z
