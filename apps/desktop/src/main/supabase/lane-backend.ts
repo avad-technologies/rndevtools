@@ -230,18 +230,20 @@ function servedAnswer(
 	}
 	if (shadowed.length > 0) {
 		warnings.add('dotenv-shadowed');
-		// Every place the app's .env files set a name over the lane's: one
-		// taken out alone would be refused again for the next. The remedy
-		// comes first, so the bound cuts places, never it.
+		// Every name the app's .env files set over the lane's, then every
+		// place: one taken out alone would be refused again for the next.
+		// The remedy and its names, eight at most, come first, so the bound
+		// cuts only places.
+		const names = [...new Set(shadowed.map((variable) => variable.name))];
 		const where = shadowed
 			.map(
 				(variable) =>
 					`${variable.file.replace(`${result.facts.realWorktreePath}/`, '')}:${variable.line} sets ${variable.name}`
 			)
 			.join(', ');
-		const one = new Set(shadowed.map((variable) => variable.name)).size === 1;
+		const one = names.length === 1;
 		const text = reasonText(
-			`Remove from the app's .env files what Expo reads instead of the lane's ${one ? 'value' : 'values'}: ${where}.`
+			`Remove ${names.join(', ')} from the app's .env files, where Expo reads ${one ? 'it' : 'them'} instead of the lane's ${one ? 'value' : 'values'}: ${where}.`
 		);
 		if (input.policy === 'required') {
 			return {

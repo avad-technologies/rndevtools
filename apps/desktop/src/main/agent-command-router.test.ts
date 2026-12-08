@@ -5772,7 +5772,7 @@ describe('agent command router', () => {
 				appEnvNames: [],
 				warnings: ['dotenv-shadowed'],
 				reasonText:
-					"Remove from the app's .env files what Expo reads instead of the lane's value: .env:1 sets EXAMPLE_API_URL.",
+					"Remove EXAMPLE_API_URL from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets EXAMPLE_API_URL.",
 			};
 			// A lane up that asked for no launch is retried without one.
 			await expect(

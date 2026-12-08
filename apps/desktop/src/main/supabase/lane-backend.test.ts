@@ -347,7 +347,7 @@ describe('ensureForLane', () => {
 		expect(required.laneEnv).toBeUndefined();
 	});
 
-	it("names every place the app's .env files set a name over the lane's, after the remedy", async () => {
+	it("names every name the app's .env files set over the lane's, then every place, after the remedy", async () => {
 		const { h, repo } = await setup({
 			appDotenv: [
 				'EXPO_PUBLIC_SUPABASE_URL=https://example.com',
@@ -368,7 +368,7 @@ describe('ensureForLane', () => {
 		expect(required.summary).toMatchObject({
 			status: 'shadowed',
 			reasonText:
-				"Remove from the app's .env files what Expo reads instead of the lane's values: .env:1 sets EXPO_PUBLIC_SUPABASE_URL, .env:2 sets EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, .env.local:1 sets EXPO_PUBLIC_SUPABASE_URL.",
+				"Remove EXPO_PUBLIC_SUPABASE_URL, EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY from the app's .env files, where Expo reads them instead of the lane's values: .env:1 sets EXPO_PUBLIC_SUPABASE_URL, .env:2 sets EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, .env.local:1 sets EXPO_PUBLIC_SUPABASE_URL.",
 		});
 	});
 
@@ -385,10 +385,37 @@ describe('ensureForLane', () => {
 		const text = required.summary.reasonText ?? '';
 		// One name in many places: the bound cuts places, never the remedy.
 		expect(text).toMatch(
-			/^Remove from the app's \.env files what Expo reads instead of the lane's value: \.env:1 sets EXPO_PUBLIC_SUPABASE_URL, \.env:2 sets EXPO_PUBLIC_SUPABASE_URL, /
+			/^Remove EXPO_PUBLIC_SUPABASE_URL from the app's \.env files, where Expo reads it instead of the lane's value: \.env:1 sets EXPO_PUBLIC_SUPABASE_URL, \.env:2 sets EXPO_PUBLIC_SUPABASE_URL, /
 		);
 		expect(Array.from(text).length).toBeLessThanOrEqual(1024);
 		expect(text).not.toContain('.env:40 sets');
+	});
+
+	it('names a name whose only place the bound of a shadowed refusal cuts', async () => {
+		const { h, repo } = await setup({
+			appDotenv: `${Array.from(
+				{ length: 40 },
+				() => 'EXPO_PUBLIC_SUPABASE_URL=https://example.com'
+			).join('\n')}\n`,
+		});
+		// A name only .env.local sets: its one place comes after every place
+		// of the other name, past the bound.
+		await writeFile(
+			path.join(repo, '.env.local'),
+			'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_hosted_example\n'
+		);
+		await h.engine.refreshRepositories({ fresh: true });
+		const required = checked(
+			await h.engine.ensureForLane(input(repo, { policy: 'required' }))
+		);
+		const text = required.summary.reasonText ?? '';
+		// The bound cuts places, never a name: the refusal names both.
+		expect(text).toContain('EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY');
+		expect(text).toMatch(
+			/^Remove EXPO_PUBLIC_SUPABASE_URL, EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY from the app's \.env files, where Expo reads them instead of the lane's values: \.env:1 sets EXPO_PUBLIC_SUPABASE_URL, /
+		);
+		expect(Array.from(text).length).toBeLessThanOrEqual(1024);
+		expect(text).not.toContain('.env.local:1 sets');
 	});
 
 	it('yields a lane whose app lists a mapped name: no values, no stack start, no hold', async () => {
