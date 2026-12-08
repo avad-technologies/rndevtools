@@ -4630,7 +4630,7 @@ describe('agent command router', () => {
 			);
 			expect(launch.message).toBe(`Lane ${lane.id} did not launch: ${error}`);
 			expect(launch.recovery).toBe(
-				`Lane ${lane.id} requires its local backend, and the launch operation does not start it. Once the cause is fixed, run \`${upAgain}\` to start the backend and open the dev client. ${log}`
+				`Lane ${lane.id} requires its local backend, and the launch operation does not start it. Once the cause is fixed, run \`${upAgain} --backend required\` to start the backend and open the dev client. ${log}`
 			);
 		});
 
@@ -4762,7 +4762,7 @@ describe('agent command router', () => {
 				deepLink
 			);
 			expect(backendFailed.recovery).toBe(
-				`Lane ${lane.id} requires its local backend, and the launch operation does not start it. Once the cause is fixed, run \`${upAgain} --launch=false\` to start the backend, then open its dev client with \`${launchAgain} --url ${url}\`, with <scheme> the URL scheme the app registers, and then \`${launchAgain}\` with the same --url: the up operation cannot open the dev client of a lane with no URL scheme. ${log}`
+				`Lane ${lane.id} requires its local backend, and the launch operation does not start it. Once the cause is fixed, run \`${upAgain} --backend required --launch=false\` to start the backend, then open its dev client with \`${launchAgain} --url ${url}\`, with <scheme> the URL scheme the app registers, and then \`${launchAgain}\` with the same --url: the up operation cannot open the dev client of a lane with no URL scheme. ${log}`
 			);
 		});
 

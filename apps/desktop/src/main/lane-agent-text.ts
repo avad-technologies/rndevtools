@@ -81,7 +81,9 @@ export function laneRetryRecovery(
 	const restart = asked.restart ? ' --restart' : '';
 	// A lane up that asked for no launch is retried without one.
 	const opens = laneVerb(asked) === 'launch';
-	const upBare = laneUpCommand(lane);
+	// A required backend is asked for by name: a Metro restart ends a refused
+	// ask for it (LaneService #runningPolicy), so a plain lane up may not.
+	const upBare = `${laneUpCommand(lane)}${backendFailed ? ' --backend required' : ''}`;
 	const up = `${upBare}${opens ? restart : ' --launch=false'}`;
 	const launch = `rndevtools lane --operation launch --lane-id ${lane.id}`;
 	const log = `\`rndevtools lane --operation log --lane-id ${lane.id}\` shows Metro's output.`;
