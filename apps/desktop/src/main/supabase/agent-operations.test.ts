@@ -389,6 +389,50 @@ describe("supabase up for a stack whose lanes' Metro must restart", () => {
 		expect(result.warnings).not.toContain('dotenv-shadowed');
 	});
 
+	it('names the lane whose Metro did not restart, and says Metro restarted when another lane did', async () => {
+		const { h, repo, stackId } = await setup();
+		const other = 'lane-22222222-3333-4444-8555-666666666666';
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_ID, worktreePath: repo }),
+			fakeLane({
+				id: other,
+				worktreePath: repo,
+				port: 8_082,
+				simulatorUdid: 'BBBBBBBB-CCCC-4DDD-8EEE-FFFFFFFFFFFF',
+			}),
+		];
+		for (const laneId of [LANE_ID, other]) {
+			await h.engine.ensureForLane({
+				laneId,
+				worktreePath: repo,
+				branch: 'main',
+				environmentId: 'development',
+				policy: 'auto',
+			});
+		}
+		await h.settle();
+		const stack = h.cli.stacks.get(stackId);
+		if (stack) stack.apiPort = 27_001;
+		await h.engine.readStatus(stackId);
+		h.lanes.restartMetroImpl = async (laneId) => {
+			if (laneId === other)
+				throw new Error('Metro did not answer on port 8082.');
+		};
+		const result = await agent(h, up(repo));
+		if (result.operation !== 'up') throw new Error('not up');
+		expect(h.lanes.metroRestarts).toEqual([
+			{ laneId: LANE_ID, reason: 'attach' },
+			{ laneId: other, reason: 'attach' },
+		]);
+		expect(result.metro).toBe('restarted');
+		expect(result.next).toMatch(
+			new RegExp(
+				`^Lane ${other}'s Metro did not restart: Metro did not answer on port 8082\\. Run `
+			)
+		);
+		expect(result.next).not.toContain(LANE_ID);
+	});
+
 	it("says nothing more when every lane's Metro restarted with the stack's values", async () => {
 		const { h, repo } = await stale();
 		const result = await agent(h, up(repo));

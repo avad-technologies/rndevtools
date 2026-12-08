@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Lane } from '../../shared/lane-protocol';
@@ -394,6 +394,43 @@ describe('ensureForLane', () => {
 		});
 	});
 
+	it('answers an app whose repository is off, or whose stack RN Devtools only observes, as any app without a backend here when it lists a mapped name', async () => {
+		const { h, repo } = await setup();
+		await h.engine.runOperation(
+			supabaseOperationSchema.parse({
+				actionId: 'action-off',
+				kind: 'repository.set-mode',
+				repositoryId: h.engine.getState().repositories[0]?.id,
+				mode: 'off',
+			}),
+			{ actor: { kind: 'operator', senderId: 1 }, confirmed: false }
+		);
+		const observer = await createEngineHarness({ enabled: true, start: false });
+		const observed = await observer.repository('observed', {
+			config: 'project_id = "example-app"\n',
+		});
+		observer.lanes.lanes = [fakeLane({ id: LANE_B, worktreePath: observed })];
+		await observer.engine.start();
+		await observer.engine.settle();
+		for (const [engine, worktreePath, laneId, reason] of [
+			// Its detection is not read while it is off: no project, as for any
+			// app without one.
+			[h.engine, repo, LANE_A, 'no-project'],
+			[observer.engine, observed, LANE_B, 'not-managed'],
+		] as const) {
+			const answer = checked(
+				await engine.ensureForLane(
+					input(worktreePath, {
+						laneId,
+						policy: 'required',
+						declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+					})
+				)
+			);
+			expect(answer.summary).toMatchObject({ policy: 'required', reason });
+		}
+	});
+
 	it('serves a lane whose app lists only names it does not map', async () => {
 		const { h, repo } = await setup();
 		const result = checked(
@@ -646,6 +683,26 @@ describe('ensureForLane', () => {
 		expect(
 			checked(await h.engine.ensureForLane(input(repo))).summary
 		).toMatchObject({ status: 'skipped', reason: 'git-busy' });
+	});
+
+	it('yields a lane whose app lists a mapped name before the refusal of a worktree whose HEAD it cannot read', async () => {
+		const { h, repo, stackId } = await setup();
+		await rm(path.join(repo, '.git', 'HEAD'));
+		await mkdir(path.join(repo, '.git', 'HEAD'));
+		const answer = checked(
+			await h.engine.ensureForLane(
+				input(repo, { declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'] })
+			)
+		);
+		expect(answer.summary).toMatchObject({
+			status: 'skipped',
+			reason: 'dotenv-shadowed',
+		});
+		// Without the name, the ask is refused for its HEAD.
+		expect(
+			checked(await h.engine.ensureForLane(input(repo))).summary
+		).toMatchObject({ reason: 'failed' });
+		expect(attached(h, stackId)).toEqual([]);
 	});
 
 	it('tells a lane that yields while local Supabase is off that the local backend needs it on, and keeps the lane off what a boot restores', async () => {
