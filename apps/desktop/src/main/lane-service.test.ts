@@ -5846,6 +5846,13 @@ describe('LaneService', () => {
 			const refused = await up({ backend: 'required', launch: false });
 			expect(refused.completed).toBe(false);
 			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			// A lane that runs off holds no stack: the port lets go of it at
+			// once, and the refused ask stays recorded for its retry.
+			expect(backends.detached).toEqual([laneId]);
+			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+			});
 			// The stack's ports move. The lane runs off, so its Metro restarts
 			// without the backend's values, its app opens again, and the port
 			// lets go of the lane: the refused ask ends with the restart.
@@ -5853,9 +5860,37 @@ describe('LaneService', () => {
 			expect(metro.started).toHaveLength(2);
 			expect(metro.started[1]).not.toHaveProperty('laneEnv');
 			expect(opened()).toHaveLength(2);
-			expect(backends.detached).toEqual([laneId]);
+			expect(backends.detached).toEqual([laneId, laneId]);
 			expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
 			expect(backends.ensured).toHaveLength(1);
+		});
+
+		it('keeps the backend of a lane that runs auto when its ask for backend required is refused', async () => {
+			const started = await up({ launch: false });
+			expect(started.backend?.status).toBe('ready');
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `.env:1 sets ${URL_NAME}; Expo reads it instead of the lane's value. Remove it from the app's .env files.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			// The lane runs on as it was, with the stack's values: the port
+			// keeps it, and the refused ask stays recorded for its retry.
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('auto');
+			expect(backends.detached).toEqual([]);
+			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+			});
+			expect(metro.started).toHaveLength(1);
+			expect(metro.stopped).toEqual([]);
 		});
 
 		it('restores a late backend without restarting the surviving Metro or launching', async () => {

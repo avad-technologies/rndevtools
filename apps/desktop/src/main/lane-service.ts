@@ -2212,6 +2212,12 @@ export class LaneService {
 					(await this.#stopYieldedRequiredMetro(current, error.summary));
 				if (!stopped) {
 					this.#recordBackend(lane.id, policy, error.summary);
+					// A lane that runs off holds no stack, though one served the
+					// refused ask: the port lets go of it, and the ask stays
+					// recorded.
+					if (this.#runningPolicy(current) === 'off') {
+						this.#detachBackend(lane.id);
+					}
 					this.#touch();
 				}
 			}
@@ -2964,9 +2970,10 @@ export class LaneService {
 	 * that went through, gave it. A refused lane up records the policy it
 	 * asked for, so that its retry asks the same and a launch waits for that
 	 * backend, but the lane runs on as it was: its Metro restarts, and stops
-	 * for a yield, by the policy it runs. A Metro restart ends such an ask:
-	 * it records the policy the lane runs, and lets go of the backend of a
-	 * lane that runs `off`.
+	 * for a yield, by the policy it runs. A lane that runs `off` holds no
+	 * stack meanwhile. A Metro restart ends such an ask: it records the
+	 * policy the lane runs, and lets go of the backend of a lane that runs
+	 * `off`.
 	 */
 	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
 		return lane.backendPolicy ?? this.#backendRecords.get(lane.id)?.policy;
@@ -3990,6 +3997,11 @@ export class LaneService {
 	 */
 	#releaseBackend(laneId: string): void {
 		this.#backendRecords.delete(laneId);
+		this.#detachBackend(laneId);
+	}
+
+	/** Tells the port to drop the lane's hold; the lane's record stays. */
+	#detachBackend(laneId: string): void {
 		const port = this.#backends;
 		if (!port) return;
 		try {
@@ -3997,7 +4009,7 @@ export class LaneService {
 			// Typed void, but an async port's rejection must not go unhandled.
 			if (result instanceof Promise) result.catch(() => undefined);
 		} catch {
-			// The lane is gone whatever the backend makes of it.
+			// The lane holds nothing whatever the backend makes of it.
 		}
 	}
 
