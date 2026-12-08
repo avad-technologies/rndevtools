@@ -4920,6 +4920,102 @@ describe('LaneService', () => {
 					});
 				});
 
+				it("keeps an auto lane's Metro at a plain lane up after a refused ask for backend required, once its app lists a name the backend sets", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					backends.answers.push({
+						summary: {
+							policy: 'required',
+							status: 'failed',
+							reason: 'failed',
+							reasonText: 'The database did not become healthy.',
+							appEnvNames: [],
+							warnings: [],
+						},
+					});
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(metro.stopped).toEqual([]);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					// The plain lane up retries the refused ask for required, but the
+					// lane still runs auto, so its Metro stays, as at that ask.
+					const retried = await up({ worktreePath: app, launch: false });
+					expect(retried.completed).toBe(false);
+					expect(retried.error).toContain(`lane.envNames lists ${URL_NAME}`);
+					expect(metro.stopped).toEqual([]);
+					expect(metroStops).toEqual([]);
+					expect(backends.yielded).toEqual([]);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+				});
+
+				it("restarts an auto lane's Metro without the backend's values after a refused ask for backend required, once its app lists a name the backend sets", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					backends.answers.push({
+						summary: {
+							policy: 'required',
+							status: 'failed',
+							reason: 'failed',
+							reasonText: 'The database did not become healthy.',
+							appEnvNames: [],
+							warnings: [],
+						},
+					});
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(metro.stopped).toEqual([]);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('auto', [URL_NAME]),
+					});
+					// The stack's ports moved: the restart runs the lane's own policy.
+					const outcome = await lanes
+						.restartMetro(started.lane?.id as string, 'ports-moved')
+						.then(
+							() => 'restarted',
+							(error: unknown) =>
+								error instanceof Error ? error.message : String(error)
+						);
+					expect(backends.ensured.at(-1)?.policy).toBe('auto');
+					expect(outcome).toBe('restarted');
+					expect(metroStops).not.toContain(
+						'Required backend yielded to a name the app lists'
+					);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]?.[URL_NAME]).toBe('https://example.supabase.co');
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'auto',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+				});
+
 				it("stops a required lane's Metro when its lane up's ensure finds a name the check before boot did not see", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({

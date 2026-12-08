@@ -2820,7 +2820,7 @@ export class LaneService {
 			this.#touch();
 			return;
 		}
-		const policy = previous?.policy ?? lane.backendPolicy ?? 'auto';
+		const policy = this.#runningPolicy(lane) ?? 'auto';
 		if (policy === 'off') {
 			const restarted = await this.#respawnMetro(lane, environment, undefined);
 			if (reopensDevClient(restarted)) {
@@ -2921,19 +2921,30 @@ export class LaneService {
 	}
 
 	/**
+	 * The backend policy a lane runs: the one its start, or its last lane up
+	 * that went through, gave it. A refused lane up records the policy it
+	 * asked for, so that its retry asks the same and a launch waits for that
+	 * backend, but the lane runs on as it was: its Metro restarts, and stops
+	 * for a yield, by the policy it runs.
+	 */
+	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
+		return lane.backendPolicy ?? this.#backendRecords.get(lane.id)?.policy;
+	}
+
+	/**
 	 * A lane up refused for a lane that runs `required` once its app lists a
 	 * name its backend sets (`summary`, the yield): such a lane cannot run,
 	 * so its Metro stops, as at a Metro restart (#restartYieldedMetro), the
 	 * lane's backend says why, and the port lets go of the lane. A lane only
-	 * asked to turn `required` keeps its Metro as it was. Says whether it
-	 * stopped the lane's Metro.
+	 * asked to turn `required`, by this lane up or a refused one before it,
+	 * keeps its Metro as it was (#runningPolicy). Says whether it stopped the
+	 * lane's Metro.
 	 */
 	async #stopYieldedRequiredMetro(
 		lane: Lane,
 		summary: LaneBackendSummary
 	): Promise<boolean> {
-		const previous = this.#backendRecords.get(lane.id);
-		if ((previous?.policy ?? lane.backendPolicy) !== 'required') return false;
+		if (this.#runningPolicy(lane) !== 'required') return false;
 		const record = this.#recordBackend(lane.id, 'required', summary);
 		this.#yieldBackend(lane.id);
 		record.deferredLaunch = false;
