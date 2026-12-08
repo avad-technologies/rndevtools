@@ -494,14 +494,25 @@ async function up(
 		appEnv,
 		metro,
 		...(cli ? { cli } : {}),
-		// What a lane did not get comes first, so the bound cuts the lanes'
-		// notes, never the next step.
-		next:
-			notes.length > 0
-				? `${sanitizeSupabaseDisplayText(notes.join(' '), MAX_AGENT_NEXT_LENGTH - next.length - 1)} ${next}`
-				: next,
+		next: agentNextWithNotes(notes, next),
 		warnings: warningsFor(engine, stack, warnings),
 	};
+}
+
+/**
+ * What the lanes did not get (`notes`), then `next`: the bound cuts the
+ * notes, never the next step. It counts UTF-16 units and the cut code
+ * points, so notes that would still pass it, or that only an ellipsis
+ * would fit, are left out.
+ */
+export function agentNextWithNotes(
+	notes: readonly string[],
+	next: string
+): string {
+	const room = MAX_AGENT_NEXT_LENGTH - next.length - 1;
+	if (notes.length === 0 || room < 2) return next;
+	const noted = `${sanitizeSupabaseDisplayText(notes.join(' '), room)} ${next}`;
+	return noted.length <= MAX_AGENT_NEXT_LENGTH ? noted : next;
 }
 
 async function down(

@@ -10,6 +10,7 @@ import {
 	supabaseOperationSchema,
 } from '../../shared/supabase-protocol';
 import { AgentCliError } from '../agent-cli-service';
+import { agentNextWithNotes } from './agent-operations';
 import { SECRET_SHAPED } from './cli-fixtures.test-support';
 import {
 	createEngineHarness,
@@ -295,6 +296,38 @@ describe('supabase up', () => {
 		const next = await h.identity(repo);
 		expect(h.engine.stackStore.record(stackId)?.holds).toEqual([]);
 		expect(h.engine.stackStore.record(next)?.holds).toHaveLength(1);
+	});
+});
+
+describe('agentNextWithNotes', () => {
+	const note = `Lane ${LANE_ID}'s Metro did not restart: The lane requires its local backend, so its Metro was stopped.`;
+
+	it('puts the notes first and cuts them, never the next step', () => {
+		const next = 'x'.repeat(900);
+		const text = agentNextWithNotes([note], next);
+		expect(text).toHaveLength(1_024);
+		expect(text.startsWith(`Lane ${LANE_ID}'s Metro`)).toBe(true);
+		expect(text.endsWith(`\u2026 ${next}`)).toBe(true);
+		expect(agentNextWithNotes([], next)).toBe(next);
+	});
+
+	it('leaves the notes out when the next step leaves no room for them', () => {
+		// Room for one character of the notes and the ellipsis.
+		const roomy = 'x'.repeat(1_021);
+		expect(agentNextWithNotes([note], roomy)).toBe(`L\u2026 ${roomy}`);
+		for (const length of [1_022, 1_023, 1_024]) {
+			const next = 'x'.repeat(length);
+			expect(agentNextWithNotes([note], next)).toBe(next);
+		}
+	});
+
+	it('leaves the notes out when, cut by code points, they would still pass the bound in UTF-16 units', () => {
+		const next = 'x'.repeat(900);
+		const wide = '\u{1F600}'.repeat(200);
+		expect(agentNextWithNotes([wide], next)).toBe(next);
+		// Notes that fit in UTF-16 units stay.
+		const fits = '\u{1F600}'.repeat(50);
+		expect(agentNextWithNotes([fits], next)).toBe(`${fits} ${next}`);
 	});
 });
 
