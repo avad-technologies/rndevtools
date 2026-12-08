@@ -2211,12 +2211,21 @@ export class LaneService {
 					isYieldedSummary(error.summary) &&
 					(await this.#stopYieldedRequiredMetro(current, error.summary));
 				if (!stopped) {
-					this.#recordBackend(lane.id, policy, error.summary);
-					// A lane that runs off, or one stored before lanes kept a
-					// policy, holds no stack, though one served the refused ask:
-					// the port lets go of it, and the ask stays recorded.
 					const running = this.#runningPolicy(current);
-					if (running !== 'auto' && running !== 'required') {
+					if (running === 'auto' || running === 'required') {
+						this.#recordBackend(lane.id, policy, error.summary);
+					} else {
+						// A lane that runs off, or one stored before lanes kept a
+						// policy, holds no stack, though one served the refused ask:
+						// the port lets go of it, and the ask stays recorded without
+						// that stack, so the lane goes on saying why it was refused
+						// whatever becomes of the stack.
+						const {
+							stackId: _stackId,
+							apiUrl: _apiUrl,
+							...unheld
+						} = error.summary;
+						this.#recordBackend(lane.id, policy, unheld);
 						this.#detachBackend(lane.id);
 					}
 					this.#touch();

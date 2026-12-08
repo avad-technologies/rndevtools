@@ -5847,15 +5847,50 @@ describe('LaneService', () => {
 			expect(refused.completed).toBe(false);
 			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
 			// A lane that runs off holds no stack: the port lets go of it at
-			// once, and the refused ask stays recorded for its retry.
+			// once, and the refused ask stays recorded for its retry, naming no
+			// stack.
 			expect(backends.detached).toEqual([laneId]);
-			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+			const refusal = lanes.getState().lanes[0]?.backend;
+			expect(refusal).toMatchObject({
 				policy: 'required',
 				status: 'shadowed',
+				reasonText: expect.stringContaining('.env:1 sets'),
 			});
-			// The stack's ports move. The lane runs off, so its Metro restarts
-			// without the backend's values, its app opens again, and the port
-			// lets go of the lane: the refused ask ends with the restart.
+			expect(refusal).not.toHaveProperty('stackId');
+			// Nothing holds the stack now, so it stops. The lane still says why
+			// its ask was refused, and so does a launch, which waits for that
+			// backend.
+			const initial = createSupabaseDemoState();
+			const template = initial.stacks[0];
+			if (!template) throw new Error('Demo stack fixture missing.');
+			backends.runtimeState = {
+				...initial,
+				stacks: [
+					{
+						...template,
+						id: STACK_ID,
+						state: 'stopped',
+						lifecycle: 'stopped',
+						exposure: { verdict: 'loopback' },
+						mode: { value: 'managed' },
+						flags: [],
+					},
+				],
+			};
+			lanes.backendsChanged();
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			const launch = await lanes.runOperation({
+				actionId: 'off-refused-launch',
+				kind: 'lane.launch',
+				laneId,
+			});
+			expect(launch.completed).toBe(false);
+			expect(launch.error).toContain('.env:1 sets');
+			// Should a Metro restart come all the same (the engine and the
+			// panels restart only the lanes a stack holds), the lane runs off
+			// as before: its Metro restarts without the backend's values, its
+			// app opens again, the port lets go of the lane, and the refused ask
+			// ends.
 			await lanes.restartMetro(laneId, 'ports-moved');
 			expect(metro.started).toHaveLength(2);
 			expect(metro.started[1]).not.toHaveProperty('laneEnv');
