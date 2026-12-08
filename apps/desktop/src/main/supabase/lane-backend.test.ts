@@ -648,6 +648,43 @@ describe('ensureForLane', () => {
 		).toMatchObject({ status: 'skipped', reason: 'git-busy' });
 	});
 
+	it('tells a lane that yields while local Supabase is off that the local backend needs it on, and keeps the lane off what a boot restores', async () => {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_A, worktreePath: repo, backendPolicy: 'required' }),
+		];
+		checked(await h.engine.ensureForLane(input(repo, { policy: 'required' })));
+		await h.settle();
+		// As after a desktop restart with local Supabase off: the lane holds
+		// nothing, and its restore asks while it is off.
+		h.engine.detachLane(LANE_A);
+		await h.engine.policyStore.setEnabled(false, h.clock.now);
+		h.engine.syncActivation();
+		await h.settle();
+		for (const policy of ['required', 'auto'] as const) {
+			const answer = checked(
+				await h.engine.ensureForLane(
+					input(repo, {
+						policy,
+						waitMs: 0,
+						declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+					})
+				)
+			);
+			expect(answer.summary).toMatchObject({
+				policy,
+				status: 'skipped',
+				reason: 'dotenv-shadowed',
+			});
+			// Removing the name is not enough while local Supabase is off.
+			expect(answer.summary.reasonText).toContain(
+				"o use the local backend, turn local Supabase on in RN Devtools and remove it from lane.envNames and from the app's .env files."
+			);
+		}
+		await h.enable();
+		expect(attached(h, stackId)).toEqual([]);
+	});
+
 	it('lets go of a lane the lane service yields, until an ensure serves it again', async () => {
 		const { h, repo, stackId } = await setup();
 		h.lanes.lanes = [

@@ -167,13 +167,14 @@ function listedNames(
  */
 function yieldedAnswer(
 	engine: SupabaseEngine,
-	input: LaneBackendEnsureInput
+	input: LaneBackendEnsureInput,
+	options: { off?: boolean } = {}
 ): LaneBackendLateAttach | undefined {
 	if (input.policy === 'off') return undefined;
 	const names = listedNames(engine, input);
 	if (names.length === 0) return undefined;
 	if (input.laneId) engine.yieldLane(input.laneId);
-	return { summary: laneBackendYieldedSummary(input.policy, names) };
+	return { summary: laneBackendYieldedSummary(input.policy, names, options) };
 }
 
 /**
@@ -327,8 +328,9 @@ export async function ensureSupabaseForLane(
 		// A lane whose app lists a mapped name yields while local Supabase is
 		// off too: the boot that turning it on brings gives no stack a hold
 		// for it, and the lane service takes the backend's values out of a
-		// Metro that still has them, as at any yield.
-		const yielded = yieldedAnswer(engine, input);
+		// Metro that still has them, as at any yield. Its text says that the
+		// local backend needs local Supabase on as well.
+		const yielded = yieldedAnswer(engine, input, { off: true });
 		if (yielded) return { summary: yielded.summary };
 		return {
 			summary: summary(input.policy, 'skipped', {

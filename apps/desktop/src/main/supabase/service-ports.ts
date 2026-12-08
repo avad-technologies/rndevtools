@@ -52,15 +52,17 @@ const LANE_BACKEND_REASON_LENGTH = 1_024;
  * bundle reads them there over Metro's environment, so the backend sets
  * nothing for the lane rather than give one name two owners. Neither the
  * port nor the lane service serves such a lane; a `required` one fails,
- * and its text says how to keep the app's values or use the backend.
+ * and its text says how to keep the app's values or use the backend:
+ * while local Supabase is `off`, that needs it turned on as well.
  */
 export function laneBackendYieldedSummary(
 	policy: 'auto' | 'required',
-	names: readonly string[]
+	names: readonly string[],
+	{ off = false }: { off?: boolean } = {}
 ): LaneBackendSummary {
 	const one = names.length === 1;
 	const values = one ? 'value' : 'values';
-	const remove = `remove ${one ? 'it' : 'them'} from lane.envNames and from the app's .env files`;
+	const remove = `${off ? 'turn local Supabase on in RN Devtools and ' : ''}remove ${one ? 'it' : 'them'} from lane.envNames and from the app's .env files`;
 	const lists = `.rndevtools.json lane.envNames lists ${names.join(', ')}, which the local backend sets`;
 	return {
 		policy,
