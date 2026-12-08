@@ -5137,6 +5137,54 @@ describe('LaneService', () => {
 					expect(lanes.getState().lanes).toEqual([]);
 				});
 
+				it("tells the port again that a lane is gone when its lane up's ensure yields after a lane down stopped it", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					const laneId = started.lane?.id as string;
+					backends.appEnvNames = () => [];
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					let answer: (result: LaneBackendEnsureResult) => void = () =>
+						undefined;
+					backends.answers.push(
+						new Promise<LaneBackendEnsureResult>((resolve) => {
+							answer = resolve;
+						})
+					);
+					const ensuring = new Promise<void>((resolve) => {
+						backends.onEnsure = () => resolve();
+					});
+					const refused = up({ worktreePath: app, launch: false });
+					await ensuring;
+					// The lane down finishes, and lets go of the backend, first.
+					await lanes.stopLane(laneId);
+					expect(backends.detached).toEqual([laneId]);
+					// The port may take the lane's yield after it was told the lane
+					// is gone, so the lane up tells it again once the ensure settles.
+					answer({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					const result = await refused;
+					expect(result.completed).toBe(false);
+					expect(result.error).toBe(
+						`Lane ${laneId} stopped while its backend was being ensured.`
+					);
+					expect(backends.detached).toEqual([laneId, laneId]);
+					expect(backends.yielded).toEqual([]);
+					expect(metroStops).toEqual(['Explicit lane stop or session release']);
+					expect(lanes.getState().lanes).toEqual([]);
+				});
+
 				it("stops a required lane's Metro when its lane up's ensure finds a name the check before boot did not see", async () => {
 					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
 					const started = await up({
