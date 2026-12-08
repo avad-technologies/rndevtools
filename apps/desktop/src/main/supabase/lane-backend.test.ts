@@ -1,3 +1,5 @@
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Lane } from '../../shared/lane-protocol';
 import {
@@ -614,6 +616,36 @@ describe('ensureForLane', () => {
 		expect(answer).not.toHaveProperty('laneEnv');
 		await h.enable();
 		expect(attached(h, stackId)).toEqual([]);
+	});
+
+	it('yields a lane whose app lists a mapped name before any refusal of its ask, so the lane service can take the values out of its Metro', async () => {
+		const { h, repo, stackId } = await setup();
+		checked(await h.engine.ensureForLane(input(repo)));
+		await h.settle();
+		expect(attached(h, stackId)).toEqual([LANE_A]);
+		// A merge is under way, which refuses any ask that needs the stack.
+		await writeFile(path.join(repo, '.git', 'MERGE_HEAD'), 'abc\n');
+		for (const waitMs of [undefined, 0]) {
+			const answer = checked(
+				await h.engine.ensureForLane(
+					input(repo, {
+						...(waitMs === undefined ? {} : { waitMs }),
+						declaredEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+					})
+				)
+			);
+			expect(answer.summary).toMatchObject({
+				policy: 'auto',
+				status: 'skipped',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+			});
+			expect(answer).not.toHaveProperty('laneEnv');
+		}
+		expect(attached(h, stackId)).toEqual([]);
+		expect(
+			checked(await h.engine.ensureForLane(input(repo))).summary
+		).toMatchObject({ status: 'skipped', reason: 'git-busy' });
 	});
 
 	it('lets go of a lane the lane service yields, until an ensure serves it again', async () => {

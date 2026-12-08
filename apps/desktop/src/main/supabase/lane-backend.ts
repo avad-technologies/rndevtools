@@ -140,6 +140,13 @@ function laneRefusalSummary(
 	});
 }
 
+/**
+ * Refusals for an app that has no local backend here: no project, local
+ * Supabase off for its repository, or a stack RN Devtools only observes.
+ */
+const NO_BACKEND_REASONS: ReadonlySet<SupabaseEnsureRefusal['reason']> =
+	new Set(['no-project', 'off', 'not-managed']);
+
 /** The policy's mapped names that the lane's app lists in lane.envNames. */
 function listedNames(
 	engine: SupabaseEngine,
@@ -347,6 +354,15 @@ export async function ensureSupabaseForLane(
 			input.appPath
 		);
 		const refused = engine.preflight(facts);
+		// A lane whose app lists a mapped name needs no stack, so it yields
+		// before anything starts and before a refusal of its ask that may
+		// pass (a git operation, a pinned port): the lane service then takes
+		// the backend's values out of a Metro that still has them. An app with
+		// no backend here is answered as any such app.
+		if (!refused || !NO_BACKEND_REASONS.has(refused.reason)) {
+			const yielded = yieldedAnswer(engine, input);
+			if (yielded) return { summary: yielded.summary };
+		}
 		if (refused || !facts?.expectedStackId) {
 			if (input.laneId) engine.detachLane(input.laneId);
 			return {
@@ -356,9 +372,6 @@ export async function ensureSupabaseForLane(
 							.summary,
 			};
 		}
-		// Before anything starts: a lane that yields its names needs no stack.
-		const yielded = yieldedAnswer(engine, input);
-		if (yielded) return { summary: yielded.summary };
 		const stackId = facts.expectedStackId;
 		const lane = input.laneId
 			? engine.deps.lanes.laneById(input.laneId)
