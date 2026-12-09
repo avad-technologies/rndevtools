@@ -249,10 +249,9 @@ type LaneBackendRecord = {
 	 * Set when a refused ask let go of the lane, which then holds no stack:
 	 * a Metro restart holds none for it (#restartMetroNow). Its next lane up
 	 * that goes through (#runningPolicy) ends it, with a record without it
-	 * or, for `off`, none. A refused one lets go of the lane again, with a
-	 * record and mark of its own; any other that does not go through keeps
-	 * this record, and asks nothing or lets go of the lane again
-	 * (#letGoOfUnansweredAsk).
+	 * or, for `off`, none. An ask refused again lets go of the lane again,
+	 * with a record and mark of its own; any other lane up that does not go
+	 * through keeps this record.
 	 */
 	unheld?: true | undefined;
 };
