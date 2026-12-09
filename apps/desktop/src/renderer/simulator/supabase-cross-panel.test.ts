@@ -266,7 +266,9 @@ describe('the lane detail Backend section', () => {
 		// A served answer clears the lane's flag on its stack before the lane
 		// service records needs-restart, and the restart-metro operation is
 		// refused unless the stack flags a lane: from the summary alone the
-		// button would be refused. The section shows the lane's note instead.
+		// button would be refused. The lane's reason shows the lane service's
+		// note instead, unless the 1024-character bound cuts it. Only the lane's
+		// own flag offers the button, not another lane's on the same stack.
 		const shadowed = lane({
 			backend: summary({
 				status: 'shadowed',
@@ -303,6 +305,22 @@ describe('the lane detail Backend section', () => {
 			true
 		);
 		expect(restart(flagged)).toEqual({ allowed: true });
+		const [own] = stack(ids.featCheckout).lanes;
+		if (!own) throw new Error('No lane on the demo stack');
+		const otherFlagged = withStack(ids.featCheckout, {
+			lanes: [
+				{ ...own, needsMetroRestart: false },
+				{
+					...own,
+					laneId: ids.laneFixAuth,
+					port: 8_104,
+					needsMetroRestart: true,
+				},
+			],
+		});
+		expect(
+			laneBackendView(shadowed, otherFlagged, now)?.needsMetroRestart
+		).toBe(false);
 	});
 
 	it('reads a skipped backend from its summary and reason', () => {

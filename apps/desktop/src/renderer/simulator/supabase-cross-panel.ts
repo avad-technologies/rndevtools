@@ -355,9 +355,10 @@ export function laneBackendView(
 		// lane, and a served answer clears the lane's flag before the lane
 		// service records needs-restart. So a lane whose reason is
 		// dotenv-shadowed is offered the restart only by its stack's flag: one
-		// that yielded is on no stack, and the section shows the note of one the
-		// backend serves. A ready lane shows no note, so it keeps the summary's
-		// ask, as on main, though the operation refuses it the same way.
+		// that yielded is on no stack, and one the backend serves shows the lane
+		// service's note in its reason, unless the 1024-character bound cuts it.
+		// A ready lane shows no reason, so it keeps the summary's ask, as on
+		// main, though the operation refuses it the same way.
 		needsMetroRestart:
 			(summary?.metro === 'needs-restart' &&
 				summary.reason !== 'dotenv-shadowed') ||
