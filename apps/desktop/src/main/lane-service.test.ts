@@ -7796,6 +7796,35 @@ describe('LaneService', () => {
 			expect(backends.ensured).toHaveLength(1);
 		});
 
+		it.each(['auto', 'required'] as const)(
+			'lets go of a lane that runs %s with no backend record here once a lane up turns the backend off',
+			async (policy) => {
+				const started = await up({ backend: policy, launch: false });
+				const laneId = started.lane?.id as string;
+				expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+				// A desktop restart that cannot prove the lane's Metro its own keeps
+				// no backend record for the lane, though the port may hold it: at
+				// its own start the port attaches each lane stored as auto or
+				// required.
+				const probe = vi
+					.spyOn(metro, 'verifyOwnership')
+					.mockRejectedValueOnce(new Error('lsof timed out.'));
+				try {
+					await restart();
+				} finally {
+					probe.mockRestore();
+				}
+				expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
+				const off = await up({ backend: 'off', launch: false });
+				expect(off.completed).toBe(true);
+				expect(metro.started).toHaveLength(2);
+				expect(metro.started[1]).not.toHaveProperty('laneEnv');
+				expect(backends.detached).toEqual([laneId]);
+				expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+				expect(backends.ensured).toHaveLength(1);
+			}
+		);
+
 		it('refuses to restart a Metro whose PID cannot be proven, or one that is not running', async () => {
 			const started = await up();
 			const laneId = started.lane?.id as string;

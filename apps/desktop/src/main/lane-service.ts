@@ -2292,7 +2292,13 @@ export class LaneService {
 			if (metroHadValues) {
 				lane = await this.#respawnMetro(lane, environment, undefined, signal);
 			}
-			if (previous) this.#releaseBackend(lane.id);
+			// The port may hold a lane that runs auto or required with no record
+			// here, as one it attached at a desktop start whose Metro this
+			// service could not prove its own.
+			const running = this.#runningPolicy(lane);
+			if (previous || running === 'auto' || running === 'required') {
+				this.#releaseBackend(lane.id);
+			}
 		}
 		const record = decision
 			? this.#recordBackend(lane.id, policy, decision.summary)
