@@ -7865,13 +7865,15 @@ describe('LaneService', () => {
 		 * lane up: at its Simulator refresh, before it turns the backend off,
 		 * or while it stops the old Metro. The port asks so when the stack
 		 * moves its ports meanwhile, as it still holds the lane. Waits for that
-		 * lane up and for the restart it asked for.
+		 * lane up and for the restart it asked for. The lane runs `auto`, or
+		 * `required` when `backend` says so.
 		 */
 		async function turnOffWhileAsked(
 			at: 'refresh' | 'stop',
-			ask: (laneId: string) => Promise<void>
+			ask: (laneId: string) => Promise<void>,
+			backend?: 'required'
 		): Promise<void> {
-			const started = await up();
+			const started = await up(backend ? { backend } : {});
 			const laneId = started.lane?.id as string;
 			expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
 			let asked: Promise<void> | undefined;
@@ -7916,6 +7918,20 @@ describe('LaneService', () => {
 				expect(backends.ensured).toHaveLength(1);
 			}
 		);
+
+		it('leaves the Metro and app of a required lane that a lane up turned off as they are when the stack asks for a Metro restart during that lane up', async () => {
+			const opened = () => kinds().filter((kind) => kind === 'url.open');
+			await turnOffWhileAsked(
+				'stop',
+				(laneId) => lanes.restartMetro(laneId, 'ports-moved'),
+				'required'
+			);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+			expect(opened()).toHaveLength(1);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			expect(backends.ensured).toHaveLength(1);
+		});
 
 		it('restarts the Metro of a lane that a lane up turned off, and opens its app, at an operator restart asked for during that lane up', async () => {
 			const opened = () => kinds().filter((kind) => kind === 'url.open');
