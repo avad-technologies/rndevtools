@@ -307,20 +307,26 @@ describe('the lane detail Backend section', () => {
 		expect(restart(flagged)).toEqual({ allowed: true });
 		const [own] = stack(ids.featCheckout).lanes;
 		if (!own) throw new Error('No lane on the demo stack');
-		const otherFlagged = withStack(ids.featCheckout, {
-			lanes: [
-				{ ...own, needsMetroRestart: false },
-				{
-					...own,
-					laneId: ids.laneFixAuth,
-					port: 8_104,
-					needsMetroRestart: true,
-				},
-			],
-		});
-		expect(
-			laneBackendView(shadowed, otherFlagged, now)?.needsMetroRestart
-		).toBe(false);
+		const other = {
+			...own,
+			laneId: ids.laneFixAuth,
+			port: 8_104,
+			needsMetroRestart: true,
+		};
+		for (const ownFlag of [false, true]) {
+			const mine = { ...own, needsMetroRestart: ownFlag };
+			for (const lanes of [
+				[mine, other],
+				[other, mine],
+			]) {
+				const view = laneBackendView(
+					shadowed,
+					withStack(ids.featCheckout, { lanes }),
+					now
+				);
+				expect(view?.needsMetroRestart).toBe(ownFlag);
+			}
+		}
 	});
 
 	it('reads a skipped backend from its summary and reason', () => {
