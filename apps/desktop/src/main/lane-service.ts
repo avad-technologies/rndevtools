@@ -238,8 +238,10 @@ type LaneBackendRecord = {
 	note?: string | undefined;
 	/**
 	 * Set when a refused ask let go of the lane, which then holds no stack:
-	 * a Metro restart leaves it as it is (#restartMetroNow). The port's next
-	 * answer for the lane makes a record without it.
+	 * a Metro restart leaves it as it is (#restartMetroNow). The answer to
+	 * its next lane up that goes through makes a record without it, and one
+	 * that does not go through lets go of the lane again
+	 * (#letGoOfUnansweredAsk).
 	 */
 	unheld?: true | undefined;
 };
@@ -2239,6 +2241,11 @@ export class LaneService {
 					}
 					this.#touch();
 				}
+			} else if (pending) {
+				// Any other error, such as a cancel or the deadline, ends this lane
+				// up while the port may hold the lane for its ask: it does not go
+				// through.
+				this.#letGoOfUnansweredAsk(lane, pending);
 			}
 			throw error;
 		}
@@ -3012,7 +3019,8 @@ export class LaneService {
 	 * through ends such an ask. A lane that runs `auto` or `required` keeps
 	 * its hold meanwhile, and a Metro restart ends the ask too, recording the
 	 * policy the lane runs. One that runs `off`, or none, holds no stack
-	 * meanwhile, and a Metro restart leaves it as it is.
+	 * meanwhile, even through a lane up that does not go through
+	 * (#letGoOfUnansweredAsk), and a Metro restart leaves it as it is.
 	 */
 	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
 		return lane.backendPolicy;
@@ -4037,6 +4045,33 @@ export class LaneService {
 	#releaseBackend(laneId: string): void {
 		this.#backendRecords.delete(laneId);
 		this.#detachBackend(laneId);
+	}
+
+	/**
+	 * Lets go of the lane for the ask of a lane up that did not go through,
+	 * such as a cancelled one, if the lane holds no stack: one that runs
+	 * `off`, or one stored before lanes kept a policy, as at a refusal. The
+	 * port may take the hold after the lane up ends, so the lane is let go
+	 * of now and again once the ask settles. That second time waits behind
+	 * whatever else runs for the lane's app: a later lane up that went
+	 * through gave the lane its policy, and one that runs `auto` or
+	 * `required` keeps its hold. The lane's record, such as a refused ask's,
+	 * stays.
+	 */
+	#letGoOfUnansweredAsk(lane: Lane, pending: PendingBackend): void {
+		const letGo = () => {
+			const current = this.#store.get(lane.id);
+			const running = current ? this.#runningPolicy(current) : undefined;
+			if (running !== 'auto' && running !== 'required') {
+				this.#detachBackend(lane.id);
+			}
+		};
+		letGo();
+		const appDirectory = path.resolve(laneAppDirectory(lane));
+		const signal = this.#lifecycle.signal;
+		void pending.answer
+			.then(() => this.#serialize(appDirectory, signal, async () => letGo()))
+			.catch(() => undefined);
 	}
 
 	/** Tells the port to drop the lane's hold; the lane's record stays. */
