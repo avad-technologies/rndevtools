@@ -6670,6 +6670,49 @@ describe('LaneService', () => {
 			);
 		});
 
+		it('drops a late attach from before the backend was turned off, even once a refused ask recorded the lane anew', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			// A lane up for auto while the stack starts leaves a late attach.
+			const late = deferred<LaneBackendLateAttach>();
+			backends.answers.push(starting(late.promise));
+			expect((await up({ backend: 'auto', launch: false })).completed).toBe(
+				true
+			);
+			// Turned off, the lane's record goes, and a refused ask then records
+			// the lane anew.
+			expect((await up({ backend: 'off', launch: false })).completed).toBe(
+				true
+			);
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			const refusal = lanes.getState().lanes[0]?.backend;
+			const starts = metro.started.length;
+			// The first lane up's answer comes only now. Every answer since
+			// superseded it, so it changes nothing.
+			late.resolve(ready());
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			// The restart waits behind the late attach.
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'holds no stack'
+			);
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			expect(metro.started).toHaveLength(starts);
+			expect(backends.detached).toEqual([laneId, laneId]);
+		});
+
 		it('restores a late backend without restarting the surviving Metro or launching', async () => {
 			await up({ launch: false });
 			const late = deferred<LaneBackendLateAttach>();

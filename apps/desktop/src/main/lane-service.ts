@@ -229,7 +229,11 @@ type LaneBackendRecord = {
 	summary: LaneBackendSummary;
 	/** What the lane's current Metro was spawned with; never stored or echoed. */
 	env?: BackendEnv | undefined;
-	/** Bumped by every new answer, so an older late attach knows it lost. */
+	/**
+	 * New with every answer, and never taken again, not even by the lane's
+	 * next record once a release forgot this one: an older late attach
+	 * knows it lost.
+	 */
 	generation: number;
 	/** A dev-client launch held back until the backend is ready. */
 	deferredLaunch: boolean;
@@ -620,6 +624,8 @@ export class LaneService {
 	>();
 	/** Each lane's local backend, by lane id. */
 	readonly #backendRecords = new Map<string, LaneBackendRecord>();
+	/** The generation the latest backend record took (#recordBackend). */
+	#backendGeneration = 0;
 	/** Aborted by stop(): work the lanes do on their own ends with it. */
 	readonly #lifecycle = new AbortController();
 	/** Maintenance that has already committed to changing a durable lease. */
@@ -4048,7 +4054,7 @@ export class LaneService {
 			policy,
 			summary,
 			env: previous?.env,
-			generation: (previous?.generation ?? 0) + 1,
+			generation: ++this.#backendGeneration,
 			deferredLaunch: previous?.deferredLaunch ?? false,
 			deferredRestart: previous?.deferredRestart ?? false,
 		};
