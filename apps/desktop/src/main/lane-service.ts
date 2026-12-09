@@ -2306,8 +2306,8 @@ export class LaneService {
 		// The lane up goes through: the lane runs the policy it asked for,
 		// whatever fails from here (#runningPolicy).
 		lane = { ...lane, backendPolicy: policy };
-		// A lanes.json that takes no write fails the lane up, but only once a
-		// yield's Metro restart below has run: the port has let go of the stack.
+		// If this write fails, the lane up fails, but only after the yield's
+		// Metro restart below, if one runs: the port has let go of the stack.
 		let unstored: { error: unknown } | undefined;
 		try {
 			await this.#store.upsert(lane);
@@ -3119,9 +3119,9 @@ export class LaneService {
 	}
 
 	/**
-	 * Restarts a lane's Metro without the backend's values. One that cannot
-	 * restart keeps them and the lane says so (`needs-restart`), then the
-	 * error goes on to whoever asked.
+	 * Restarts a lane's Metro without the backend's values. If that fails
+	 * while the operation is still active, the lane says it needs a restart
+	 * (`needs-restart`) and the error goes on to whoever asked.
 	 */
 	async #respawnWithoutBackend(
 		lane: Lane,
