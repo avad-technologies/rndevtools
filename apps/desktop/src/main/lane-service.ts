@@ -247,9 +247,11 @@ type LaneBackendRecord = {
 	note?: string | undefined;
 	/**
 	 * Set when a refused ask let go of the lane, which then holds no stack:
-	 * a Metro restart holds none for it (#restartMetroNow). The answer to
-	 * its next lane up that goes through makes a record without it, and one
-	 * that does not go through lets go of the lane again
+	 * a Metro restart holds none for it (#restartMetroNow). Its next lane up
+	 * that goes through (#runningPolicy) ends it, with a record without it
+	 * or, for `off`, none. A refused one lets go of the lane again, with a
+	 * record and mark of its own; any other that does not go through keeps
+	 * this record, and asks nothing or lets go of the lane again
 	 * (#letGoOfUnansweredAsk).
 	 */
 	unheld?: true | undefined;
@@ -2898,7 +2900,8 @@ export class LaneService {
 			const hasValues = metroHasBackendEnv(lane, previous);
 			if (hasValues) await this.#respawnMetro(lane, environment, undefined);
 			// A lane a refused ask let go of holds no stack, and its refused ask
-			// stays on record, mark and all, until its next lane up.
+			// stays on record, mark and all, until its next lane up that goes
+			// through.
 			if (previous && !previous.unheld) {
 				const record = this.#recordBackend(laneId, previous.policy, {
 					...backendSummary(previous.policy, 'stopped'),
@@ -3037,15 +3040,21 @@ export class LaneService {
 	 * The backend policy a lane runs: the one its start, or its last lane up
 	 * that went through, gave it, and none for a lane stored before lanes
 	 * kept one, until a Metro restart runs it as `auto` and stores that. A
-	 * refused lane up records the policy it asked for, so that its retry
+	 * lane up goes through once it takes its backend's answer, or gets as
+	 * far without one (`off`), whatever fails after that, such as its Metro
+	 * or its launch. A refused one does not, nor one that ends before it
+	 * takes the answer: cancelled, or past its deadline, before it asks,
+	 * while it waits, or once the answer came.
+	 * A refused lane up records the policy it asked for, so that its retry
 	 * asks the same and a launch waits for that backend, but the lane runs
-	 * on as it was: its Metro restarts, and stops for a yield, by
-	 * the policy it runs, never by that record. Its next lane up that goes
-	 * through ends such an ask. A lane that runs `auto` or `required` keeps
-	 * its hold meanwhile, and a Metro restart ends the ask too, recording the
-	 * policy the lane runs. One that runs `off`, or none, holds no stack
-	 * meanwhile, even through a lane up that does not go through
-	 * (#letGoOfUnansweredAsk), and a Metro restart holds none for it.
+	 * on as it was: its Metro restarts, and stops for a yield, by the policy
+	 * it runs, never by that record. Its next lane up that goes through ends
+	 * such an ask. A lane that runs `auto` or `required` keeps its hold
+	 * meanwhile, and a Metro restart ends the ask too, recording the policy
+	 * the lane runs. One that runs `off`, or none, holds no stack meanwhile:
+	 * a lane up that does not go through asks nothing, or lets go of the
+	 * lane again (a refused one as at the first refusal, any other through
+	 * #letGoOfUnansweredAsk), and a Metro restart holds none for it.
 	 */
 	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
 		return lane.backendPolicy;
