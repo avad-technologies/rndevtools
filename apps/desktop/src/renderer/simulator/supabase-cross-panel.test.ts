@@ -5,10 +5,13 @@ import {
 	SUPABASE_DEMO_IDS,
 	SUPABASE_DEMO_NOW,
 } from '../../shared/supabase-demo-data';
-import type {
-	LaneBackendSummary,
-	SupabaseStackSummary,
-	SupabaseState,
+import {
+	checkSupabaseOperation,
+	type LaneBackendSummary,
+	SUPABASE_REASONS,
+	type SupabaseStackSummary,
+	type SupabaseState,
+	supabaseOperationSchema,
 } from '../../shared/supabase-protocol';
 import {
 	laneBackendAvailability,
@@ -259,22 +262,47 @@ describe('the lane detail Backend section', () => {
 		}
 	});
 
-	it('offers Restart Metro to attach for a shadowed lane the backend serves', () => {
-		// The app's .env files override a name the backend sets, but the lane
-		// is on its stack, so a restart operation can run, as on main.
-		const view = laneBackendView(
-			lane({
-				backend: summary({
-					status: 'shadowed',
-					reason: 'dotenv-shadowed',
-					metro: 'needs-restart',
-					warnings: ['dotenv-shadowed'],
-				}),
+	it('offers a shadowed lane the backend serves Restart Metro to attach only once its stack flags it', () => {
+		// A served answer clears the lane's flag on its stack before the lane
+		// service records needs-restart, and the restart-metro operation is
+		// refused unless the stack flags a lane: from the summary alone the
+		// button would be refused. The section shows the lane's note instead.
+		const shadowed = lane({
+			backend: summary({
+				status: 'shadowed',
+				reason: 'dotenv-shadowed',
+				reasonText: 'Metro could not be restarted with the backend',
+				metro: 'needs-restart',
+				warnings: ['dotenv-shadowed'],
 			}),
-			demo,
-			now
+		});
+		const restart = (state: SupabaseState) =>
+			checkSupabaseOperation(
+				supabaseOperationSchema.parse({
+					actionId: 'lane-restart-metro',
+					kind: 'restart-metro',
+					laneId: shadowed.id,
+				}),
+				state,
+				{ bridgeAvailable: true, now }
+			);
+		const view = laneBackendView(shadowed, demo, now);
+		expect(view?.needsMetroRestart).toBe(false);
+		expect(view?.reason).toBe('Metro could not be restarted with the backend.');
+		expect(restart(demo)).toMatchObject({
+			allowed: false,
+			error: { message: SUPABASE_REASONS.metroCurrent },
+		});
+		const flagged = withStack(ids.featCheckout, {
+			lanes: stack(ids.featCheckout).lanes.map((candidate) => ({
+				...candidate,
+				needsMetroRestart: true,
+			})),
+		});
+		expect(laneBackendView(shadowed, flagged, now)?.needsMetroRestart).toBe(
+			true
 		);
-		expect(view?.needsMetroRestart).toBe(true);
+		expect(restart(flagged)).toEqual({ allowed: true });
 	});
 
 	it('reads a skipped backend from its summary and reason', () => {
