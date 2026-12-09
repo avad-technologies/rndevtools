@@ -258,9 +258,10 @@ values: never edit, copy, or replace one, whatever an error says, and never
 take a name out of `lane.envNames` the app may need without asking the user.
 An error about a lane can start with `Lane <id> did not start:` or
 `Lane <id> did not launch:`, and a note in the `next` of
-`supabase --operation up` with `Lane <id>'s Metro did not restart:`. Find
-the row for the text after such a prefix; the rows also fit a lane's
-`backend.reasonText`.
+`supabase --operation up` with `Lane <id>'s Metro did not restart:`. Look
+for a row that fits the text after such a prefix; not every text has one.
+The row for `The lane requires its local backend` also fits a lane's
+`backend.reasonText` that starts with it.
 
 | Error starts with | Do |
 | --- | --- |
