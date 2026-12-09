@@ -6637,6 +6637,39 @@ describe('LaneService', () => {
 			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
 		});
 
+		it('names the environment of a lane a refused ask let go of in the lane up its restart refusal gives', async () => {
+			const started = await up({
+				backend: 'off',
+				environment: 'staging',
+				launch: false,
+			});
+			const laneId = started.lane?.id as string;
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({
+				backend: 'required',
+				environment: 'staging',
+				launch: false,
+			});
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([laneId]);
+			// A lane up for the app's directory resumes the lane in whichever
+			// environment it names, so the refusal names the lane's own.
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'Run `rndevtools lane --operation up --worktree <app directory> --environment staging` again once what the refusal names is fixed.'
+			);
+		});
+
 		it('restores a late backend without restarting the surviving Metro or launching', async () => {
 			await up({ launch: false });
 			const late = deferred<LaneBackendLateAttach>();

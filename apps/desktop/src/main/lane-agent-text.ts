@@ -39,6 +39,11 @@ export function shellWord(value: string): string {
 		: `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+/** What a lane up names of `environment`: nothing for the default. */
+function environmentFlag(environment: Lane['environment']): string {
+	return environment === 'development' ? '' : ` --environment ${environment}`;
+}
+
 /**
  * The lane up that brings `lane` back, or starts a new lane for its app once
  * it is gone: its app directory and, unless it is the default, its
@@ -47,11 +52,15 @@ export function shellWord(value: string): string {
 export function laneUpCommand(
 	lane: Pick<Lane, 'worktreePath' | 'appPath' | 'environment'>
 ): string {
-	const environment =
-		lane.environment === 'development'
-			? ''
-			: ` --environment ${lane.environment}`;
-	return `rndevtools lane --operation up --worktree ${shellWord(laneAppDirectory(lane))}${environment}`;
+	return `rndevtools lane --operation up --worktree ${shellWord(laneAppDirectory(lane))}${environmentFlag(lane.environment)}`;
+}
+
+/**
+ * laneUpCommand with the app directory left for the agent to fill in, for
+ * a text that stays short whatever the path.
+ */
+export function laneUpPlaceholder(lane: Pick<Lane, 'environment'>): string {
+	return `rndevtools lane --operation up --worktree <app directory>${environmentFlag(lane.environment)}`;
 }
 
 /**
