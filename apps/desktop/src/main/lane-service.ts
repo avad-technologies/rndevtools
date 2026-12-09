@@ -2900,7 +2900,7 @@ export class LaneService {
 			// the stack asked for while the ask held the lane comes after that,
 			// and leaves its Metro, its app and the refused ask as they were.
 			throw new Error(
-				`Lane ${laneId} holds no stack since its ask for a local backend was refused, so its Metro was left as it was.`
+				`Lane ${laneId} holds no stack since its ask for a local backend was refused, so its Metro was left as it was. Run ${LANE_UP} again once what the refusal names is fixed.`
 			);
 		}
 		const running = this.#runningPolicy(lane);

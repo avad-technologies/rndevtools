@@ -5892,8 +5892,11 @@ describe('LaneService', () => {
 			// (its ports moved meanwhile) comes once the port has let go of it.
 			// The lane holds no stack, so its Metro, its app and the refused ask
 			// stay as they were.
-			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
-				'holds no stack'
+			// Whoever asked is told what to run once the cause is fixed.
+			const refusedRestart = lanes.restartMetro(laneId, 'ports-moved');
+			await expect(refusedRestart).rejects.toThrow('holds no stack');
+			await expect(refusedRestart).rejects.toThrow(
+				'Run `rndevtools lane --operation up --worktree <app directory>` again once what the refusal names is fixed.'
 			);
 			expect(metro.started).toHaveLength(1);
 			expect(opened()).toHaveLength(1);
