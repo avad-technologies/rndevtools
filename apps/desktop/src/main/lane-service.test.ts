@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { realpathSync } from 'node:fs';
+import { chmodSync, realpathSync } from 'node:fs';
 import {
 	chmod,
 	mkdir,
@@ -4812,6 +4812,87 @@ describe('LaneService', () => {
 						policy: 'auto',
 						metro: 'restarted',
 					});
+				});
+
+				it("restarts Metro without the backend's values once a lane up's answer yields, though lanes.json takes no write of the lane's policy, and then fails that lane up", async () => {
+					const started = await servedThenListed();
+					// The first write once the lane up asks, the lane's policy, fails
+					// as on a full disk: the store takes the lane, lanes.json does not.
+					const write = LaneStore.prototype.upsert;
+					const unwritten: Lane[] = [];
+					const failOnce = vi.spyOn(LaneStore.prototype, 'upsert');
+					backends.onEnsure = () => {
+						backends.onEnsure = undefined;
+						failOnce.mockImplementationOnce(async function (
+							this: LaneStore,
+							lane: Lane
+						) {
+							unwritten.push(lane);
+							chmodSync(root, 0o500);
+							try {
+								await write.call(this, lane);
+							} finally {
+								chmodSync(root, 0o700);
+							}
+						});
+					};
+					backends.answers.push(yielded([URL_NAME]));
+					let resumed: LaneOperationReceipt;
+					try {
+						resumed = await up({ worktreePath: app, launch: false });
+					} finally {
+						failOnce.mockRestore();
+					}
+					expect(unwritten).toEqual([
+						expect.objectContaining({
+							backendPolicy: 'auto',
+							metroPid: started.lane?.metroPid,
+						}),
+					]);
+					expect(resumed.completed).toBe(false);
+					expect(resumed.error).toContain('EACCES');
+					// Metro restarted without the backend's values all the same.
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'restarted',
+					});
+				});
+
+				it("marks a lane's Metro needs-restart, with no Metro left with the backend's values, when a lane up's answer yields while lanes.json takes no write", async () => {
+					const started = await servedThenListed();
+					// lanes.json takes no write once the lane up asks, as on a full disk.
+					backends.onEnsure = () => {
+						backends.onEnsure = undefined;
+						chmodSync(root, 0o500);
+					};
+					backends.answers.push(yielded([URL_NAME]));
+					let resumed: LaneOperationReceipt;
+					try {
+						resumed = await up({ worktreePath: app, launch: false });
+					} finally {
+						chmodSync(root, 0o700);
+					}
+					expect(resumed.completed).toBe(false);
+					expect(metro.stopped.map((stop) => stop.pid)).toContain(
+						started.lane?.metroPid
+					);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'needs-restart',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						"Metro could not be restarted without the backend's values"
+					);
 				});
 
 				it("restarts Metro without the backend's values when a restart finds its app lists one", async () => {

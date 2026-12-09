@@ -2300,7 +2300,14 @@ export class LaneService {
 		// The lane up goes through: the lane runs the policy it asked for,
 		// whatever fails from here (#runningPolicy).
 		lane = { ...lane, backendPolicy: policy };
-		await this.#store.upsert(lane);
+		// A lanes.json that takes no write fails the lane up, but only once a
+		// yield's Metro restart below has run: the port has let go of the stack.
+		let unstored: { error: unknown } | undefined;
+		try {
+			await this.#store.upsert(lane);
+		} catch (error) {
+			unstored = { error };
+		}
 		// The app came to list a name the backend sets: a running Metro that
 		// has the backend's values restarts without them, as for off.
 		if (record && isYieldedSummary(record.summary) && metroHadValues) {
@@ -2311,6 +2318,7 @@ export class LaneService {
 				signal
 			);
 		}
+		if (unstored) throw unstored.error;
 		if (!metroAlive) {
 			const metroPid = await this.#spawnMetro(
 				lane,
