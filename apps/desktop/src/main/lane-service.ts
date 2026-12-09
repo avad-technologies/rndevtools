@@ -2298,6 +2298,10 @@ export class LaneService {
 		const record = decision
 			? this.#recordBackend(lane.id, policy, decision.summary)
 			: undefined;
+		// The lane up goes through: the lane runs the policy it asked for,
+		// whatever fails from here (#runningPolicy).
+		lane = { ...lane, backendPolicy: policy };
+		await this.#store.upsert(lane);
 		// The app came to list a name the backend sets: a running Metro that
 		// has the backend's values restarts without them, as for off.
 		if (record && isYieldedSummary(record.summary) && metroHadValues) {
@@ -2308,8 +2312,6 @@ export class LaneService {
 				signal
 			);
 		}
-		lane = { ...lane, backendPolicy: policy };
-		await this.#store.upsert(lane);
 		if (!metroAlive) {
 			const metroPid = await this.#spawnMetro(
 				lane,

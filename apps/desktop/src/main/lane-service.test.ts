@@ -4754,6 +4754,66 @@ describe('LaneService', () => {
 					);
 				});
 
+				it("runs a required lane as auto once a lane up for backend auto yields, though Metro could not restart without the backend's values, so a Metro restart restarts it without them", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					// The app lists the name, but its .env.local does not set it.
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						['EXAMPLE_VARIANT=development']
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					const asked = await up({
+						worktreePath: app,
+						backend: 'auto',
+						launch: false,
+					});
+					expect(asked.completed).toBe(false);
+					expect(asked.error).toContain(
+						`App .env.local is missing lane variables: ${URL_NAME}.`
+					);
+					expect(spawnedEnv).toHaveLength(1);
+					// That lane up took its answer: the lane runs auto, as asked.
+					expect(lanes.getState().lanes[0]).toMatchObject({
+						backendPolicy: 'auto',
+						backend: {
+							policy: 'auto',
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'needs-restart',
+						},
+					});
+					// Once .env.local sets the name, a Metro restart restarts it
+					// without the backend's values, as for any auto lane.
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					await lanes.restartMetro(started.lane?.id as string, 'operator');
+					expect(metroStops).not.toContain(
+						'Required backend yielded to a name the app lists'
+					);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'auto',
+						metro: 'restarted',
+					});
+				});
+
 				it("restarts Metro without the backend's values when a restart finds its app lists one", async () => {
 					const started = await servedThenListed();
 					backends.answers.push(yielded([URL_NAME]));
