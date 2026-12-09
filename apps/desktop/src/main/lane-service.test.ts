@@ -7825,6 +7825,75 @@ describe('LaneService', () => {
 			}
 		);
 
+		/**
+		 * Turns the backend off for a lane whose Metro has its values and whose
+		 * app is open, and has `ask` ask for one more Metro restart during that
+		 * lane up: at its Simulator refresh, before it turns the backend off,
+		 * or while it stops the old Metro. The port asks so when the stack
+		 * moves its ports meanwhile, as it still holds the lane. Waits for that
+		 * lane up and for the restart it asked for.
+		 */
+		async function turnOffWhileAsked(
+			at: 'refresh' | 'stop',
+			ask: (laneId: string) => Promise<void>
+		): Promise<void> {
+			const started = await up();
+			const laneId = started.lane?.id as string;
+			expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+			let asked: Promise<void> | undefined;
+			if (at === 'refresh') {
+				const refresh = simulator.refresh;
+				simulator.refresh = async () => {
+					simulator.refresh = refresh;
+					asked = ask(laneId);
+					return refresh();
+				};
+			} else {
+				const stop = metro.stop;
+				metro.stop = async (pid, port, directory) => {
+					metro.stop = stop;
+					asked = ask(laneId);
+					return stop(pid, port, directory);
+				};
+			}
+			const off = await up({ backend: 'off', launch: false });
+			expect(off.completed).toBe(true);
+			expect(backends.detached).toEqual([laneId]);
+			expect(asked).toBeDefined();
+			await asked;
+		}
+
+		it.each([
+			['attach', 'stop'],
+			['ports-moved', 'stop'],
+			['follow', 'stop'],
+			['ports-moved', 'refresh'],
+		] as const)(
+			'leaves the Metro and app of a lane that a lane up turned off as they are when the stack asks for a Metro restart (%s) during that lane up, at its %s',
+			async (reason, at) => {
+				const opened = () => kinds().filter((kind) => kind === 'url.open');
+				await turnOffWhileAsked(at, (laneId) =>
+					lanes.restartMetro(laneId, reason)
+				);
+				expect(metro.started).toHaveLength(2);
+				expect(metro.started[1]).not.toHaveProperty('laneEnv');
+				expect(opened()).toHaveLength(1);
+				expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+				expect(backends.ensured).toHaveLength(1);
+			}
+		);
+
+		it('restarts the Metro of a lane that a lane up turned off, and opens its app, at an operator restart asked for during that lane up', async () => {
+			const opened = () => kinds().filter((kind) => kind === 'url.open');
+			await turnOffWhileAsked('stop', (laneId) =>
+				lanes.restartMetro(laneId, 'operator')
+			);
+			expect(metro.started).toHaveLength(3);
+			expect(metro.started[2]).not.toHaveProperty('laneEnv');
+			expect(opened()).toHaveLength(2);
+			expect(backends.ensured).toHaveLength(1);
+		});
+
 		it('refuses to restart a Metro whose PID cannot be proven, or one that is not running', async () => {
 			const started = await up();
 			const laneId = started.lane?.id as string;

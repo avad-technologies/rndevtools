@@ -2878,7 +2878,10 @@ export class LaneService {
 	 * stored with no policy, which keeps that policy. A lane that a refused
 	 * ask let go of holds no stack: `detach` keeps its refused ask on
 	 * record, and every other reason leaves the lane as it is, since the
-	 * stack asked for such a restart while the ask held the lane.
+	 * stack asked for such a restart while the ask held the lane. A restart
+	 * asked for while the lane ran `auto` or `required`, for any reason but
+	 * `operator`, likewise leaves a lane that a lane up has since turned off
+	 * as it is, if its Metro has none of the backend's values.
 	 * The lane keeps its id, port, and log, the old Metro is stopped only
 	 * once its PID is proven to be this lane's, and a dev client that was
 	 * open relaunches against the new Metro. A launch still held back stays
@@ -2890,16 +2893,19 @@ export class LaneService {
 	): Promise<void> {
 		if (this.#stopped) throw new Error('Lanes are shutting down.');
 		const lane = this.#requireLane(laneId);
+		// The policy the lane ran when this restart was asked for.
+		const asked = this.#runningPolicy(lane);
 		const signal = this.#lifecycle.signal;
 		await this.#serialize(path.resolve(laneAppDirectory(lane)), signal, () =>
-			this.#restartMetroNow(laneId, reason, signal)
+			this.#restartMetroNow(laneId, reason, signal, asked)
 		);
 	}
 
 	async #restartMetroNow(
 		laneId: string,
 		reason: SupabaseMetroRestartReason,
-		signal: AbortSignal
+		signal: AbortSignal,
+		asked: LaneBackendPolicy | undefined
 	): Promise<void> {
 		const lane = this.#requireLane(laneId);
 		if (!this.#isMetroRunning(lane)) {
@@ -2946,6 +2952,16 @@ export class LaneService {
 		const running = this.#runningPolicy(lane);
 		const policy = running ?? 'auto';
 		if (policy === 'off') {
+			// The stack asked for this restart while it held the lane, and a lane
+			// up has turned the backend off since: a Metro with none of the
+			// backend's values, and its app, stay as they are.
+			if (
+				reason !== 'operator' &&
+				(asked === 'auto' || asked === 'required') &&
+				!metroHasBackendEnv(lane, previous)
+			) {
+				return;
+			}
 			const restarted = await this.#respawnMetro(lane, environment, undefined);
 			if (reopensDevClient(restarted)) {
 				await this.launchLane(laneId, undefined, undefined, signal);
