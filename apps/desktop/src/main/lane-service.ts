@@ -2193,6 +2193,10 @@ export class LaneService {
 			input.backend ?? previous?.policy ?? lane.backendPolicy,
 			environment
 		);
+		// A lane up cancelled, or past its deadline, before it asks asks
+		// nothing: the wait for the answer does not see a signal that has
+		// already fired (sleep).
+		this.#assertOperationActive(signal);
 		const pending = this.#beginBackend({ ...lane, branch }, policy, lane.agent);
 		let decision: BackendDecision | undefined;
 		try {
@@ -2256,7 +2260,14 @@ export class LaneService {
 				`Lane ${lane.id} stopped while its backend was being ensured.`
 			);
 		}
-		this.#assertOperationActive(signal);
+		try {
+			this.#assertOperationActive(signal);
+		} catch (error) {
+			// Cancelled once the answer came, before this lane up took it: it
+			// does not go through either.
+			if (pending) this.#letGoOfUnansweredAsk(lane, pending);
+			throw error;
+		}
 		lane = current;
 		if (!decision && previous) {
 			// Turned off on this lane up: the backend lets go of the lane, and a
@@ -4051,15 +4062,15 @@ export class LaneService {
 	}
 
 	/**
-	 * Lets go of the lane for the ask of a lane up that did not go through,
-	 * such as a cancelled one, if the lane holds no stack: one that runs
-	 * `off`, or one stored before lanes kept a policy, as at a refusal. The
-	 * port may take the hold after the lane up ends, so the lane is let go
-	 * of now and again once the ask settles. That second time waits behind
-	 * whatever else runs for the lane's app: a later lane up that went
-	 * through gave the lane its policy, and one that runs `auto` or
-	 * `required` keeps its hold. The lane's record, such as a refused ask's,
-	 * stays.
+	 * Lets go of the lane for the ask of a lane up that ended before it took
+	 * the answer, cancelled or past its deadline while it waited or once the
+	 * answer came, if the lane holds no stack: one that runs `off`, or one
+	 * stored before lanes kept a policy, as at a refusal. The port may take
+	 * the hold after the lane up ends, so the lane is let go of now and again
+	 * once the ask settles. That second time waits behind whatever else runs
+	 * for the lane's app: a later lane up that went through gave the lane its
+	 * policy, and one that runs `auto` or `required` keeps its hold. The
+	 * lane's record, such as a refused ask's, stays.
 	 */
 	#letGoOfUnansweredAsk(lane: Lane, pending: PendingBackend): void {
 		const letGo = () => {

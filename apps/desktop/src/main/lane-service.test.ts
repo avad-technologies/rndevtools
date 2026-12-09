@@ -6436,6 +6436,207 @@ describe('LaneService', () => {
 			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
 		});
 
+		it('asks nothing for an off lane whose lane up is cancelled before it asks, and runs it off as before', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			// The cancel comes while the lane up reads the Simulator inventory,
+			// before it asks the port, so the wait for an answer would not see
+			// it: the lane up ends there and asks nothing.
+			const asked = backends.ensured.length;
+			const controller = new AbortController();
+			const refresh = simulator.refresh;
+			simulator.refresh = async () => {
+				simulator.refresh = refresh;
+				controller.abort();
+				return simulator.state;
+			};
+			const ended = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(ended.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(asked);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			// Nothing holds the lane, which runs off as before.
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.ensured).toHaveLength(asked);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+		});
+
+		it('asks nothing for the retry of a refused ask cancelled before it asks, so the lane goes on holding no stack and saying why', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([laneId]);
+			const refusal = lanes.getState().lanes[0]?.backend;
+			// Its retry is cancelled before it asks again, so the port does not
+			// hold the lane for it.
+			const asked = backends.ensured.length;
+			const controller = new AbortController();
+			const refresh = simulator.refresh;
+			simulator.refresh = async () => {
+				simulator.refresh = refresh;
+				controller.abort();
+				return simulator.state;
+			};
+			const ended = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'required',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(ended.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(asked);
+			expect(backends.detached).toEqual([laneId]);
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			// The lane holds no stack, as its refused ask says, so a Metro
+			// restart leaves it as it was.
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'holds no stack'
+			);
+			expect(metro.started).toHaveLength(1);
+		});
+
+		it('asks nothing for a lane stored with no backend policy whose lane up times out before it asks', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			// A plain lane up asks for the environment's default. This one
+			// reaches its deadline before it asks.
+			const asked = backends.ensured.length;
+			const controller = new AbortController();
+			const refresh = simulator.refresh;
+			simulator.refresh = async () => {
+				simulator.refresh = refresh;
+				controller.abort(
+					new DOMException('RN Devtools stopped waiting.', 'TimeoutError')
+				);
+				return simulator.state;
+			};
+			const ended = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(ended.timedOut).toBe(true);
+			expect(backends.ensured).toHaveLength(asked);
+			expect(backends.detached).toEqual([]);
+			expect(lanes.getState().lanes[0]?.id).toBe(laneId);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+		});
+
+		it('lets go of an off lane whose lane up is cancelled once its answer came, before it took it', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			// The port holds the lane for the ask and answers at once, and the
+			// cancel comes with the answer: the lane up ends before it takes
+			// it, so it lets go of the lane, as one cancelled during the wait.
+			backends.answers.push(ready());
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(1);
+			await eventually(() =>
+				expect(backends.detached).toEqual([laneId, laneId])
+			);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.ensured).toHaveLength(1);
+			expect(metro.started.at(-1)).not.toHaveProperty('laneEnv');
+		});
+
+		it('keeps the hold of an auto lane whose lane up is cancelled once its answer came', async () => {
+			const started = await up({ backend: 'auto', launch: false });
+			const laneId = started.lane?.id as string;
+			// An auto lane holds the stack by its own policy, so the cancelled
+			// lane up leaves the hold as it was.
+			backends.answers.push(ready());
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(2);
+			expect(backends.detached).toEqual([]);
+			// The restart waits behind whatever the answer started for the app.
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.detached).toEqual([]);
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+		});
+
 		it('restores a late backend without restarting the surviving Metro or launching', async () => {
 			await up({ launch: false });
 			const late = deferred<LaneBackendLateAttach>();
