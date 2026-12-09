@@ -5864,5 +5864,93 @@ describe('agent command router', () => {
 				),
 			});
 		});
+
+		it('retries a lane up whose stack cannot start as the lane up it was, with backend auto', async () => {
+			const { dependencies } = fixture();
+			const state: LaneState = {
+				revision: 1,
+				updatedAt: now,
+				environments: [...DEFAULT_LANE_ENVIRONMENTS],
+				lanes: [],
+				worktrees: [],
+				repositories: [],
+				deviceRequests: [],
+			};
+			let lane: Lane | undefined;
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				lanes: {
+					getState: () => state,
+					refresh: async () => state,
+					runOperation: async (operation: LaneOperation) => ({
+						actionId: operation.actionId,
+						kind: operation.kind,
+						completed: false,
+						...(lane ? { lane } : {}),
+						backend: {
+							policy: 'required',
+							status: 'failed',
+							reason: 'failed',
+							appEnvNames: [],
+							warnings: [],
+							reasonText: "This worktree's local Supabase did not start.",
+						},
+					}),
+				},
+			});
+			// A first lane up stored no lane: its retry starts the lane it asked
+			// for, in its environment, on its Simulator and port, with its
+			// profile, and asks the same of its launch.
+			await expect(
+				handler(
+					{
+						kind: 'lane',
+						operation: 'up',
+						worktreePath: WORKTREE,
+						environment: 'staging',
+						udid: OTHER_UDID,
+						preferredPort: 8_210,
+						slimProfileId: 'example-profile',
+						backend: 'required',
+						launch: false,
+					},
+					context
+				)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery: expect.stringContaining(
+					`run \`rndevtools lane --operation up --worktree <app directory> --environment staging --udid ${OTHER_UDID} --preferred-port 8210 --slim example-profile --backend auto --launch=false\` to start the lane without it.`
+				),
+			});
+			// A stored lane's retry is its own lane up.
+			lane = {
+				id: 'lane-11111111-2222-4333-8444-555555555555',
+				worktreePath: WORKTREE,
+				branch: 'feat-checkout',
+				simulatorUdid: UDID,
+				environment: 'staging',
+				port: 8_200,
+				metro: 'ready',
+				logPath: '/Users/dev/lane.log',
+				startedAt: now,
+			};
+			await expect(
+				handler(
+					{
+						kind: 'lane',
+						operation: 'up',
+						worktreePath: WORKTREE,
+						environment: 'staging',
+						backend: 'required',
+						restart: true,
+					},
+					context
+				)
+			).rejects.toMatchObject({
+				recovery: expect.stringContaining(
+					`run \`rndevtools lane --operation up --worktree ${WORKTREE} --environment staging --backend auto --restart\` to start the lane without it.`
+				),
+			});
+		});
 	});
 });

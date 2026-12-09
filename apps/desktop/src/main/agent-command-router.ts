@@ -1649,17 +1649,19 @@ function laneUpFlags(flags: LaneUpFlags): string {
 }
 
 /**
- * The lane up to run once the user has fixed what kept a lane up from
- * its required backend: the refused one, with `--backend required`,
- * asking what the refused one asked of its launch. For a stored lane it
- * is the lane's own lane up, which resumes the lane on its Simulator.
- * A first lane up stored no lane, so its retry is given again the
- * `flags` it was given: its environment, Simulator, port and profile.
+ * The refused lane up, to run again with `backend`: with `required` once
+ * the user has fixed what kept it from its required backend, or with
+ * `auto` to start the lane without it. It asks what the refused one
+ * asked of its launch. For a stored lane it is the lane's own lane up,
+ * which resumes the lane on its Simulator. A first lane up stored no
+ * lane, so its retry is given again the `flags` it was given: its
+ * environment, Simulator, port and profile.
  */
-function laneUpRequired(
+function laneUpRetry(
 	lane: Lane | undefined,
 	asked: LaneLaunchAsk,
-	flags: LaneUpFlags
+	flags: LaneUpFlags,
+	backend: 'required' | 'auto'
 ): string {
 	const up = lane
 		? laneUpCommand(lane)
@@ -1670,7 +1672,7 @@ function laneUpRequired(
 			: asked.restart
 				? ' --restart'
 				: '';
-	return `${up} --backend required${launch}`;
+	return `${up} --backend ${backend}${launch}`;
 }
 
 /**
@@ -1724,12 +1726,14 @@ function laneUpResult(
 			// the lane's value (`shadowed`, whose stack did start).
 			recovery:
 				backend.status === 'skipped' && backend.reason === 'dotenv-shadowed'
-					? laneBackendYieldRecovery(laneUpRequired(receipt.lane, asked, flags))
+					? laneBackendYieldRecovery(
+							laneUpRetry(receipt.lane, asked, flags, 'required')
+						)
 					: backend.status === 'shadowed'
 						? laneBackendShadowedRecovery(
-								laneUpRequired(receipt.lane, asked, flags)
+								laneUpRetry(receipt.lane, asked, flags, 'required')
 							)
-						: 'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
+						: `Call supabase --operation up for this worktree to see why its stack cannot start, or run \`${laneUpRetry(receipt.lane, asked, flags, 'auto')}\` to start the lane without it.`,
 		});
 	}
 	const result = laneReceiptResult(receipt, asked);
