@@ -256,6 +256,8 @@ used, `lane --operation up` fails, normally before the Simulator boots, with
 an error that says what to change. The app's `.env` files hold the user's
 values: never edit, copy, or replace one, whatever an error says, and never
 take a name out of `lane.envNames` the app may need without asking the user.
+When the local backend sets a name the app lists, switch the lane's
+`--backend` or drop the name from `lane.envNames` only on the user's word.
 An error about a lane can start with `Lane <id> did not start:` or
 `Lane <id> did not launch:`, and a note in the `next` of
 `supabase --operation up` with `Lane <id>'s Metro did not restart:`. Look
