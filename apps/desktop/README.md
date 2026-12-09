@@ -122,8 +122,9 @@ from the worktree and to select the iOS development client.
 }
 ```
 
-`lane.envNames` lists 1 to 32 names of capital letters, digits and
-underscores: build selectors and client-visible settings. Each worktree
+`lane.envNames` lists 1 to 32 names, each of 1 to 64 capital letters, digits
+and underscores that starts with a letter: build selectors and
+client-visible settings. Each worktree
 populates the app directory's ignored `.env.local` with their values using
 its normal setup. Every Metro start reads the listed names, and only those,
 from that file: a lane's start, and the restarts RN Devtools makes on its own
