@@ -7583,6 +7583,78 @@ describe('LaneService', () => {
 			late.resolve(ready());
 		});
 
+		it.each(['refused', 'cancelled'] as const)(
+			'leaves an auto lane as it was, holding its stack, when a lane up turning the backend off is %s at its Metro restart, and its retry restarts Metro without the values',
+			async (ending) => {
+				const started = await up({ launch: false });
+				const laneId = started.lane?.id as string;
+				expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+				const controller = new AbortController();
+				const check = metro.checkStart;
+				metro.checkStart = async () => {
+					metro.checkStart = check;
+					if (ending === 'cancelled') controller.abort();
+					else throw new Error('The Metro preflight refused.');
+				};
+				const ended = await lanes.runOperation(
+					{
+						actionId: 'op-backend-turn-off',
+						kind: 'lane.start',
+						worktreePath: WORKTREE,
+						simulatorUdid: UDID,
+						environment: 'development',
+						launch: false,
+						backend: 'off',
+						agent: { kind: 'claude', sessionId: 'session-1' },
+					},
+					controller.signal
+				);
+				expect(ended.completed).toBe(false);
+				// The lane runs auto as before: it holds the stack whose values its
+				// Metro still has.
+				expect(lanes.getState().lanes[0]).toMatchObject({
+					backendPolicy: 'auto',
+					metroPid: started.lane?.metroPid,
+					backend: { policy: 'auto', status: 'ready' },
+				});
+				expect(backends.detached).toEqual([]);
+				expect(metro.started).toHaveLength(1);
+
+				const retried = await up({ backend: 'off', launch: false });
+				expect(retried.completed).toBe(true);
+				expect(metro.stopped).toEqual([
+					{ pid: started.lane?.metroPid, port: started.lane?.port },
+				]);
+				expect(metro.started).toHaveLength(2);
+				expect(metro.started[1]).not.toHaveProperty('laneEnv');
+				expect(backends.detached).toEqual([laneId]);
+				expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+				expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
+				expect(backends.ensured).toHaveLength(1);
+			}
+		);
+
+		it('restarts the Metro of a lane stored with no backend policy without the values once a lane up turns the backend off', async () => {
+			const started = await up({ launch: false });
+			expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const saved = JSON.parse(await readFile(file, 'utf8'));
+			delete saved.lanes[0].backendPolicy;
+			delete saved.lanes[0].backendEnvHash;
+			await writeFile(file, JSON.stringify(saved));
+			await restart();
+			const off = await up({ backend: 'off', launch: false });
+			expect(off.completed).toBe(true);
+			expect(metro.stopped).toEqual([
+				{ pid: started.lane?.metroPid, port: started.lane?.port },
+			]);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			expect(backends.ensured).toHaveLength(1);
+		});
+
 		it('refuses to restart a Metro whose PID cannot be proven, or one that is not running', async () => {
 			const started = await up();
 			const laneId = started.lane?.id as string;

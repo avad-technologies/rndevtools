@@ -2282,25 +2282,25 @@ export class LaneService {
 			throw error;
 		}
 		lane = current;
-		if (!decision && previous) {
-			// Turned off on this lane up: the backend lets go of the lane, and a
-			// running Metro that has its values restarts without them.
-			this.#releaseBackend(lane.id);
-			if (metroAlive && metroHasBackendEnv(lane, previous)) {
+		// Whether the running Metro may have the backend's values, as the lane
+		// was before this lane up.
+		const metroHadValues = metroAlive && metroHasBackendEnv(lane, previous);
+		if (!decision) {
+			// Off: a running Metro that may have the backend's values restarts
+			// without them, whether or not the lane has a record, and the
+			// backend lets go of the lane only then, so a lane up that fails at
+			// that restart leaves the lane as it was.
+			if (metroHadValues) {
 				lane = await this.#respawnMetro(lane, environment, undefined, signal);
 			}
+			if (previous) this.#releaseBackend(lane.id);
 		}
 		const record = decision
 			? this.#recordBackend(lane.id, policy, decision.summary)
 			: undefined;
 		// The app came to list a name the backend sets: a running Metro that
 		// has the backend's values restarts without them, as for off.
-		if (
-			record &&
-			isYieldedSummary(record.summary) &&
-			metroAlive &&
-			metroHasBackendEnv(lane, previous)
-		) {
+		if (record && isYieldedSummary(record.summary) && metroHadValues) {
 			lane = await this.#respawnWithoutBackend(
 				lane,
 				environment,
@@ -3040,11 +3040,10 @@ export class LaneService {
 	 * The backend policy a lane runs: the one its start, or its last lane up
 	 * that went through, gave it, and none for a lane stored before lanes
 	 * kept one, until a Metro restart runs it as `auto` and stores that. A
-	 * lane up goes through once it takes its backend's answer, or gets as
-	 * far without one (`off`), whatever fails after that, such as its Metro
-	 * or its launch. A refused one does not, nor one that ends before it
-	 * takes the answer: cancelled, or past its deadline, before it asks,
-	 * while it waits, or once the answer came.
+	 * lane up goes through once it takes its backend's answer or, for `off`,
+	 * once a running Metro has none of the backend's values, whatever fails
+	 * after that, such as its Metro or its launch. A refused one does not,
+	 * nor one that ends before then.
 	 * A refused lane up records the policy it asked for, so that its retry
 	 * asks the same and a launch waits for that backend, but the lane runs
 	 * on as it was: its Metro restarts, and stops for a yield, by the policy
