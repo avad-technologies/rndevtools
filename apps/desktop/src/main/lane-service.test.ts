@@ -6100,6 +6100,35 @@ describe('LaneService', () => {
 			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
 		});
 
+		it('holds an off lane a refused ask let go of once its next lane up asks for auto, and restarts its Metro with the values', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([laneId]);
+			// Its next lane up asks for auto and goes through: the port holds the
+			// lane and the refused ask ends, so a Metro restart the stack asks for
+			// then restarts it with the stack's values.
+			const resumed = await up({ backend: 'auto', launch: false });
+			expect(resumed.completed).toBe(true);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('auto');
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+		});
+
 		it('restores a late backend without restarting the surviving Metro or launching', async () => {
 			await up({ launch: false });
 			const late = deferred<LaneBackendLateAttach>();
