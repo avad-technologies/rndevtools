@@ -54,9 +54,9 @@ Local iOS Simulator tooling on macOS:
   lane's Metro (`http://127.0.0.1:<port>` or `http://localhost:<port>`), as
   a lane started without a URL scheme has to be opened, is a dev-client
   launch too, so when it is the lane's first it restarts the app the same
-  way. The lane names the app by the
-  `ios.bundleIdentifier` the worktree's static `app.json` declared when the
-  lane started; without one, or when the Simulator cannot terminate the app,
+  way. The lane takes the bundle identifier from `.rndevtools.json` or
+  the worktree's static `app.json` when it starts. Without a bundle
+  identifier, or when the Simulator cannot terminate the app,
   the launch goes ahead without the restart, and the lane's Metro log, which
   the Lanes panel shows, says so. When an agent's `lane --operation up` or
   `launch` ran that launch itself, its result says so too, in `warnings`.
@@ -76,11 +76,10 @@ Local iOS Simulator tooling on macOS:
   checks, which would otherwise act as that session, and the login shell the
   desktop asks for a PATH that finds Node when it was opened from Finder.
   Metro also never inherits `EXPO_PUBLIC_*`, `SUPABASE_*`, `PG*` or
-  `RNDEVTOOLS_*`; a lane gets those only from its lane environment's
-  `metroEnv` or its local backend. A lane's Metro binds to loopback and never
-  advertises itself over Bonjour (`EXPO_UNSTABLE_BONJOUR=0`), which would
-  announce the app's identity to the network and list every lane in each
-  lane's dev launcher. The plan runs without `DEBUG`. To strip more, such as
+  `RNDEVTOOLS_*`; a lane can get explicit app inputs from the worktree, its
+  lane environment's `metroEnv`, or its local backend. A lane's Metro binds
+  to loopback and disables Bonjour (`EXPO_UNSTABLE_BONJOUR=0`). The plan
+  runs without `DEBUG`. To strip more, such as
   another harness's variables, start the desktop with
   `RNDEVTOOLS_CHILD_ENV_STRIP` set to comma-separated exact names and
   `NAME_PREFIX*` patterns, for example `EXAMPLE_AGENT_*,EXAMPLE_TOKEN` (at
@@ -101,6 +100,35 @@ app-scoped network conditions, request/recipe correlation, and development camer
 fixtures. Protocol v1 diagnostics remain accepted.
 
 The app starts in a connection-ready state and shows real development devices as they connect. Set `RNDEVTOOLS_DEMO=true` when you deliberately want a simulated device for UI exploration. Multiple connected and recently disconnected devices are retained in the device picker.
+
+### App configuration for lanes
+
+Add `.rndevtools.json` next to `app.json` to declare worktree-specific
+Metro inputs and select the iOS development client.
+
+```json
+{
+  "lane": {
+    "envNames": ["EXAMPLE_VARIANT", "EXPO_PUBLIC_API_URL"],
+    "ios": {
+      "scheme": "exampleappdevelopment",
+      "bundleIdentifier": "com.example.app.development"
+    }
+  }
+}
+```
+
+Each worktree populates the app directory's ignored `.env.local` using its
+normal setup. RN Devtools reads the listed names for each Metro start and
+reports missing values before booting a Simulator. Use literal values and
+list build selectors and client-visible settings. Keep upload credentials
+and server keys out of the list. Expo's dotenv loading stays disabled.
+Explicit lane environment settings and injected backend values take
+precedence over file values.
+
+The optional `ios` entry sets the dev-client launch target for newly created
+lanes. Create a new lane after changing the identity or local settings. For
+a hosted backend selected by the app, start the lane with `--backend off`.
 
 ## Run locally
 

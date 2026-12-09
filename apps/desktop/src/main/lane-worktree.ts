@@ -1,15 +1,19 @@
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { laneSchemeSchema } from '../shared/lane-protocol';
+import { z } from 'zod';
+import { laneSchemeSchema, METRO_ENV_NAME } from '../shared/lane-protocol';
 import {
 	runSimulatorCommand,
 	SimulatorCommandError,
 } from './simulator-command-runner';
+import { readBoundedText } from './supabase/bounded-read';
 
 const GIT_PATH = '/usr/bin/git';
 const GIT_TIMEOUT_MS = 10_000;
 const MAX_GIT_OUTPUT_BYTES = 1024 * 1024;
 const MAX_CONFIG_BYTES = 512 * 1024;
+const LANE_CONFIG_FILE = '.rndevtools.json';
+const MAX_LANE_CONFIG_BYTES = 16 * 1024;
 /** `git status` runs one listing has going at once; each uses several threads. */
 const MAX_PARALLEL_STATUS = 4;
 
@@ -23,6 +27,49 @@ export type WorktreeExpoIdentity = {
 	scheme?: string;
 	bundleIdentifier?: string;
 };
+
+const worktreeConfigSchema = z.strictObject({
+	lane: z.strictObject({
+		envNames: z
+			.array(z.string().regex(METRO_ENV_NAME))
+			.min(1)
+			.max(32)
+			.optional(),
+		ios: z
+			.strictObject({
+				scheme: laneSchemeSchema,
+				bundleIdentifier: z
+					.string()
+					.max(256)
+					.regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/),
+			})
+			.optional(),
+	}),
+});
+
+/** Optional lane settings next to the Expo config, outside the app manifest. */
+export async function readWorktreeLaneConfig(
+	appDirectory: string
+): Promise<z.infer<typeof worktreeConfigSchema>['lane']> {
+	const file = await readBoundedText(
+		path.join(appDirectory, LANE_CONFIG_FILE),
+		MAX_LANE_CONFIG_BYTES,
+		{ noFollow: true }
+	);
+	if (file.status === 'missing') return {};
+	if (file.status !== 'ok') {
+		throw new Error(
+			`Read ${LANE_CONFIG_FILE} as a regular file of at most 16 KiB.`
+		);
+	}
+	try {
+		return worktreeConfigSchema.parse(JSON.parse(file.text)).lane;
+	} catch {
+		throw new Error(
+			`Invalid ${LANE_CONFIG_FILE}. Check lane.envNames and the lane.ios scheme and bundle identifier.`
+		);
+	}
+}
 
 export type WorktreeInspectorPort = {
 	repositoryRoot: (
@@ -168,8 +215,8 @@ function devClientDefaultScheme(slug: string): string | undefined {
 }
 
 /**
- * Reads the URL scheme and iOS bundle identifier from the worktree's static
- * Expo config. Dynamic `app.config.js` files are not evaluated: running
+ * Reads the dev client identity from the worktree's lane config when present,
+ * falling back to the static Expo config. Dynamic `app.config.js` files are not evaluated: running
  * arbitrary project code inside the desktop app is not worth a launch URL.
  * Callers fall back to a user-supplied scheme when the static file is absent.
  * The scheme is the first declared one a lane can hold, else the dev
@@ -178,6 +225,8 @@ function devClientDefaultScheme(slug: string): string | undefined {
 export async function readExpoIdentity(
 	worktreePath: string
 ): Promise<WorktreeExpoIdentity> {
+	const { ios } = await readWorktreeLaneConfig(worktreePath);
+	if (ios) return ios;
 	for (const file of ['app.json', 'app.config.json']) {
 		try {
 			const raw = await readFile(path.join(worktreePath, file), {
