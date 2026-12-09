@@ -238,7 +238,7 @@ type LaneBackendRecord = {
 	note?: string | undefined;
 	/**
 	 * Set when a refused ask let go of the lane, which then holds no stack:
-	 * a Metro restart leaves it as it is (#restartMetroNow). The answer to
+	 * a Metro restart holds none for it (#restartMetroNow). The answer to
 	 * its next lane up that goes through makes a record without it, and one
 	 * that does not go through lets go of the lane again
 	 * (#letGoOfUnansweredAsk).
@@ -2837,8 +2837,9 @@ export class LaneService {
 	 * with waitMs 0, which must answer from the port's own records rather than
 	 * wait on the work that asked for this restart), as `auto` for a lane
 	 * stored with no policy, which keeps that policy. A lane that a refused
-	 * ask let go of holds no stack, so every other reason leaves it as it
-	 * is: the stack asked for such a restart while the ask held the lane.
+	 * ask let go of holds no stack: `detach` keeps its refused ask on
+	 * record, and every other reason leaves the lane as it is, since the
+	 * stack asked for such a restart while the ask held the lane.
 	 * The lane keeps its id, port, and log, the old Metro is stopped only
 	 * once its PID is proven to be this lane's, and a dev client that was
 	 * open relaunches against the new Metro. A launch still held back stays
@@ -2874,7 +2875,9 @@ export class LaneService {
 			// one spawned before a desktop restart may have them.
 			const hasValues = metroHasBackendEnv(lane, previous);
 			if (hasValues) await this.#respawnMetro(lane, environment, undefined);
-			if (previous) {
+			// A lane a refused ask let go of holds no stack, and its refused ask
+			// stays on record, mark and all, until its next lane up.
+			if (previous && !previous.unheld) {
 				const record = this.#recordBackend(laneId, previous.policy, {
 					...backendSummary(previous.policy, 'stopped'),
 					...(previous.summary.stackId
@@ -3020,7 +3023,7 @@ export class LaneService {
 	 * its hold meanwhile, and a Metro restart ends the ask too, recording the
 	 * policy the lane runs. One that runs `off`, or none, holds no stack
 	 * meanwhile, even through a lane up that does not go through
-	 * (#letGoOfUnansweredAsk), and a Metro restart leaves it as it is.
+	 * (#letGoOfUnansweredAsk), and a Metro restart holds none for it.
 	 */
 	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
 		return lane.backendPolicy;
