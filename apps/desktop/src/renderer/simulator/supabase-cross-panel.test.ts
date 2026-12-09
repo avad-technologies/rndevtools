@@ -259,6 +259,24 @@ describe('the lane detail Backend section', () => {
 		}
 	});
 
+	it('offers Restart Metro to attach for a shadowed lane the backend serves', () => {
+		// The app's .env files override a name the backend sets, but the lane
+		// is on its stack, so a restart operation can run, as on main.
+		const view = laneBackendView(
+			lane({
+				backend: summary({
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					metro: 'needs-restart',
+					warnings: ['dotenv-shadowed'],
+				}),
+			}),
+			demo,
+			now
+		);
+		expect(view?.needsMetroRestart).toBe(true);
+	});
+
 	it('reads a skipped backend from its summary and reason', () => {
 		const skipped = bare({ reason: 'capacity' });
 		const view = laneBackendView(

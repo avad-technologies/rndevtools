@@ -350,10 +350,13 @@ export function laneBackendView(
 		...(holder ? { holder } : {}),
 		others: [...new Set(others)].slice(0, 3),
 		// A lane that yielded is on no stack, so a restart operation is refused;
-		// its note says to run lane up instead.
+		// its note says to run lane up instead. A shadowed lane the backend
+		// serves is on its stack, so it can restart.
 		needsMetroRestart:
 			(summary?.metro === 'needs-restart' &&
-				summary.reason !== 'dotenv-shadowed') ||
+				!(
+					summary.status === 'skipped' && summary.reason === 'dotenv-shadowed'
+				)) ||
 			stack?.lanes.some(
 				(candidate) =>
 					candidate.laneId === lane.id && candidate.needsMetroRestart
