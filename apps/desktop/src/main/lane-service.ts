@@ -2288,7 +2288,7 @@ export class LaneService {
 			// Off: a running Metro that may have the backend's values restarts
 			// without them, whether or not the lane has a record, and the
 			// backend lets go of the lane only then, so a lane up that fails at
-			// that restart leaves the lane as it was.
+			// that restart keeps the lane's record, its hold and its policy.
 			if (metroHadValues) {
 				lane = await this.#respawnMetro(lane, environment, undefined, signal);
 			}
@@ -3072,9 +3072,10 @@ export class LaneService {
 	 * that went through, gave it, and none for a lane stored before lanes
 	 * kept one, until a Metro restart runs it as `auto` and stores that. A
 	 * lane up goes through once it takes its backend's answer or, for `off`,
-	 * once a running Metro has none of the backend's values, whatever fails
-	 * after that, such as its Metro or its launch. A refused one does not,
-	 * nor one that ends before then.
+	 * once a Metro that may have the backend's values has restarted without
+	 * them (at once if there is none), whatever fails after that, such as its
+	 * Metro or its launch. A refused one does not, nor one that ends before
+	 * then.
 	 * A refused lane up records the policy it asked for, so that its retry
 	 * asks the same and a launch waits for that backend, but the lane runs
 	 * on as it was: its Metro restarts, and stops for a yield, by the policy

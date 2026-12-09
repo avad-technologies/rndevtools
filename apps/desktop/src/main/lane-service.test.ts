@@ -7796,6 +7796,40 @@ describe('LaneService', () => {
 			expect(backends.ensured).toHaveLength(1);
 		});
 
+		it("keeps an auto lane's record, its hold and its policy when a lane up turning the backend off fails once its old Metro stopped, and its retry starts a Metro without the values", async () => {
+			const started = await up({ launch: false });
+			const laneId = started.lane?.id as string;
+			expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+			const start = metro.start;
+			metro.start = async () => {
+				metro.start = start;
+				throw new Error('spawn EAGAIN');
+			};
+			const off = await up({ backend: 'off', launch: false });
+			expect(off.completed).toBe(false);
+			expect(off.error).toContain('spawn EAGAIN');
+			// No Metro runs, so none has the backend's values, but the lane up
+			// did not go through: the lane runs auto and holds the stack.
+			expect(metro.stopped).toEqual([
+				{ pid: started.lane?.metroPid, port: started.lane?.port },
+			]);
+			expect(metro.started).toHaveLength(1);
+			expect(lanes.getState().lanes[0]).toMatchObject({
+				backendPolicy: 'auto',
+				backend: { policy: 'auto', status: 'ready' },
+			});
+			expect(backends.detached).toEqual([]);
+
+			const retried = await up({ backend: 'off', launch: false });
+			expect(retried.completed).toBe(true);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+			expect(backends.detached).toEqual([laneId]);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
+			expect(backends.ensured).toHaveLength(1);
+		});
+
 		it.each(['auto', 'required'] as const)(
 			'lets go of a lane that runs %s with no backend record here once a lane up turns the backend off',
 			async (policy) => {
