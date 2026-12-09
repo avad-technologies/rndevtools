@@ -5684,8 +5684,9 @@ describe('agent command router', () => {
 			};
 			// What the local backend needs is the message's: while local
 			// Supabase is off, that includes turning it on. The retry asks for
-			// the backend by name: a Metro restart ends a refused ask, and a
-			// plain lane up then asks for the lane's own policy.
+			// the backend by name: a Metro restart of a lane that runs auto or
+			// required ends a refused ask, and a plain lane up then asks for the
+			// lane's own policy.
 			await expect(
 				handler({ ...up, backend: 'required' }, context)
 			).rejects.toMatchObject({
