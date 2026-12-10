@@ -304,3 +304,32 @@ func TestTheLanesSkillDocumentsRestartAndTheDeviceChoice(t *testing.T) {
 		}
 	}
 }
+
+func TestTheSkillsLeaveTheBackendAndTheEnvFilesToTheUser(t *testing.T) {
+	// D9: an agent reports a .env or lane.envNames problem and asks, never
+	// edits, copies or invents a value, and switches a lane's backend or drops
+	// a listed name only on the user's word. A required lane's yield reason in
+	// lane --operation ls fits no row of the lanes skill's error table, so the
+	// paragraph above the table carries the rule for it.
+	for skill, phrases := range map[string][]string{
+		"rndevtools-lanes": {
+			"The app's `.env` files hold the user's values: never edit, copy, or replace one, whatever an error says",
+			"When the local backend sets a name the app lists, switch the lane's `--backend` or drop the name from `lane.envNames` only on the user's word.",
+			"Switch the backend only on their word, take the name out of `lane.envNames` only once they agree, and leave the `.env` files to them.",
+		},
+		"rndevtools-supabase": {
+			"Ask the user before you change a lane's `--backend` or its `lane.envNames`, and leave the app's `.env` files to them.",
+		},
+	} {
+		content, err := skillFiles.ReadFile("skills/" + skill + "/SKILL.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		flat := strings.Join(strings.Fields(string(content)), " ")
+		for _, phrase := range phrases {
+			if !strings.Contains(flat, phrase) {
+				t.Errorf("the %s skill lacks %q", skill, phrase)
+			}
+		}
+	}
+}
