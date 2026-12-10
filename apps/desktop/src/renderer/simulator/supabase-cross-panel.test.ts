@@ -268,7 +268,8 @@ describe('the lane detail Backend section', () => {
 		// refused unless the stack flags a lane: from the summary alone the
 		// button would be refused. The lane's reason shows the lane service's
 		// note instead, unless the 1024-character bound cuts it. Only the lane's
-		// own flag offers the button, not another lane's on the same stack.
+		// own flag offers the button: not another lane's on the same stack,
+		// flagged or not, and not a stack that does not list the lane.
 		const shadowed = lane({
 			backend: summary({
 				status: 'shadowed',
@@ -307,24 +308,22 @@ describe('the lane detail Backend section', () => {
 		expect(restart(flagged)).toEqual({ allowed: true });
 		const [own] = stack(ids.featCheckout).lanes;
 		if (!own) throw new Error('No lane on the demo stack');
-		const other = {
-			...own,
-			laneId: ids.laneFixAuth,
-			port: 8_104,
-			needsMetroRestart: true,
-		};
-		for (const ownFlag of [false, true]) {
-			const mine = { ...own, needsMetroRestart: ownFlag };
-			for (const lanes of [
-				[mine, other],
-				[other, mine],
-			]) {
-				const view = laneBackendView(
-					shadowed,
-					withStack(ids.featCheckout, { lanes }),
-					now
-				);
-				expect(view?.needsMetroRestart).toBe(ownFlag);
+		const offered = (lanes: SupabaseStackSummary['lanes']) =>
+			laneBackendView(shadowed, withStack(ids.featCheckout, { lanes }), now)
+				?.needsMetroRestart;
+		expect(offered([])).toBe(false);
+		for (const otherFlag of [false, true]) {
+			const other = {
+				...own,
+				laneId: ids.laneFixAuth,
+				port: 8_104,
+				needsMetroRestart: otherFlag,
+			};
+			expect(offered([other])).toBe(false);
+			for (const ownFlag of [false, true]) {
+				const mine = { ...own, needsMetroRestart: ownFlag };
+				expect(offered([mine, other])).toBe(ownFlag);
+				expect(offered([other, mine])).toBe(ownFlag);
 			}
 		}
 	});
