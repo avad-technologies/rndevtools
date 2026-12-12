@@ -342,12 +342,16 @@ describe('agentNextWithNotes', () => {
 });
 
 describe("supabase up for a stack whose lanes' Metro must restart", () => {
+	const owner = { ...CLAUDE, lastSeenAt: 1 };
 	/** A lane served by the worktree's stack, whose API port then moved. */
 	async function stale() {
 		const { h, repo, stackId } = await setup();
-		h.lanes.lanes = [fakeLane({ id: LANE_ID, worktreePath: repo })];
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_ID, worktreePath: repo, agent: owner }),
+		];
 		await h.engine.ensureForLane({
 			laneId: LANE_ID,
+			agent: CLAUDE,
 			worktreePath: repo,
 			branch: 'main',
 			environmentId: 'development',
@@ -361,8 +365,105 @@ describe("supabase up for a stack whose lanes' Metro must restart", () => {
 			h.engine.getState().stacks.find((candidate) => candidate.id === stackId)
 				?.lanes[0]?.needsMetroRestart
 		).toBe(true);
-		return { h, repo };
+		return { h, repo, stackId };
 	}
+
+	it('only restarts the requesting session’s Metro on a shared stack', async () => {
+		const { h, repo, stackId } = await stale();
+		const other = 'lane-22222222-3333-4444-8555-666666666666';
+		h.lanes.lanes.push(
+			fakeLane({
+				id: other,
+				worktreePath: repo,
+				port: 8_082,
+				simulatorUdid: 'BBBBBBBB-CCCC-4DDD-8EEE-FFFFFFFFFFFF',
+				agent: { ...CODEX, lastSeenAt: 1 },
+			})
+		);
+		h.engine.attachLane({
+			laneId: other,
+			stackId,
+			worktreePath: repo,
+			agent: CODEX,
+		});
+		h.engine.laneServed(other, 'previous');
+		await h.engine.readStatus(stackId);
+		const result = await agent(h, up(repo));
+		expect(result).toMatchObject({
+			metro: 'restarted',
+			next: expect.stringContaining(other),
+		});
+		expect(h.lanes.metroRestarts).toEqual([
+			{ laneId: LANE_ID, reason: 'attach' },
+		]);
+		expect(h.engine.attachment(other)?.needsMetroRestart).toBe(true);
+		await agent(h, up(repo), context(CODEX));
+		expect(h.lanes.metroRestarts).toEqual([
+			{ laneId: LANE_ID, reason: 'attach' },
+			{ laneId: other, reason: 'attach' },
+		]);
+	});
+
+	it('does not restart an owned lane for an unidentified CLI or a different session of the same kind', async () => {
+		const { h, repo } = await stale();
+		for (const actor of [undefined, { ...CLAUDE, sessionId: 'different' }]) {
+			const result = await agent(h, up(repo), { ...context(), holder: actor });
+			expect(result).toMatchObject({ metro: 'unchanged' });
+		}
+		expect(h.lanes.metroRestarts).toEqual([]);
+	});
+
+	it('does not restart another session on the port-moved path or give a cancelled waiter a hold', async () => {
+		const { h, repo, stackId } = await stale();
+		const stop = await h.engine.runOperation(
+			supabaseOperationSchema.parse({
+				actionId: 'action-stop',
+				kind: 'stop',
+				stackIds: [stackId],
+			}),
+			{ actor: { kind: 'operator', senderId: 1 }, confirmed: false }
+		);
+		await h.engine.waitForJob(stop.jobId ?? '', 10_000);
+		await h.settle();
+		// A restored lane keeps its owner but has no in-memory fingerprint.
+		h.engine.detachLane(LANE_ID);
+		h.engine.attachLane({
+			laneId: LANE_ID,
+			stackId,
+			worktreePath: repo,
+			agent: CLAUDE,
+		});
+		const stack = h.cli.stacks.get(stackId);
+		if (stack) stack.moveApiTo = 26_999;
+		const release = h.cli.hold('stack start');
+		const cancelled = new AbortController();
+		const pending = h.engine.runAgentOperation(
+			up(repo),
+			context(),
+			cancelled.signal
+		);
+		await vi.waitFor(() => expect(h.cli.count('stack start')).toBe(2));
+		const other = h.engine.runAgentOperation(up(repo), context(CODEX), SIGNAL);
+		cancelled.abort();
+		release();
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		await expect(other).resolves.toMatchObject({
+			stack: { status: 'ready' },
+			metro: 'unchanged',
+		});
+		await h.settle();
+		expect(h.lanes.metroRestarts).toEqual([]);
+		expect(
+			h.engine.stackStore
+				.record(stackId)
+				?.holds.map(({ agent }) => agent.sessionId)
+		).toEqual([CODEX.sessionId]);
+		expect(h.engine.attachment(LANE_ID)?.needsMetroRestart).toBe(true);
+		await agent(h, up(repo));
+		expect(h.lanes.metroRestarts).toEqual([
+			{ laneId: LANE_ID, reason: 'attach' },
+		]);
+	});
 
 	it("says a lane's Metro restarted without the stack's values when its app lists a name the backend sets", async () => {
 		const { h, repo } = await stale();
@@ -403,9 +504,10 @@ describe("supabase up for a stack whose lanes' Metro must restart", () => {
 		const { h, repo, stackId } = await setup();
 		const other = 'lane-22222222-3333-4444-8555-666666666666';
 		h.lanes.lanes = [
-			fakeLane({ id: LANE_ID, worktreePath: repo }),
+			fakeLane({ id: LANE_ID, worktreePath: repo, agent: owner }),
 			fakeLane({
 				id: other,
+				agent: owner,
 				worktreePath: repo,
 				port: 8_082,
 				simulatorUdid: 'BBBBBBBB-CCCC-4DDD-8EEE-FFFFFFFFFFFF',
@@ -414,6 +516,7 @@ describe("supabase up for a stack whose lanes' Metro must restart", () => {
 		for (const laneId of [LANE_ID, other]) {
 			await h.engine.ensureForLane({
 				laneId,
+				agent: CLAUDE,
 				worktreePath: repo,
 				branch: 'main',
 				environmentId: 'development',

@@ -398,6 +398,8 @@ export type SupabaseEnsureResult =
 type SupabaseEnsureRequest = Readonly<{
 	requestedBy: JobRequester;
 	createdBy: SupabaseStackRecord['createdBy'];
+	/** An abandoned agent wait must not acquire a hold on the shared flight. */
+	agentSignal?: AbortSignal;
 	/** An agent's session or worktree hold, added once the stack runs. */
 	hold?: SupabaseStoredHold | undefined;
 	/** Caller scope for an explicit agent up, never inferred from lane attachments. */
@@ -2670,7 +2672,10 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	}
 
 	/** Marks lanes whose Metro has older values than the stack serves now. */
-	#markLanesStale(stackId: string): void {
+	#markLanesStale(
+		stackId: string,
+		reason: 'status' | 'ports-moved' = 'status'
+	): void {
 		const env = supabaseLaneEnv(
 			this.policySnapshot().policy.appEnv,
 			this.endpointsOf(stackId),
@@ -2680,7 +2685,9 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		for (const attachment of this.#attachments.values()) {
 			if (
 				attachment.stackId === stackId &&
-				attachment.envFingerprint !== undefined &&
+				// A restored Metro has no fingerprint. A confirmed port move
+				// still requires its owner to refresh it.
+				(attachment.envFingerprint !== undefined || reason === 'ports-moved') &&
 				attachment.envFingerprint !== env.fingerprint
 			) {
 				attachment.needsMetroRestart = true;
@@ -3052,7 +3059,8 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	/** Stop with any validated binary, then start again with the worktree's own. */
 	restartWithWorktreeCli(
 		view: SupabaseStackView,
-		requestedBy: JobRequester
+		requestedBy: JobRequester,
+		deferMetroRestarts = false
 	): Promise<
 		Readonly<{ jobId: string; done: Promise<SupabaseEngineJobOutcome> }>
 	> {
@@ -3100,6 +3108,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 								stackId: view.id,
 								mode: 'resume',
 								exclusions: this.exclusionsFor(view.id),
+								deferMetroRestarts,
 							},
 							job
 						);
@@ -3713,6 +3722,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			eager?: boolean | undefined;
 			createdBy?: SupabaseStackRecord['createdBy'] | undefined;
 			skipLane?: string | undefined;
+			deferMetroRestarts?: boolean;
 			/** Checked before each spawn; a refusal records nothing (nothing ran). */
 			precondition?:
 				| (() => Promise<ClassifiedSupabaseError | undefined>)
@@ -3836,8 +3846,13 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			this.#endpoints.set(start.id, start.publicEndpoints);
 		}
 		if (start.endpointChanges.some((change) => change.endpoint === 'api')) {
-			this.#markLanesStale(start.id);
-			this.restartAttachedMetro(start.id, 'ports-moved', input.skipLane);
+			this.#markLanesStale(start.id, 'ports-moved');
+			// An agent's shared start must not restart every attached session.
+			// Its lane gets fresh values from ensureForLane, or supabase up
+			// restarts the caller's own stale Metros after verification.
+			if (!input.deferMetroRestarts) {
+				this.restartAttachedMetro(start.id, 'ports-moved', input.skipLane);
+			}
 		}
 		this.markDirty();
 		return { ok: true, stackId: start.id };
@@ -4489,7 +4504,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 				else tracked.listeners.add(request.onJob);
 			}
 			const result = await flight;
-			if (result.kind === 'ready') {
+			if (result.kind === 'ready' && !request.agentSignal?.aborted) {
 				await this.#applyEnsureHolds(result.stackId, request);
 			}
 			return result;
@@ -4648,7 +4663,8 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		if (status?.owner === 'reachable' && status.releaseMismatch) {
 			const restart = await this.restartWithWorktreeCli(
 				{ id: stackId, record, entry, facts },
-				request.requestedBy
+				request.requestedBy,
+				request.createdBy.via === 'agent'
 			);
 			onJob(restart.jobId);
 			const outcome = await restart.done;
@@ -4919,6 +4935,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 					this.policySnapshot().policy.eagerLanes,
 				createdBy: input.request.createdBy,
 				skipLane: input.request.lane?.laneId,
+				deferMetroRestarts: input.request.createdBy.via === 'agent',
 				// The id was named from HEAD before this waited its turn, and the
 				// CLI names it from HEAD again when it runs.
 				precondition: () => this.#stillOnHead(input.facts),

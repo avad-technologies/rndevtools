@@ -287,6 +287,7 @@ async function up(
 	context: SupabaseAgentContext,
 	signal: AbortSignal
 ): Promise<SupabaseAgentResult> {
+	signal.throwIfAborted();
 	const resolved = await resolveTarget(engine, operation.target);
 	// Read the worktree again: an up decides on the branch checked out now.
 	const known = resolved.facts;
@@ -342,9 +343,11 @@ async function up(
 		: [];
 	let jobId: string | undefined;
 	const hold = holdFor(context, now);
+	signal.throwIfAborted();
 	const pending = engine.track(
 		engine
 			.ensureStack(facts, {
+				agentSignal: signal,
 				requestedBy: holder
 					? {
 							kind: 'agent',
@@ -374,7 +377,12 @@ async function up(
 				},
 			})
 			.then(async (result) => {
-				if (result.kind === 'ready' && holder && others.length > 0) {
+				if (
+					!signal.aborted &&
+					result.kind === 'ready' &&
+					holder &&
+					others.length > 0
+				) {
 					await engine.stackStore.releaseHolder(holder, {
 						stackIds: others,
 						...(context.sessionCwd ? { sessionCwd: context.sessionCwd } : {}),
@@ -389,6 +397,7 @@ async function up(
 		operation.waitMs,
 		signal
 	);
+	signal.throwIfAborted();
 	const stackId = facts.expectedStackId as string;
 	const appEnv = engine
 		.policySnapshot()
@@ -448,11 +457,33 @@ async function up(
 	// Each lane whose Metro did not restart with this stack's values, and why.
 	const notes: string[] = [];
 	const warnings: string[] = [...settled.warnings];
-	const stale = lanes.filter((lane) => lane.needsMetroRestart && !lane.pending);
+	// A stack can serve several sessions. Sharing its endpoints never grants
+	// access to another session's Metro, even when its port has moved.
+	const stale = lanes.filter((lane) => {
+		if (!lane.needsMetroRestart || lane.pending) return false;
+		const current = engine.deps.lanes.laneById(lane.laneId);
+		if (!current || current.metro === 'stopped') return false;
+		if (
+			current.agent?.kind !== holder?.kind ||
+			current.agent?.sessionId !== holder?.sessionId ||
+			(lane.agent &&
+				(lane.agent.kind !== holder?.kind ||
+					lane.agent.sessionId !== holder?.sessionId))
+		) {
+			notes.push(`Lane ${lane.laneId} needs a Metro restart by its owner.`);
+			return false;
+		}
+		return true;
+	});
 	if (stale.length > 0) {
 		// Not inside a lane's queue here, so waiting a moment is safe.
 		const restarts = Promise.allSettled(
-			stale.map((lane) => engine.deps.lanes.restartMetro(lane.laneId, 'attach'))
+			stale.map((lane) =>
+				engine.deps.lanes.restartMetro(lane.laneId, 'attach', {
+					holder,
+					signal,
+				})
+			)
 		);
 		const outcomes = await supabaseWithin(
 			engine.timers,
@@ -460,6 +491,7 @@ async function up(
 			METRO_RESTART_WAIT_MS,
 			signal
 		);
+		signal.throwIfAborted();
 		metro = outcomes ? 'restarted' : 'pending';
 		for (const [index, outcome] of (outcomes ?? []).entries()) {
 			const laneId = stale[index]?.laneId;

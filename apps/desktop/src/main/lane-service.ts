@@ -97,6 +97,7 @@ import {
 	type LaneBackendLateAttach,
 	laneBackendYieldedSummary,
 	type SupabaseMetroRestartReason,
+	type SupabaseMetroRestartRequest,
 } from './supabase/service-ports';
 
 const HEALTH_POLL_INTERVAL_MS = 500;
@@ -2921,16 +2922,31 @@ export class LaneService {
 	 */
 	async restartMetro(
 		laneId: string,
-		reason: SupabaseMetroRestartReason
+		reason: SupabaseMetroRestartReason,
+		request?: SupabaseMetroRestartRequest
 	): Promise<void> {
 		if (this.#stopped) throw new Error('Lanes are shutting down.');
 		const lane = this.#requireLane(laneId);
 		// The policy the lane ran when this restart was asked for.
 		const asked = this.#runningPolicy(lane);
-		const signal = this.#lifecycle.signal;
-		await this.#serialize(path.resolve(laneAppDirectory(lane)), signal, () =>
-			this.#restartMetroNow(laneId, reason, signal, asked)
-		);
+		// Cancel only while queued. Once a verified Metro swap begins, finish
+		// replacing the process even if the client disconnects midway.
+		const lifecycle = this.#lifecycle.signal;
+		const signal = request
+			? AbortSignal.any([lifecycle, request.signal])
+			: lifecycle;
+		await this.#serialize(path.resolve(laneAppDirectory(lane)), signal, () => {
+			if (request) {
+				const current = this.#requireLane(laneId);
+				if (
+					current.agent?.kind !== request.holder?.kind ||
+					current.agent?.sessionId !== request.holder?.sessionId
+				)
+					throw new Error('Only the lane owner can restart this Metro.');
+				this.#assertDeviceAccess(current.simulatorUdid, request.holder);
+			}
+			return this.#restartMetroNow(laneId, reason, lifecycle, asked);
+		});
 	}
 
 	async #restartMetroNow(

@@ -672,7 +672,8 @@ function supabaseLanePort(lanes: LaneService): SupabaseLanePort {
 			lanes.getState().lanes.find((lane) => lane.id === laneId),
 		worktrees: () => lanes.getState().worktrees,
 		repositories: () => lanes.getState().repositories,
-		restartMetro: (laneId, reason) => lanes.restartMetro(laneId, reason),
+		restartMetro: (laneId, reason, request) =>
+			lanes.restartMetro(laneId, reason, request),
 		launchDeferred: (laneId) => lanes.launchDeferred(laneId),
 		subscribe: (listener) => lanes.subscribe(() => listener()),
 	};

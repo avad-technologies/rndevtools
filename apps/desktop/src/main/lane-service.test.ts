@@ -8072,6 +8072,41 @@ describe('LaneService', () => {
 			expect(backends.ensured).toHaveLength(1);
 		});
 
+		it('refuses a backend restart from a different session without touching Metro', async () => {
+			const started = await up({ launch: false });
+			const laneId = started.lane?.id as string;
+			await expect(
+				lanes.restartMetro(laneId, 'attach', {
+					holder: { kind: 'codex', sessionId: 'thread-9' },
+					signal: new AbortController().signal,
+				})
+			).rejects.toThrow(/owner/);
+			expect(metro.stopped).toEqual([]);
+			expect(metro.started).toHaveLength(1);
+		});
+
+		it('drops a cancelled backend restart while it waits for a lane operation', async () => {
+			const started = await up({ launch: false });
+			const laneId = started.lane?.id as string;
+			const controller = new AbortController();
+			const stop = metro.stop;
+			let cancelled: Promise<void> | undefined;
+			metro.stop = async (pid, port, directory) => {
+				metro.stop = stop;
+				cancelled = lanes.restartMetro(laneId, 'attach', {
+					holder: { kind: 'claude', sessionId: 'session-1' },
+					signal: controller.signal,
+				});
+				controller.abort();
+				void cancelled.catch(() => {});
+				return stop(pid, port, directory);
+			};
+			await lanes.restartMetro(laneId, 'operator');
+			await expect(cancelled).rejects.toThrow(/cancel/i);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.stopped).toHaveLength(1);
+		});
+
 		it('refuses to restart a Metro whose PID cannot be proven, or one that is not running', async () => {
 			const started = await up();
 			const laneId = started.lane?.id as string;

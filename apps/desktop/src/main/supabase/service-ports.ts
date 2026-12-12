@@ -369,6 +369,12 @@ export type SupabaseMetroRestartReason =
 	| 'detach'
 	| 'operator';
 
+/** Scope a restart requested by a CLI/MCP call to its owner and lifetime. */
+export type SupabaseMetroRestartRequest = Readonly<{
+	holder?: DeviceHolder | undefined;
+	signal: AbortSignal;
+}>;
+
 /**
  * What the Supabase service reads from and asks of the lane service.
  */
@@ -384,7 +390,8 @@ export type SupabaseLanePort = Readonly<{
 	 */
 	restartMetro: (
 		laneId: string,
-		reason: SupabaseMetroRestartReason
+		reason: SupabaseMetroRestartReason,
+		request?: SupabaseMetroRestartRequest
 	) => Promise<void>;
 	/** Opens the dev client a late attach was holding back. */
 	launchDeferred: (laneId: string) => Promise<void>;
