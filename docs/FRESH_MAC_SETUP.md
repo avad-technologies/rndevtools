@@ -9,7 +9,7 @@ checkout of this repository. You can also run it from Terminal.
 bash scripts/setup-macos.sh
 ```
 
-The script downloads the 0.2.1 GitHub preview, checks the app version and
+The script downloads the 0.3.0 GitHub preview, checks the app version and
 publisher’s signature, and confirms Gatekeeper acceptance. It installs a new
 copy in `~/Applications` or upgrades an older publisher-signed copy in its
 existing location. It reuses a copy at the same or a newer version. Use

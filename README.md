@@ -4,9 +4,9 @@
 
 A desktop workspace for React Native diagnostics, iOS Simulators, Android emulators, and parallel development across git worktrees.
 
-**[Download the macOS preview](https://github.com/avad-technologies/rndevtools/releases/download/desktop-v0.2.1/RN-Devtools-0.2.1-arm64.dmg)** · Apple silicon · Version 0.2.1
+**[Download the macOS preview](https://github.com/avad-technologies/rndevtools/releases/download/desktop-v0.3.0/RN-Devtools-0.3.0-arm64.dmg)** · Apple silicon · Version 0.3.0
 
-Signed and notarized. No HeroUI account or license is needed to run the app. [Release notes and checksums](https://github.com/avad-technologies/rndevtools/releases/tag/desktop-v0.2.1).
+Signed and notarized. No HeroUI account or license is needed to run the app. [Release notes and checksums](https://github.com/avad-technologies/rndevtools/releases/tag/desktop-v0.3.0).
 
 ![RN Devtools Simulator fleet and worktree lanes](docs/images/simulator-fleet.png)
 
@@ -64,11 +64,19 @@ Open RN Devtools alongside the demo. To connect your own app, follow the [React 
 Source builds use Node.js 26.15.0, pnpm 12.27.0, Go 1.27, and Xcode's Swift toolchain. **Desktop source builders need a [HeroUI Pro](https://heroui.pro/) license and `HEROUI_AUTH_TOKEN`.** The React Native packages and the demo do not.
 
 ```sh
-pnpm install
-pnpm --filter @rndevtools/desktop dev:simulator
+pnpm install --frozen-lockfile
+pnpm --dir apps/desktop dev:simulator
 ```
 
-On macOS, `dev:simulator` builds and opens a signed app from your checkout. Set up an Apple Development certificate in Xcode once. See the [desktop guide](apps/desktop/README.md#run-locally) for local development and the [release guide](docs/RELEASING.md) for distribution.
+Set up an Apple Development certificate in Xcode before running the signed app. See the [desktop guide](apps/desktop/README.md#run-locally) for local development.
+
+| Goal | Command from the repository root |
+| --- | --- |
+| Run checks and compile the inspector | `pnpm --dir apps/desktop quality` |
+| Build a signed DMG for this Mac | `pnpm --dir apps/desktop release:mac:local` |
+| Build a notarized DMG for distribution | Follow the [macOS release guide](docs/RELEASING.md) before running `pnpm --dir apps/desktop release:mac` |
+
+Local candidates stay in `apps/desktop/release/local-development/`. Only distribute verified artifacts from `apps/desktop/release/public/`. Neither command publishes a release.
 
 Package guides: [Core diagnostics](packages/core/README.md) · [React Native integration](packages/react-native/README.md).
 

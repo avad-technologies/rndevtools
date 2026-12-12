@@ -6,7 +6,7 @@ launch it. Node, pnpm, Go and the HeroUI Pro build license are not needed to
 install that app. Simulator features still require Xcode and an installed iOS
 Simulator runtime. Local Supabase uses the consuming repository's pinned CLI.
 
-The signed and notarized [desktop 0.2.1 preview](https://github.com/avad-technologies/rndevtools/releases/tag/desktop-v0.2.1)
+The signed and notarized [desktop 0.3.0 preview](https://github.com/avad-technologies/rndevtools/releases/tag/desktop-v0.3.0)
 is available on GitHub Releases. Its declared minimum is macOS 14. Testing so
 far covers one Apple silicon Mac with macOS 27 and Xcode 27. A separate
 clean-Mac installation and broader version coverage remain pending.
@@ -14,6 +14,16 @@ clean-Mac installation and broader version coverage remain pending.
 React Native npm packages remain unpublished, and there is no Homebrew tap.
 A Homebrew cask can follow the public DMG; it must use the published versioned
 URL and its exact SHA-256, without Gatekeeper exceptions.
+
+## Picking up a build
+
+Start from the repository root. Read the Node version in `.nvmrc`, the pnpm version in the root manifest and the Go version in CI. Use a local candidate for testing on the build Mac. For a public preview, use the exact reviewed commit on a clean checkout.
+
+1. Check the current branch, commit, desktop version and any existing draft for that version. Preserve the target of a published tag.
+2. When changing the desktop version, run `pnpm --dir apps/desktop native:sync-version` and commit the generated Swift file with the manifest before building.
+3. Load signing settings through the release environment. Keep the account, team-specific setup, secret manager paths and private key material in the team's private configuration. Use the Keychain profile for notarization. Never print passwords or pass them as command arguments.
+4. Follow the checks below. For the Electron suite, run `pnpm --dir apps/desktop native:build` and `pnpm --dir apps/desktop build` before `pnpm --dir apps/desktop test:e2e` so all helpers match the current app.
+5. Before publishing, match the manifest's `nativeBuildCommit` to `git rev-parse HEAD`, verify the checksums and confirm the draft targets that same commit. After publication, download the three files without authentication and verify them again. Update installer and README links only once the new download works.
 
 ## Public release prerequisites
 
@@ -51,6 +61,7 @@ From the repository root, with the credentials above in the environment:
 ```sh
 pnpm install --frozen-lockfile
 pnpm check:public
+node apps/desktop/scripts/release-macos.mjs --preflight
 pnpm --filter @rndevtools/desktop release:check
 pnpm --filter @rndevtools/desktop quality
 pnpm --filter @rndevtools/desktop release:mac
@@ -130,11 +141,11 @@ workflow validates and stores notarization credentials in its ephemeral
 runner's Keychain, runs the checks, and retains the verified DMG, manifest and
 checksums as Actions artifacts.
 
-Manual dispatch builds review artifacts only. A matching version tag also
+Run manual dispatch on a branch for review artifacts only. A matching version tag also
 prepares a **draft** GitHub release. Review the actual artifacts and clean-Mac
 installation before explicitly publishing that draft. Tag runs retain the
 existing npm publication job, after the desktop gate succeeds; it additionally
-requires `NPM_TOKEN`. Manual dispatch does not publish npm packages.
+requires `NPM_TOKEN`. A manual dispatch targeting a tag can also trigger npm publication.
 
 ## Local development candidate
 

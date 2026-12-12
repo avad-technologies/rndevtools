@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 # The public preview is versioned because GitHub's /latest skips prereleases.
-release_version=0.2.1
+release_version=0.3.0
 release_base=https://github.com/avad-technologies/rndevtools/releases/download
 app_name='RN Devtools.app'
 publisher='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "434X69L4Z5"'

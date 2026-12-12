@@ -39,6 +39,10 @@ Use the narrowest workspace command that proves a change, then run that workspac
 - Add or update focused tests for behavior changes. Run the relevant workspace's `quality` command before calling work complete.
 - Keep commits and PRs small and use Conventional Commit messages.
 
+## Desktop builds and releases
+
+Read [the release guide](docs/RELEASING.md) before packaging, signing or publishing. Distinguish local builds from public distribution and desktop-only previews from npm releases. Keep credentials and machine-specific settings outside the repository.
+
 ## Repo Configuration
 
 - `pnpm-workspace.yaml` holds the shared catalog and supply-chain policy (`minimumReleaseAge`, `allowBuilds`). Pin dependencies there, not in package manifests.
