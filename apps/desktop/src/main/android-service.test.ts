@@ -56,6 +56,13 @@ beforeEach(async () => {
 	await Promise.all([writeProject(app), writeProject(app2)]);
 });
 afterEach(async () => rm(tmp, { recursive: true, force: true }));
+function deferred() {
+	let resolve: () => void = () => undefined;
+	const promise = new Promise<void>((settle) => {
+		resolve = settle;
+	});
+	return { promise, resolve };
+}
 function fixture() {
 	const adb = {
 		list: vi.fn<AndroidEmulatorPort['list']>(async () => [emulator, other]),
@@ -261,6 +268,71 @@ describe('Android lane ownership', () => {
 		]);
 		expect(adb.shutdown).not.toHaveBeenCalled();
 	});
+	it('cancels a cold boot before Metro starts and lets other sessions proceed', async () => {
+		const { service, adb, metro, up } = fixture();
+		const boot = deferred();
+		const resume = deferred();
+		adb.list.mockResolvedValueOnce([{ avd: emulator.avd, state: 'stopped' }]);
+		adb.boot.mockImplementationOnce(async () => {
+			boot.resolve();
+			await resume.promise;
+			return emulator;
+		});
+		const pending = service.runAgent(
+			{ kind: 'android', operation: 'up', worktreePath: app },
+			codex
+		);
+		await boot.promise;
+		const release = service.release(codex);
+		await expect(up()).rejects.toThrow('being released');
+		await up(app2, claude, other.serial);
+		resume.resolve();
+		await expect(pending).rejects.toThrow('being released');
+		await expect(release).resolves.toEqual({ stopped: [], errors: [] });
+		expect(metro.start).toHaveBeenCalledOnce();
+		expect((await service.state()).lanes.map((lane) => lane.serial)).toEqual([
+			other.serial,
+		]);
+		expect(adb.shutdown).not.toHaveBeenCalled();
+	});
+	it.each(['spawn', 'launch'] as const)(
+		'drains a pending %s and releases its exact Metro once',
+		async (stage) => {
+			const { service, adb, metro, up, restart } = fixture();
+			const entered = deferred();
+			const resume = deferred();
+			if (stage === 'spawn') {
+				const start = metro.start.getMockImplementation();
+				if (!start) throw new Error('Missing fixture Metro');
+				metro.start.mockImplementationOnce(async (request) => {
+					entered.resolve();
+					await resume.promise;
+					return start(request);
+				});
+			} else {
+				adb.installed.mockImplementationOnce(async () => {
+					entered.resolve();
+					await resume.promise;
+					return true;
+				});
+			}
+			const pending = up();
+			await entered.promise;
+			const release = service.release(codex);
+			const duplicate = service.release(codex);
+			resume.resolve();
+			await expect(pending).rejects.toThrow('being released');
+			for (const cleanup of [release, duplicate])
+				await expect(cleanup).resolves.toEqual({
+					stopped: [serial],
+					errors: [],
+				});
+			expect(metro.stop).toHaveBeenCalledOnce();
+			expect(adb.launch).not.toHaveBeenCalled();
+			expect((await restart().state()).lanes).toEqual([]);
+			await expect(up()).resolves.toMatchObject({ lane: { serial } });
+		}
+	);
 	it('keeps device inventory and other lanes visible when one ownership probe fails', async () => {
 		const { up, service, metro } = fixture();
 		await up();
@@ -335,6 +407,38 @@ describe('Android lane ownership', () => {
 		expect(metro.start).not.toHaveBeenCalled();
 		expect(adb.boot).not.toHaveBeenCalled();
 	});
+	it.each([
+		{ scheme: 'example', package: 'com.example.dev' },
+		{ scheme: 'example-dev', package: 'com.example.app' },
+	])(
+		'never restarts the previous Android variant after a change to $scheme / $package',
+		async (android) => {
+			const { up, service, adb, metro } = fixture();
+			await up();
+			adb.launch.mockClear();
+			await writeFile(
+				path.join(app, '.rndevtools.json'),
+				JSON.stringify({ lane: { android } })
+			);
+			for (const operation of ['up', 'launch'] as const) {
+				await expect(
+					service.runAgent(
+						{ kind: 'android', operation, worktreePath: app, restart: true },
+						codex
+					)
+				).rejects.toThrow('Android app identity changed');
+			}
+			expect(adb.launch).not.toHaveBeenCalled();
+			expect(metro.start).toHaveBeenCalledOnce();
+			await service.runAgent(
+				{ kind: 'android', operation: 'down', serial },
+				codex
+			);
+			await expect(up()).resolves.toMatchObject({
+				lane: { packageName: android.package, scheme: android.scheme },
+			});
+		}
+	);
 	it('fails closed on corrupt records', async () => {
 		const { service, adb } = fixture();
 		await mkdir(directory);

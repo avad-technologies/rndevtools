@@ -43,6 +43,12 @@ const leaseSchema = androidLaneSchema
 	});
 type Lease = z.infer<typeof leaseSchema>;
 type Actor = Lease['agent'];
+type OwnerSession = {
+	controller: AbortController;
+	pending: Set<Promise<unknown>>;
+	release?: Promise<{ stopped: string[]; errors: string[] }>;
+};
+type Identity = Awaited<ReturnType<typeof readAndroidIdentity>>;
 const leasesSchema = z
 	.array(leaseSchema)
 	.max(100)
@@ -82,6 +88,16 @@ function checkOwner(lane: Lease | undefined, actor: Actor) {
 		);
 }
 
+function checkIdentity(lane: Lease, identity: Identity) {
+	if (
+		lane.packageName !== identity.packageName ||
+		lane.scheme !== identity.scheme
+	)
+		throw new Error(
+			'The Android app identity changed. Stop this lane and start it again to use the new package and scheme.'
+		);
+}
+
 function requireRunning(
 	device: AndroidDevice | undefined,
 	expected?: string
@@ -107,6 +123,7 @@ export class AndroidService {
 	readonly #locks = new Set<string>();
 	readonly #ports = new Set<number>();
 	readonly #projects = new Set<string>();
+	readonly #sessions = new Map<string, OwnerSession>();
 	#snapshot?: AndroidState;
 	#leases: Lease[] = [];
 	#load?: Promise<void>;
@@ -292,7 +309,41 @@ export class AndroidService {
 			};
 		}
 	}
+	#session(key: string): OwnerSession {
+		let session = this.#sessions.get(key);
+		if (!session) {
+			session = { controller: new AbortController(), pending: new Set() };
+			this.#sessions.set(key, session);
+		}
+		return session;
+	}
 	async runAgent(
+		request: AndroidCommand,
+		agent?: Actor,
+		signal?: AbortSignal
+	): Promise<unknown> {
+		if (!agent || ['ls', 'status', 'capture'].includes(request.operation))
+			return this.#runAgent(request, agent, signal);
+		// Register before the first await, including when the lease file is still
+		// loading. A session-end hook can arrive before a cold boot finishes.
+		const key = `${agent.kind}:${agent.sessionId}`;
+		const session = this.#session(key);
+		const owner = session.controller.signal;
+		owner.throwIfAborted();
+		const task = this.#runAgent(
+			request,
+			agent,
+			signal ? AbortSignal.any([signal, owner]) : owner
+		);
+		session.pending.add(task);
+		try {
+			return await task;
+		} finally {
+			session.pending.delete(task);
+			if (!session.pending.size && !owner.aborted) this.#sessions.delete(key);
+		}
+	}
+	async #runAgent(
 		request: AndroidCommand,
 		agent?: Actor,
 		signal?: AbortSignal
@@ -375,7 +426,21 @@ export class AndroidService {
 		if (!lane) throw new Error('No Android lane for this emulator.');
 		return lane;
 	}
-	async release(agent: NonNullable<Actor>) {
+	release(agent: NonNullable<Actor>) {
+		const key = `${agent.kind}:${agent.sessionId}`;
+		const session = this.#session(key);
+		session.controller.abort(
+			new Error('This Android session is being released.')
+		);
+		session.release ??= this.#release(agent, session).finally(() => {
+			this.#sessions.delete(key);
+		});
+		return session.release;
+	}
+	async #release(agent: NonNullable<Actor>, session: OwnerSession) {
+		// A Metro spawn or lease write may already be in flight. Drain those
+		// operations before snapshotting leases and acquiring the device locks.
+		await Promise.allSettled(session.pending);
 		await this.#ready();
 		const owned = this.#leases.filter(
 			(item) =>
@@ -528,6 +593,7 @@ export class AndroidService {
 		const devices = await this.#adb.list();
 		const current = this.#leases.find((item) => item.worktree === worktree);
 		checkOwner(current, context.agent);
+		if (current) checkIdentity(current, identity);
 		if (
 			current &&
 			((action.serial && action.serial !== current.serial) ||
@@ -583,6 +649,7 @@ export class AndroidService {
 				current && (await this.#owns(current))
 					? current
 					: await this.#start(device, worktree, identity, context, current);
+			context.signal?.throwIfAborted();
 			if (action.launch === false)
 				return { device, lane: await this.#view(lane) };
 			return this.#launch(
@@ -596,7 +663,7 @@ export class AndroidService {
 	async #start(
 		device: AndroidDevice & Required<Target>,
 		worktree: string,
-		identity: Awaited<ReturnType<typeof readAndroidIdentity>>,
+		identity: Identity,
 		context: ActionContext,
 		current: Lease | undefined
 	): Promise<Lease> {
@@ -678,6 +745,7 @@ export class AndroidService {
 		}
 		if (!(await this.#owns(lane)))
 			throw new Error('This lane’s Metro stopped. Start the lane again.');
+		checkIdentity(lane, await readAndroidIdentity(lane.worktree));
 		signal?.throwIfAborted();
 		await this.#adb.launch(
 			device,
