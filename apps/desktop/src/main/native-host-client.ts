@@ -25,11 +25,16 @@ import {
 	runSimulatorCommand,
 	SimulatorCommandError,
 } from './simulator-command-runner';
+import {
+	SimulatorMutationCoordinator,
+	type SimulatorMutationCoordinatorPort,
+} from './simulator-mutation-coordinator';
 
 const INSPECTION_PROTOCOL_VERSION = 2;
 const COMPOSITION_PROTOCOL_VERSION = 3;
 const MUTATION_BROKER_PROTOCOL_VERSION = 4;
 const SIMULATOR_INPUT_PROTOCOL_VERSION = 5;
+const INPUT_QUEUE_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const MAX_MUTATION_BROKER_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_COMPOSITION_INPUT_BYTES = 32 * 1024 * 1024;
@@ -272,6 +277,7 @@ export class NativeHostClient {
 	readonly #resourceDirectory: string;
 	readonly #appVersion: string;
 	readonly #compositionWorkspaceDirectory: string | undefined;
+	readonly #mutationCoordinator: SimulatorMutationCoordinatorPort;
 	readonly #runner: Runner;
 	readonly #verifier: Verifier;
 	#verified: Promise<VerifiedNativeHelper> | undefined;
@@ -280,18 +286,21 @@ export class NativeHostClient {
 		resourceDirectory,
 		appVersion,
 		compositionWorkspaceDirectory,
+		mutationCoordinator = new SimulatorMutationCoordinator(),
 		runner = runSimulatorCommand,
 		verifier = verifyNativeHost,
 	}: {
 		resourceDirectory: string;
 		appVersion: string;
 		compositionWorkspaceDirectory?: string;
+		mutationCoordinator?: SimulatorMutationCoordinatorPort;
 		runner?: Runner;
 		verifier?: Verifier;
 	}) {
 		this.#resourceDirectory = resourceDirectory;
 		this.#appVersion = appVersion;
 		this.#compositionWorkspaceDirectory = compositionWorkspaceDirectory;
+		this.#mutationCoordinator = mutationCoordinator;
 		this.#runner = runner;
 		this.#verifier = verifier;
 	}
@@ -482,17 +491,40 @@ export class NativeHostClient {
 	 */
 	async sendSimulatorInput(
 		input: SimulatorInput,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		assertAccess?: () => void
 	): Promise<SimulatorInputResult> {
 		const validated = simulatorInputSchema.parse(input);
-		return simulatorInputResultSchema.parse(
-			await this.#call('send_simulator_input', signal, {
-				protocolVersion: SIMULATOR_INPUT_PROTOCOL_VERSION,
-				payload: validated,
-				// A 2 KiB text at ~12 ms per key is ~25 s; swipes are bounded at 10 s.
-				timeoutMs: 60_000,
-			})
-		);
+		// Each gesture runs in its own process. Keep its entire down/up sequence
+		// together, including cleanup on cancellation. Never replay stale input
+		// after waiting behind a long boot, install or other device operation.
+		const timeout = AbortSignal.timeout(INPUT_QUEUE_TIMEOUT_MS);
+		const waiting = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		try {
+			return await this.#mutationCoordinator.runExclusive(
+				validated.udid,
+				waiting,
+				async () =>
+					simulatorInputResultSchema.parse(
+						await this.#call('send_simulator_input', signal, {
+							protocolVersion: SIMULATOR_INPUT_PROTOCOL_VERSION,
+							payload: validated,
+							...(assertAccess ? { beforeSpawn: assertAccess } : {}),
+							// Typing 2 KiB takes at least 41 s including inter-key pauses.
+							timeoutMs: 60_000,
+						})
+					)
+			);
+		} catch (error) {
+			if (timeout.aborted && error === timeout.reason) {
+				throw new NativeHostResponseError(
+					'simulator_input_busy',
+					'Simulator is busy. No input was sent. Check the current screen and retry.',
+					true
+				);
+			}
+			throw error;
+		}
 	}
 
 	async #call(
@@ -507,12 +539,14 @@ export class NativeHostClient {
 		{
 			protocolVersion = INSPECTION_PROTOCOL_VERSION,
 			payload = {},
+			beforeSpawn,
 			timeoutMs = 15_000,
 			forceKillDelayMs,
 			maxResponseBytes = MAX_RESPONSE_BYTES,
 		}: {
 			protocolVersion?: 2 | 3 | 4 | 5;
 			payload?: Record<string, unknown>;
+			beforeSpawn?: () => void;
 			timeoutMs?: number;
 			forceKillDelayMs?: number;
 			maxResponseBytes?: number;
@@ -537,6 +571,8 @@ export class NativeHostClient {
 			payload,
 		})}\n`;
 		let stdout: string;
+		// An agent can lose its claim while queued or during helper verification.
+		beforeSpawn?.();
 		try {
 			stdout = (
 				await this.#runner(helper.executablePath, [], {

@@ -401,6 +401,16 @@ describe('lifecycle operations', () => {
 		expect(h.engine.stackStore.record(next)?.pinned).toBe(true);
 	});
 
+	it('never stops a running stack when asked to pre-download legacy services', async () => {
+		const { h, stackId } = await started();
+		const repositoryId = h.engine.getState().repositories[0]?.id;
+		await runToEnd(h, { kind: 'prepare', repositoryId });
+		await h.settle();
+		expect(h.cli.callsOf('stack prepare')).toHaveLength(0);
+		expect(h.cli.callsOf('stack stop')).toHaveLength(0);
+		expect(h.cli.stacks.get(stackId)?.running).toBe(true);
+	});
+
 	it('prepares services once on a managed worktree, then stops the stack', async () => {
 		const { h, stackId } = await setup();
 		const repositoryId = h.engine.getState().repositories[0]?.id;

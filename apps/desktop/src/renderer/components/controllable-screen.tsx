@@ -16,8 +16,8 @@ import type {
 import { simulatorKeyFromEvent } from '../../shared/simulator-input-protocol';
 
 /**
- * The live screen you can drive. Click taps, drag swipes, Enter takes the
- * keyboard (every key goes to the device until Esc), and the strip below
+ * The live screen you can drive. Click taps, drag swipes, Type on device
+ * forwards keys while focused, and the strip below
  * presses the hardware buttons. Everything is sent through the native host's
  * HID path, so it works on Springboard and system alerts, not just the app.
  */
@@ -74,6 +74,7 @@ export function ControllableScreen({
 }) {
 	const bridge = inputBridge();
 	const surface = useRef<HTMLDivElement>(null);
+	const keyboard = useRef<HTMLButtonElement>(null);
 	const gesture = useRef<Gesture | null>(null);
 	const [controlling, setControlling] = useState(false);
 	const [busy, setBusy] = useState(false);
@@ -114,6 +115,8 @@ export function ControllableScreen({
 			? pointerToRatio(box, event.clientX, event.clientY)
 			: undefined;
 		if (!ratio) return;
+		// Tapping a text field on the device should keep keyboard focus here.
+		if (controlling) event.preventDefault();
 		event.currentTarget.setPointerCapture(event.pointerId);
 		gesture.current = {
 			start: ratio,
@@ -171,14 +174,25 @@ export function ControllableScreen({
 		}
 	};
 
-	// Keyboard capture: Enter to take, Esc to release; while captured every key
-	// the Simulator can represent is forwarded and swallowed here.
+	// Only the focused keyboard button receives device keystrokes. Losing
+	// focus to another app or a desktop field ends capture until requested again.
 	useEffect(() => {
 		if (!controlling) return;
+		const button = keyboard.current;
+		if (!live || !button) {
+			setControlling(false);
+			return;
+		}
+		const release = () => setControlling(false);
+		const onVisibilityChange = () => {
+			if (document.hidden) release();
+		};
 		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.target !== button || document.activeElement !== button) return;
 			if (event.code === 'Escape') {
 				event.preventDefault();
-				setControlling(false);
+				event.stopPropagation();
+				release();
 				return;
 			}
 			const key = simulatorKeyFromEvent(event);
@@ -192,13 +206,17 @@ export function ControllableScreen({
 				modifiers: key.modifiers,
 			});
 		};
-		window.addEventListener('keydown', onKeyDown, true);
-		return () => window.removeEventListener('keydown', onKeyDown, true);
-	}, [controlling, send, udid]);
-
-	useEffect(() => {
-		if (!live) setControlling(false);
-	}, [live]);
+		button.addEventListener('keydown', onKeyDown);
+		button.addEventListener('blur', release);
+		window.addEventListener('blur', release);
+		document.addEventListener('visibilitychange', onVisibilityChange);
+		return () => {
+			button.removeEventListener('keydown', onKeyDown);
+			button.removeEventListener('blur', release);
+			window.removeEventListener('blur', release);
+			document.removeEventListener('visibilitychange', onVisibilityChange);
+		};
+	}, [controlling, live, send, udid]);
 
 	const press = (button: SimulatorHardwareButton) =>
 		void send({ kind: 'button', udid, button });
@@ -232,11 +250,15 @@ export function ControllableScreen({
 			</div>
 			<div className="controllable-screen-controls">
 				<Button
+					ref={keyboard}
 					aria-pressed={controlling}
 					isDisabled={!live || !bridge}
 					size="sm"
 					variant={controlling ? 'primary' : 'secondary'}
-					onPress={() => setControlling((value) => !value)}
+					onPress={() => {
+						keyboard.current?.focus({ preventScroll: true });
+						setControlling((value) => !value);
+					}}
 				>
 					<Keyboard className="h-3.5 w-3.5" />
 					{controlling ? 'Release keyboard' : 'Type on device'}

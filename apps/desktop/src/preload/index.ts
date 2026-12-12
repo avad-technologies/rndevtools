@@ -149,6 +149,11 @@ import {
 	supabaseOperationSchema,
 	supabaseStateSchema,
 } from '../shared/supabase-protocol';
+import {
+	type UpdateBridge,
+	type UpdateState,
+	updateStateSchema,
+} from '../shared/update-protocol';
 
 type StateParseResult<T> =
 	| { success: true; data: T }
@@ -220,6 +225,7 @@ function subscribeToState<T>(
 const bridge: DesktopBridge &
 	FailureBridge &
 	AppearanceBridge &
+	UpdateBridge &
 	SimulatorBridge &
 	SlimmingBridge &
 	RecipeBridge &
@@ -564,6 +570,21 @@ const bridge: DesktopBridge &
 			'Stream status',
 			(value) => simulatorStreamStatusSchema.safeParse(value),
 			listener
+		),
+	getUpdateState: async () =>
+		updateStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.getUpdateState)
+		),
+	subscribeUpdateState: (listener: (state: UpdateState) => void) =>
+		subscribeToState(
+			IPC_CHANNELS.updateStateChanged,
+			'Update state',
+			(value) => updateStateSchema.safeParse(value),
+			listener
+		),
+	installUpdate: async () =>
+		updateStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.installUpdate)
 		),
 	getSupabaseState: async () =>
 		supabaseStateSchema.parse(

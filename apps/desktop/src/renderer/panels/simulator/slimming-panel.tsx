@@ -7,9 +7,9 @@ import {
 	Activity,
 	BadgeCheck,
 	Ban,
-	Check,
 	ChevronDown,
 	CircleAlert,
+	CircleMinus,
 	ClipboardCheck,
 	Cpu,
 	Gauge,
@@ -20,11 +20,10 @@ import {
 	RefreshCw,
 	RotateCcw,
 	ShieldAlert,
-	Sparkles,
-	Square,
+	SlidersHorizontal,
 	Undo2,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
 	DenseVirtualList,
 	formatBytes,
@@ -44,8 +43,11 @@ import {
 import {
 	allSelectedCheckpointsAvailable,
 	allSelectedNeedAttention,
+	limitSlimmingSelection,
+	MAX_BATCH_SIZE,
 	managedOverrideUdids,
 	restoreAndDisableInput,
+	slimmingActionBlocks,
 	type UnknownTupleAcknowledgement,
 	unknownCompatibilityBinding,
 } from '@/simulator/slimming-ui-model';
@@ -66,7 +68,14 @@ import {
 	type SlimmingSimulatorStatus,
 } from '../../../shared/slimming-protocol';
 
-const MAX_BATCH_SIZE = 20;
+const DEVICE_STATES: Record<SlimmingSimulator['state'], string> = {
+	booted: 'Running',
+	shutdown: 'Off',
+	booting: 'Starting',
+	'shutting-down': 'Stopping',
+	creating: 'Creating',
+	unknown: 'Unknown',
+};
 const DEFAULT_DOCTOR_CAPABILITIES = [
 	'push-notifications',
 	'storekit',
@@ -98,37 +107,55 @@ export function SlimmingPanel() {
 		setSelectedProfileId(state.profiles[0]?.id ?? '');
 	}, [selectedProfileId, state.profiles]);
 
-	// A convenience default belongs only on the first populated discovery. Seeding
-	// it whenever the selection is empty makes the last target impossible to clear:
-	// unticking it immediately re-adds the first booted Simulator.
-	const hasSeededSelection = useRef(false);
-
+	// The first booted simulator can be another agent's lane. Only the
+	// operator selects targets, and a refresh never silently adds a device.
 	useEffect(() => {
-		const available = new Set(
+		const visible = new Set(
 			state.simulators.map((simulator) => simulator.udid)
 		);
-		const seedDefault =
-			!hasSeededSelection.current && state.simulators.length > 0;
-		if (state.simulators.length > 0) hasSeededSelection.current = true;
 		setSelectedUdids((current) => {
-			const retained = current.filter((udid) => available.has(udid));
-			if (seedDefault && retained.length === 0) {
-				const initial =
-					state.simulators.find((simulator) => simulator.state === 'booted') ??
-					state.simulators[0];
-				if (initial) return [initial.udid];
-			}
-			// Discovery re-runs on every refresh. Returning a fresh array of the same
-			// targets would re-render the virtualized list continuously and drop clicks.
+			const retained = current.filter((udid) => visible.has(udid));
 			return retained.length === current.length ? current : retained;
 		});
 	}, [state.simulators]);
 
+	const targets = useMemo(
+		() =>
+			state.simulators.toSorted(
+				(left, right) =>
+					Number(right.state === 'booted') - Number(left.state === 'booted')
+			),
+		[state.simulators]
+	);
+	const runtimeNames = useMemo(
+		() =>
+			new Map(
+				simulatorRuntime.state.runtimes.map((runtime) => [
+					runtime.identifier,
+					runtime.name,
+				])
+			),
+		[simulatorRuntime.state.runtimes]
+	);
 	const selectedProfile =
 		state.profiles.find((profile) => profile.id === selectedProfileId) ?? null;
-	const selectedSimulators = state.simulators.filter((simulator) =>
+	const selectedSimulators = targets.filter((simulator) =>
 		selectedUdids.includes(simulator.udid)
 	);
+	const selectable = targets.filter(
+		(device) =>
+			device.isAvailable &&
+			(device.state === 'shutdown' || device.state === 'booted')
+	);
+	const batch = selectable.slice(0, MAX_BATCH_SIZE);
+	const hasSelection = selectedUdids.length > 0;
+	const canInspect =
+		isBridgeAvailable &&
+		state.helper.readOnlyAvailable &&
+		selectedUdids.length > 0 &&
+		selectedUdids.every((udid) =>
+			selectable.some((device) => device.udid === udid)
+		);
 	const selectedStatuses = selectedUdids
 		.map((udid) => state.statusBySimulator[udid])
 		.filter((status): status is SlimmingSimulatorStatus => Boolean(status));
@@ -188,10 +215,12 @@ export function SlimmingPanel() {
 	const mutationAvailable =
 		isBridgeAvailable &&
 		state.helper.status === 'available' &&
+		!state.helper.error &&
 		!state.helper.mutationUnavailableReason &&
 		state.setting.experimentalMutationsEnabled;
 	const canApply =
 		mutationAvailable &&
+		canInspect &&
 		Boolean(selectedProfile) &&
 		plansReady &&
 		!selectedUnknownTupleBinding;
@@ -212,6 +241,11 @@ export function SlimmingPanel() {
 				isOpen={disableDialogOpen}
 				managedStatuses={managedStatuses}
 				managedUdids={managedUdids}
+				restoreBlock={
+					state.helper.mutationUnavailableReason ??
+					state.helper.error ??
+					slimmingActionBlocks(managedUdids, state).restore
+				}
 				onLeaveOverrides={() =>
 					void setEnabled({
 						enabled: false,
@@ -245,8 +279,12 @@ export function SlimmingPanel() {
 							aria-label="Enable SimSlim"
 							isDisabled={
 								!isBridgeAvailable ||
-								state.helper.status !== 'available' ||
-								Boolean(state.helper.mutationUnavailableReason)
+								(!state.setting.experimentalMutationsEnabled &&
+									(state.helper.status !== 'available' ||
+										Boolean(
+											state.helper.error ||
+												state.helper.mutationUnavailableReason
+										)))
 							}
 							isSelected={state.setting.experimentalMutationsEnabled}
 							size="sm"
@@ -288,8 +326,16 @@ export function SlimmingPanel() {
 						</Button>
 					</div>
 				}
-				description="Reduce background services on existing simulators. Create a test simulator in Simulators first, then choose a profile, preview its changes, and apply. SimSlim is experimental and may restart the simulator. A checkpoint allows you to undo changes."
-				meta={<HelperStatus status={state.helper.status} />}
+				description="Turn off background services on a test simulator. Preview a profile before applying it. Changes are experimental and may restart the simulator."
+				meta={
+					<HelperStatus
+						status={state.helper.status}
+						catalog={state.helper.catalogVersion}
+						previewOnly={Boolean(
+							state.helper.mutationUnavailableReason || state.helper.error
+						)}
+					/>
+				}
 				title="SimSlim"
 			/>
 			{runtimeError ? (
@@ -338,16 +384,9 @@ export function SlimmingPanel() {
 						</NativeSelect.Trigger>
 					</NativeSelect>
 				</div>
-				<span className="sim-toolbar-meta">
-					{selectedUdids.length} selected
-				</span>
 				<span className="sim-toolbar-spacer" />
 				<Button
-					isDisabled={
-						!state.helper.readOnlyAvailable ||
-						selectedUdids.length === 0 ||
-						!selectedProfile
-					}
+					isDisabled={!canInspect || !selectedProfile}
 					size="sm"
 					variant={plansReady ? 'secondary' : 'primary'}
 					onPress={() =>
@@ -364,11 +403,7 @@ export function SlimmingPanel() {
 					<ClipboardCheck className="h-3.5 w-3.5" /> Preview changes
 				</Button>
 				<Button
-					isDisabled={
-						!state.helper.readOnlyAvailable ||
-						selectedUdids.length === 0 ||
-						!selectedProfile
-					}
+					isDisabled={!canInspect || !selectedProfile}
 					size="sm"
 					variant="ghost"
 					onPress={() =>
@@ -387,13 +422,17 @@ export function SlimmingPanel() {
 			</Toolbar>
 			<div className="sim-metric-grid">
 				<SimulatorMetric
-					detail="selected targets"
+					detail={`of ${selectable.length} available`}
 					icon={<Gauge className="h-3.5 w-3.5" />}
 					label="Selected"
 					value={String(selectedUdids.length)}
 				/>
 				<SimulatorMetric
-					detail="selected running simulators"
+					detail={
+						currentMemoryBytes === null
+							? 'Running devices only'
+							: 'In use by selection'
+					}
 					icon={<Cpu className="h-3.5 w-3.5" />}
 					label="Memory now"
 					value={
@@ -401,15 +440,19 @@ export function SlimmingPanel() {
 					}
 				/>
 				<SimulatorMetric
-					detail="planned changes"
+					detail={plansReady ? 'Planned changes' : 'Preview required'}
 					icon={<HardDriveDownload className="h-3.5 w-3.5" />}
 					label="Services"
 					value={plansReady ? String(changingServices) : '—'}
 				/>
 				<SimulatorMetric
-					detail="selected targets"
+					detail={
+						needsAttention === 1
+							? 'device needs attention'
+							: 'devices need attention'
+					}
 					icon={<ShieldAlert className="h-3.5 w-3.5" />}
-					label="Attention"
+					label="Recovery"
 					tone={needsAttention > 0 ? 'warning' : 'default'}
 					value={String(needsAttention)}
 				/>
@@ -418,7 +461,7 @@ export function SlimmingPanel() {
 				<div className="sim-slimming-empty panel-scroll min-h-0 flex-1">
 					<EmptyPanel
 						compact
-						description="Install an iOS runtime, create a Simulator, then refresh the signed helper. Slimming never requires a connected mobile session."
+						description="Create a test device in Simulators, then refresh SimSlim."
 						icon={<Activity className="h-5 w-5" />}
 						title="No Simulator slimming targets"
 					/>
@@ -428,39 +471,45 @@ export function SlimmingPanel() {
 					<section className="sim-surface sim-slimming-targets">
 						<header className="sim-surface-header">
 							<div>
-								<p className="sim-eyebrow">Fleet selection</p>
 								<h2>Simulator targets</h2>
 							</div>
 							<Button
+								isDisabled={!hasSelection && batch.length === 0}
 								size="sm"
 								variant="ghost"
 								onPress={() => {
 									setSelectedUdids(
-										selectedUdids.length ===
-											Math.min(MAX_BATCH_SIZE, state.simulators.length)
-											? []
-											: state.simulators
-													.slice(0, MAX_BATCH_SIZE)
-													.map((simulator) => simulator.udid)
+										hasSelection ? [] : batch.map((simulator) => simulator.udid)
 									);
 								}}
 							>
-								{selectedUdids.length ===
-								Math.min(MAX_BATCH_SIZE, state.simulators.length)
+								{hasSelection
 									? 'Clear selection'
-									: `Select ${Math.min(MAX_BATCH_SIZE, state.simulators.length)}`}
+									: selectable.length > MAX_BATCH_SIZE
+										? `Select first ${MAX_BATCH_SIZE}`
+										: 'Select all available'}
 							</Button>
 						</header>
+						{selectedUdids.length === MAX_BATCH_SIZE && (
+							<p className="sim-inline-note" role="status">
+								{MAX_BATCH_SIZE} selected. Deselect one before adding another.
+							</p>
+						)}
 						<DenseVirtualList
 							ariaLabel="Simulator slimming targets"
 							className="sim-slimming-target-list"
-							items={state.simulators}
+							dependencies={[state.statusBySimulator, runtimeNames]}
+							items={targets}
 							getId={(simulator) => simulator.udid}
 							rowHeight={62}
-							textValue={(simulator) => simulator.name}
+							textValue={(simulator) =>
+								`${simulator.name} ${simulator.udid.slice(0, 8)}`
+							}
 							selectedIds={selectedUdids}
 							onSelectedIdsChange={(ids) =>
-								setSelectedUdids(ids.slice(0, MAX_BATCH_SIZE))
+								setSelectedUdids((current) =>
+									limitSlimmingSelection(current, ids)
+								)
 							}
 							renderItem={(simulator) => {
 								const status = state.statusBySimulator[simulator.udid];
@@ -468,12 +517,17 @@ export function SlimmingPanel() {
 									<>
 										<div className="sim-list-copy">
 											<strong>{simulator.name}</strong>
-											<span>
-												{simulator.runtimeIdentifier
-													.replace('com.apple.CoreSimulator.SimRuntime.', '')
-													.replace('-', ' ')
-													.replaceAll('-', '.')}{' '}
-												· {simulator.state === 'booted' ? 'Running' : 'Off'}
+											<span title={simulator.udid}>
+												{runtimeNames.get(simulator.runtimeIdentifier) ??
+													simulator.runtimeIdentifier
+														.replace('com.apple.CoreSimulator.SimRuntime.', '')
+														.replace('-', ' ')
+														.replaceAll('-', '.')}{' '}
+												·{' '}
+												{simulator.isAvailable
+													? DEVICE_STATES[simulator.state]
+													: 'Unavailable'}{' '}
+												· {simulator.udid.slice(0, 8)}
 											</span>
 										</div>
 										{status &&
@@ -490,6 +544,7 @@ export function SlimmingPanel() {
 					<section className="sim-surface panel-scroll">
 						<ProfileWorkspace
 							canApply={canApply}
+							canInspect={canInspect}
 							categories={profileCategories}
 							cancelJob={(jobId) => void cancelJob(jobId)}
 							currentMemoryBytes={currentMemoryBytes}
@@ -530,6 +585,7 @@ function ProfileWorkspace({
 	currentProcessCount,
 	mutationAvailable,
 	canApply,
+	canInspect,
 	unknownTupleBinding,
 	onAcknowledgeUnknownTuple,
 	state,
@@ -551,6 +607,7 @@ function ProfileWorkspace({
 	currentProcessCount: number | null;
 	mutationAvailable: boolean;
 	canApply: boolean;
+	canInspect: boolean;
 	unknownTupleBinding: string | null;
 	onAcknowledgeUnknownTuple: (
 		acknowledgement: UnknownTupleAcknowledgement
@@ -570,10 +627,31 @@ function ProfileWorkspace({
 	}
 	const hasUnknownTuple = Boolean(unknownTupleBinding);
 	const unknownTupleReady = !hasUnknownTuple;
+	const blocks = slimmingActionBlocks(selectedUdids, state);
+	const blockedPreview = plans.find((plan) => !plan.executable);
+	const targetCount = `${selectedUdids.length} simulator${selectedUdids.length === 1 ? '' : 's'}`;
+	const canChange = mutationAvailable && canInspect && unknownTupleReady;
+	const issues = new Set<string>();
+	if (selectedUdids.length > 0 && !canInspect) {
+		issues.add(
+			'Select available simulators that are running or shut down. Refresh when a simulator finishes starting or stopping.'
+		);
+	} else if (selectedUdids.length > 0) {
+		if (blockedPreview)
+			issues.add(
+				blockedPreview.blockedReason ??
+					'This profile cannot be applied to every selected simulator.'
+			);
+		if (mutationAvailable) {
+			if (!blockedPreview && blocks.apply) issues.add(blocks.apply);
+			if (blocks.undo) issues.add(blocks.undo);
+			if (blocks.restore) issues.add(blocks.restore);
+		}
+	}
 	const canUndo =
-		mutationAvailable &&
-		allSelectedCheckpointsAvailable(selectedUdids, state.statusBySimulator) &&
-		unknownTupleReady;
+		canChange &&
+		!blocks.undo &&
+		allSelectedCheckpointsAvailable(selectedUdids, state.statusBySimulator);
 	// Offered where the needs-attention state shows; main asks before it runs.
 	const canForget =
 		state.helper.status === 'available' &&
@@ -583,26 +661,23 @@ function ProfileWorkspace({
 		<div className="sim-slimming-workspace">
 			<header className="sim-report-heading">
 				<div>
-					<p className="sim-eyebrow">Selected profile</p>
 					<div className="flex items-center gap-2">
 						<h2>{profile.name}</h2>
-						<InfoPopover label={profile.name}>
-							<p>{profile.description}</p>
-							{Boolean(profile.preservedServiceIds?.length) && (
-								<>
-									<p className="mt-2">
-										These services stay enabled because they remained registered
-										after reboot during iOS 26.5 testing:
-									</p>
-									<ul className="mt-2 space-y-1 font-mono text-[12px] break-all">
-										{profile.preservedServiceIds?.map((serviceId) => (
-											<li key={serviceId}>{serviceId}</li>
-										))}
-									</ul>
-								</>
-							)}
-						</InfoPopover>
+						{Boolean(profile.preservedServiceIds?.length) && (
+							<InfoPopover label="Services kept enabled">
+								<p className="mt-2">
+									These services stay enabled because they remained registered
+									after reboot during iOS 26.5 testing:
+								</p>
+								<ul className="mt-2 space-y-1 font-mono text-[12px] break-all">
+									{profile.preservedServiceIds?.map((serviceId) => (
+										<li key={serviceId}>{serviceId}</li>
+									))}
+								</ul>
+							</InfoPopover>
+						)}
 					</div>
+					<span>{profile.description}</span>
 				</div>
 				<StatusPill tone={profile.experimental ? 'warning' : 'default'}>
 					{profile.experimental ? 'Experimental' : 'Built-in profile'}
@@ -611,124 +686,142 @@ function ProfileWorkspace({
 
 			<section className="sim-slimming-action-card">
 				<div className="sim-slimming-action-copy">
-					<strong>{selectedUdids.length} Simulator targets</strong>
+					<strong>
+						{selectedUdids.length === 0
+							? 'Select a test simulator'
+							: `${targetCount} selected`}
+					</strong>
 					<span>
-						{plans.length === selectedUdids.length && selectedUdids.length > 0
-							? `${plans.reduce((sum, plan) => sum + plan.toDisableServiceIds.length, 0)} disable and ${plans.reduce((sum, plan) => sum + plan.toEnableServiceIds.length, 0)} restore operations previewed`
-							: 'Preview this exact profile and target set before applying.'}
+						{selectedUdids.length === 0
+							? `Choose up to ${MAX_BATCH_SIZE} simulators from the list, then preview changes.`
+							: plans.length === selectedUdids.length
+								? `Services to disable: ${plans.reduce((sum, plan) => sum + plan.toDisableServiceIds.length, 0)} · Restore: ${plans.reduce((sum, plan) => sum + plan.toEnableServiceIds.length, 0)}${plans.some((plan) => plan.requiresReboot) ? ' · Restart required' : ''}`
+								: 'Preview changes before applying this profile.'}
 					</span>
 				</div>
-				<div className="sim-action-row sim-slimming-action-buttons">
-					<ConfirmAction
-						confirmLabel="Apply profile"
-						description={`Create a checkpoint, then apply ${profile.name} sequentially to ${selectedUdids.length} selected Simulator${selectedUdids.length === 1 ? '' : 's'}. The native backend will ask for final confirmation.`}
-						isDisabled={!canApply}
-						title={`Apply ${profile.name}?`}
-						triggerIcon={<Sparkles className="h-3.5 w-3.5" />}
-						triggerLabel="Apply profile"
-						triggerVariant="primary"
-						tone="warning"
-						onConfirm={() =>
-							onRun(
-								{
-									kind: 'profile.apply',
-									profileId: profile.id,
-									simulatorUdids: selectedUdids,
-									confirmation: SLIMMING_CONFIRMATIONS.apply,
-								},
-								`${profile.name} was queued for ${selectedUdids.length} Simulator targets.`
-							)
-						}
-					/>
-					<ConfirmAction
-						confirmLabel="Undo last mutation"
-						description={`Roll back the latest recovery checkpoint for all ${selectedUdids.length} selected Simulator targets.`}
-						isDisabled={!canUndo}
-						title="Undo the last managed mutation?"
-						triggerIcon={<Undo2 className="h-3.5 w-3.5" />}
-						triggerLabel="Undo last change"
-						triggerVariant="secondary"
-						tone="warning"
-						onConfirm={() =>
-							onRun(
-								{
-									kind: 'profile.undo',
-									simulatorUdids: selectedUdids,
-									confirmation: SLIMMING_CONFIRMATIONS.undo,
-								},
-								'Checkpoint rollback queued.'
-							)
-						}
-					/>
-					<ConfirmAction
-						confirmLabel="Restore all"
-						description={`Restore every managed service on ${selectedUdids.length} selected targets. Unmanaged host services remain untouched.`}
-						isDisabled={
-							!mutationAvailable ||
-							selectedUdids.length === 0 ||
-							!unknownTupleReady
-						}
-						title="Restore all managed services?"
-						triggerIcon={<ListRestart className="h-3.5 w-3.5" />}
-						triggerLabel="Restore services"
-						triggerVariant="ghost"
-						onConfirm={() =>
-							onRun(
-								{
-									kind: 'profile.restore',
-									simulatorUdids: selectedUdids,
-									confirmation: SLIMMING_CONFIRMATIONS.restore,
-								},
-								'Managed-service restore queued.'
-							)
-						}
-					/>
-					{canForget ? (
+				{selectedSimulators.some((device) => device.state === 'shutdown') ? (
+					<span className="mt-1 block text-xs text-muted">
+						Preview and feature checks temporarily start shut-down simulators.
+					</span>
+				) : null}
+				{selectedUdids.length > 0 && (
+					<div className="sim-action-row sim-slimming-action-buttons">
+						<ConfirmAction
+							confirmLabel="Apply profile"
+							description={`SimSlim will save a checkpoint and apply ${profile.name} to ${targetCount}. You may need to confirm a restart.`}
+							isDisabled={!canApply || Boolean(blocks.apply)}
+							title={`Apply ${profile.name}?`}
+							triggerIcon={<SlidersHorizontal className="h-3.5 w-3.5" />}
+							triggerLabel="Apply profile"
+							triggerVariant="primary"
+							tone="warning"
+							onConfirm={() =>
+								onRun(
+									{
+										kind: 'profile.apply',
+										profileId: profile.id,
+										simulatorUdids: selectedUdids,
+										confirmation: SLIMMING_CONFIRMATIONS.apply,
+									},
+									`${profile.name} was queued for ${targetCount}.`
+								)
+							}
+						/>
+						<ConfirmAction
+							confirmLabel="Undo last change"
+							description={`Restore the last saved checkpoint on ${targetCount}.`}
+							isDisabled={!canUndo}
+							title="Undo the last SimSlim change?"
+							triggerIcon={<Undo2 className="h-3.5 w-3.5" />}
+							triggerLabel="Undo last change"
+							triggerVariant="secondary"
+							tone="warning"
+							onConfirm={() =>
+								onRun(
+									{
+										kind: 'profile.undo',
+										simulatorUdids: selectedUdids,
+										confirmation: SLIMMING_CONFIRMATIONS.undo,
+									},
+									'Checkpoint rollback queued.'
+								)
+							}
+						/>
+						<ConfirmAction
+							confirmLabel="Restore all"
+							description={`Restore all services managed by SimSlim on ${targetCount}. Other services stay as they are.`}
+							isDisabled={!canChange || Boolean(blocks.restore)}
+							title="Restore all managed services?"
+							triggerIcon={<ListRestart className="h-3.5 w-3.5" />}
+							triggerLabel="Restore services"
+							triggerVariant="ghost"
+							onConfirm={() =>
+								onRun(
+									{
+										kind: 'profile.restore',
+										simulatorUdids: selectedUdids,
+										confirmation: SLIMMING_CONFIRMATIONS.restore,
+									},
+									'Managed-service restore queued.'
+								)
+							}
+						/>
+						{canForget ? (
+							<Button
+								size="sm"
+								variant="ghost"
+								onPress={() =>
+									onRun(
+										{
+											kind: 'pending.forget',
+											simulatorUdids: selectedUdids,
+											confirmation: SLIMMING_CONFIRMATIONS.forget,
+										},
+										'Emergency restore point forgotten.'
+									)
+								}
+							>
+								<Ban className="h-3.5 w-3.5" /> Forget restore point
+							</Button>
+						) : null}
 						<Button
+							isDisabled={!canInspect}
 							size="sm"
 							variant="ghost"
 							onPress={() =>
 								onRun(
 									{
-										kind: 'pending.forget',
+										kind: 'doctor.run',
 										simulatorUdids: selectedUdids,
-										confirmation: SLIMMING_CONFIRMATIONS.forget,
+										requiredCapabilities: [...DEFAULT_DOCTOR_CAPABILITIES],
 									},
-									'Emergency restore point forgotten.'
+									'Capability doctor completed.'
 								)
 							}
 						>
-							<Ban className="h-3.5 w-3.5" /> Forget restore point
+							<HeartPulse className="h-3.5 w-3.5" /> Check app features
 						</Button>
-					) : null}
-					<Button
-						isDisabled={
-							!state.helper.readOnlyAvailable || selectedUdids.length === 0
-						}
-						size="sm"
-						variant="ghost"
-						onPress={() =>
-							onRun(
-								{
-									kind: 'doctor.run',
-									simulatorUdids: selectedUdids,
-									requiredCapabilities: [...DEFAULT_DOCTOR_CAPABILITIES],
-								},
-								'Capability doctor completed.'
-							)
-						}
-					>
-						<HeartPulse className="h-3.5 w-3.5" /> Check app features
-					</Button>
-				</div>
-				{!mutationAvailable ? (
+					</div>
+				)}
+				{!mutationAvailable &&
+				(selectedUdids.length > 0 || state.helper.mutationUnavailableReason) ? (
 					<p className="sim-inline-note is-warning">
 						{state.helper.mutationUnavailableReason ??
-							'Enable SimSlim to apply a profile.'}
+							state.helper.error ??
+							'Enable SimSlim to apply a profile. You can preview changes while it is off.'}
 					</p>
 				) : null}
-				{mutationAvailable && hasUnknownTuple && unknownTupleBinding ? (
+				{Array.from(issues, (issue) => (
+					<p className="sim-inline-note is-warning" role="status" key={issue}>
+						{issue}
+					</p>
+				))}
+				{mutationAvailable &&
+				canInspect &&
+				!(blocks.apply && blocks.undo && blocks.restore) &&
+				unknownTupleBinding ? (
 					<UnknownTupleAcknowledgementDialog
+						key={unknownTupleBinding}
 						binding={unknownTupleBinding}
 						onAcknowledge={onAcknowledgeUnknownTuple}
 						statuses={selectedStatuses}
@@ -736,8 +829,11 @@ function ProfileWorkspace({
 				) : null}
 			</section>
 
-			<Disclosure title="Service groups, tradeoffs & resource use">
-				<section className="sim-slimming-grid">
+			<Disclosure
+				title="Affected services and app features"
+				defaultOpen={selectedUdids.length === 0}
+			>
+				<section className={selectedUdids.length ? 'sim-slimming-grid' : ''}>
 					<div className="sim-detail-section">
 						<div className="sim-section-heading">
 							<div>
@@ -745,118 +841,137 @@ function ProfileWorkspace({
 							</div>
 							<span>{categories.length}</span>
 						</div>
-						<div className="sim-profile-categories">
+						<div
+							className={`sim-profile-categories ${selectedUdids.length ? '' : 'grid-cols-2'}`}
+						>
 							{categories.map((category) => (
 								<div key={category.id}>
-									<Check className="h-3.5 w-3.5" />
+									<CircleMinus className="mt-1 h-3.5 w-3.5 shrink-0 text-muted" />
 									<span>
-										<strong>{category.name}</strong>
-										<InfoPopover label={category.name}>
-											{category.description}
-										</InfoPopover>
-										<em>{category.downside}</em>
+										<span className="flex items-center gap-1">
+											<strong>{category.name}</strong>
+											<InfoPopover label={category.name}>
+												{category.description}
+											</InfoPopover>
+										</span>
+										<small>{category.downside}</small>
 									</span>
 								</div>
 							))}
 						</div>
 					</div>
-					<div className="sim-detail-section">
-						<div className="sim-section-heading">
-							<h3>Current resource use</h3>
-							<InfoPopover label="Current resource use">
-								Live process footprint from the selected running simulators.
-								These readings do not measure savings. Compare the same app
-								workload before and after a successful apply.
-							</InfoPopover>
-						</div>
-						<div className="sim-evidence-grid">
-							<div>
-								<span>Memory</span>
-								<strong>
-									{currentMemoryBytes === null
-										? '—'
-										: formatBytes(currentMemoryBytes)}
-								</strong>
+					{selectedUdids.length > 0 && (
+						<div className="sim-detail-section">
+							<div className="sim-section-heading">
+								<h3>Current resource use</h3>
+								<InfoPopover label="Current resource use">
+									Live process footprint from the selected running simulators.
+									These readings do not measure savings. Compare the same app
+									workload before and after a successful apply.
+								</InfoPopover>
 							</div>
-							<div>
-								<span>Processes</span>
-								<strong>{currentProcessCount ?? '—'}</strong>
+							<div className="sim-evidence-grid">
+								<div>
+									<span>Memory</span>
+									<strong>
+										{currentMemoryBytes === null
+											? '—'
+											: formatBytes(currentMemoryBytes)}
+									</strong>
+								</div>
+								<div>
+									<span>Processes</span>
+									<strong>{currentProcessCount ?? '—'}</strong>
+								</div>
 							</div>
 						</div>
-					</div>
+					)}
 				</section>
 			</Disclosure>
-			<section className="sim-detail-section">
-				<div className="sim-section-heading">
-					<div>
-						<h3>Selected target status</h3>
-						<p>Drift, compatibility, checkpoints, and doctor results</p>
+			{selectedUdids.length > 0 && (
+				<section className="sim-detail-section">
+					<div className="sim-section-heading">
+						<div>
+							<h3>Selected target status</h3>
+							<p>
+								Compatibility, service changes, checkpoints and app features
+							</p>
+						</div>
+						<span>{selectedSimulators.length}</span>
 					</div>
-					<span>{selectedSimulators.length}</span>
-				</div>
-				<div className="sim-target-status-table">
-					{selectedSimulators.map((simulator) => {
-						const status = state.statusBySimulator[simulator.udid];
-						const preview = state.previewBySimulator[simulator.udid];
-						const plan =
-							preview?.profileId === profile.id ? preview : undefined;
-						const doctor = state.doctorBySimulator[simulator.udid];
-						const checkpoint = state.checkpointBySimulator[simulator.udid];
-						return (
-							<details key={simulator.udid}>
-								<summary>
-									<span>
-										<strong>{simulator.name}</strong>
-										<code>{simulator.udid}</code>
-									</span>
-									<ConditionPill condition={status?.condition} />
-								</summary>
-								<dl>
-									<KeyValue
-										label="Compatibility"
-										value={status?.compatibility?.status ?? 'Not checked'}
-									/>
-									<KeyValue
-										label="Managed services"
-										value={
-											status
-												? `${status.managedDisabledCount}/${status.managedServiceCount} disabled`
-												: 'Not checked'
-										}
-									/>
-									<KeyValue
-										label="Preview"
-										value={
-											plan
-												? `${plan.toDisableServiceIds.length} disable · ${plan.toEnableServiceIds.length} restore${plan.requiresReboot ? ' · reboot' : ''}`
-												: 'Not previewed'
-										}
-									/>
-									<KeyValue
-										label="Checkpoint"
-										value={
-											checkpoint
-												? new Date(checkpoint.createdAt).toLocaleString()
-												: 'None'
-										}
-									/>
-									<KeyValue
-										label="App feature services"
-										value={
-											doctor
-												? doctor.healthy
-													? 'Healthy'
-													: `${doctor.capabilities.filter((capability) => !capability.available).length} capabilities blocked`
-												: 'Not run'
-										}
-									/>
-								</dl>
-								{doctor ? <FeatureChecks result={doctor} /> : null}
-							</details>
-						);
-					})}
-				</div>
-			</section>
+					<div className="sim-target-status-table">
+						{selectedSimulators.map((simulator) => {
+							const status = state.statusBySimulator[simulator.udid];
+							const preview = state.previewBySimulator[simulator.udid];
+							const plan =
+								preview?.profileId === profile.id ? preview : undefined;
+							const doctor = state.doctorBySimulator[simulator.udid];
+							const checkpoint = state.checkpointBySimulator[simulator.udid];
+							return (
+								<details key={simulator.udid}>
+									<summary>
+										<span>
+											<strong>{simulator.name}</strong>
+											<code>{simulator.udid}</code>
+										</span>
+										<ConditionPill condition={status?.condition} />
+									</summary>
+									{(plan?.blockedReason || status?.message) && (
+										<p className="sim-inline-note is-warning">
+											{plan?.blockedReason ?? status?.message}
+										</p>
+									)}
+									<dl>
+										<KeyValue
+											label="Compatibility"
+											value={
+												preview?.compatibility?.status ??
+												status?.compatibility?.status ??
+												'Not checked'
+											}
+										/>
+										<KeyValue
+											label="Managed services"
+											value={
+												status
+													? `${status.managedDisabledCount}/${status.managedServiceCount} disabled`
+													: 'Not checked'
+											}
+										/>
+										<KeyValue
+											label="Preview"
+											value={
+												plan
+													? `${plan.toDisableServiceIds.length} disable · ${plan.toEnableServiceIds.length} restore${plan.requiresReboot ? ' · reboot' : ''}`
+													: 'Not previewed'
+											}
+										/>
+										<KeyValue
+											label="Checkpoint"
+											value={
+												checkpoint
+													? new Date(checkpoint.createdAt).toLocaleString()
+													: 'None'
+											}
+										/>
+										<KeyValue
+											label="App feature services"
+											value={
+												doctor
+													? doctor.healthy
+														? 'Healthy'
+														: `${doctor.capabilities.filter((capability) => !capability.available).length} capabilities blocked`
+													: 'Not run'
+											}
+										/>
+									</dl>
+									{doctor ? <FeatureChecks result={doctor} /> : null}
+								</details>
+							);
+						})}
+					</div>
+				</section>
+			)}
 
 			<section className="sim-detail-section">
 				<div className="sim-section-heading">
@@ -870,7 +985,7 @@ function ProfileWorkspace({
 					<History className="h-3.5 w-3.5" />
 				</div>
 				{state.jobs.length === 0 ? (
-					<p className="sim-section-empty">No Slimming operations have run.</p>
+					<p className="sim-section-empty">No SimSlim activity yet.</p>
 				) : (
 					<div className="sim-slimming-jobs">
 						{state.jobs
@@ -954,12 +1069,12 @@ function UnknownTupleAcknowledgementDialog({
 			onOpenChange={(open) => (open ? undefined : setTypedValue(''))}
 		>
 			<AlertDialog.Trigger className="sim-unknown-ack">
-				<Square className="h-4 w-4" />
+				<ShieldAlert className="h-4 w-4 shrink-0" />
 				<span>
 					<strong>Review system compatibility</strong>
 					<small>
-						Apply, undo, and restore remain blocked until the exact
-						acknowledgement is entered for this tuple set.
+						Review these untested systems before applying, undoing or restoring
+						changes.
 					</small>
 				</span>
 			</AlertDialog.Trigger>
@@ -973,16 +1088,14 @@ function UnknownTupleAcknowledgementDialog({
 							<AlertDialog.Icon status="warning">
 								<ShieldAlert className="h-5 w-5" />
 							</AlertDialog.Icon>
-							<AlertDialog.Heading>
-								Acknowledge unknown compatibility
-							</AlertDialog.Heading>
+							<AlertDialog.Heading>Review untested systems</AlertDialog.Heading>
 						</AlertDialog.Header>
 						<AlertDialog.Body>
 							<div className="sim-ack-dialog-body">
 								<p>
-									These exact macOS, Xcode, runtime, architecture, and catalog
-									tuples have not been verified. This acknowledgement is held
-									only for the currently displayed tuple set.
+									SimSlim has not been verified with these combinations of
+									macOS, Xcode and simulator runtime. Your acknowledgement
+									applies only to the configurations listed here.
 								</p>
 								<div className="sim-tuple-list">
 									{unknownCompatibilities.map(
@@ -1041,6 +1154,7 @@ function SlimmingDisableDialog({
 	isOpen,
 	managedStatuses,
 	managedUdids,
+	restoreBlock,
 	onOpenChange,
 	onRestore,
 	onLeaveOverrides,
@@ -1048,6 +1162,7 @@ function SlimmingDisableDialog({
 	isOpen: boolean;
 	managedStatuses: SlimmingSimulatorStatus[];
 	managedUdids: string[];
+	restoreBlock: string | undefined;
 	onOpenChange: (open: boolean) => void;
 	onRestore: (typedAcknowledgement: string) => void;
 	onLeaveOverrides: () => void;
@@ -1115,7 +1230,12 @@ function SlimmingDisableDialog({
 										first.
 									</p>
 								) : null}
-								{unknownBinding ? (
+								{restoreBlock ? (
+									<p className="sim-field-error" role="alert">
+										{restoreBlock}
+									</p>
+								) : null}
+								{unknownBinding && !restoreBlock ? (
 									<div className="sim-ack-input">
 										<span>
 											Unknown compatibility is present. Type{' '}
@@ -1148,7 +1268,7 @@ function SlimmingDisableDialog({
 								Leave overrides &amp; disable
 							</Button>
 							<Button
-								isDisabled={!restoreInput}
+								isDisabled={!restoreInput || Boolean(restoreBlock)}
 								size="sm"
 								slot="close"
 								variant="primary"
@@ -1166,17 +1286,27 @@ function SlimmingDisableDialog({
 
 function HelperStatus({
 	status,
+	catalog,
+	previewOnly,
 }: {
+	catalog: string | undefined;
+	previewOnly: boolean;
 	status: 'checking' | 'available' | 'unavailable' | 'untrusted';
 }) {
+	const version = catalog?.match(/^simslim-(v\d+\.\d+\.\d+)-/)?.[1];
 	return (
-		<span className={`sim-helper-status is-${status}`}>
+		<span className={`sim-helper-status is-${status}`} title={catalog}>
 			{status === 'available' ? (
 				<BadgeCheck className="h-3 w-3" />
 			) : (
 				<CircleAlert className="h-3 w-3" />
 			)}
-			{status === 'available' ? 'Ready' : status}
+			{version ? `${version} · ` : ''}
+			{status === 'available'
+				? previewOnly
+					? 'Preview only'
+					: 'Ready'
+				: status}
 		</span>
 	);
 }

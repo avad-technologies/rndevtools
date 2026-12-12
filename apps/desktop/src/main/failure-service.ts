@@ -18,6 +18,7 @@ import {
 	type DiagnosticReportCache,
 	failureId,
 	failureText,
+	identifyDiagnosticReport,
 	METRO_LOG_TAIL_HEADING,
 	readDiagnosticReports,
 } from './failure-diagnostics';
@@ -121,8 +122,8 @@ export class FailureService {
 				const state = storedSchema.parse(
 					JSON.parse(bytes.subarray(0, bytesRead).toString('utf8'))
 				);
-				for (const record of state.records) this.#add(record);
 				this.#contexts = state.contexts;
+				for (const record of state.records) this.#add(this.#restore(record));
 			} finally {
 				await handle.close();
 			}
@@ -239,6 +240,23 @@ export class FailureService {
 		);
 		if (new Set(matches.map((value) => value.id)).size !== 1) return {};
 		return this.#context(matches[0]);
+	}
+
+	// Older versions used mtime in report IDs. Merge copies before scanning,
+	// including resolved reports no longer on disk.
+	#restore(record: FailureRecord): FailureRecord {
+		if (
+			record.kind !== 'app-crash' &&
+			record.kind !== 'simulator-crash' &&
+			record.kind !== 'simulator-diagnostic'
+		)
+			return record;
+		const report = identifyDiagnosticReport(record);
+		if (report.at === record.at) return report;
+		// An attribution made at retirement time belongs to whichever lane
+		// ran then, possibly another project.
+		const { laneId, project, metroPid, port, ...unattributed } = report;
+		return { ...this.#reportContext(report), ...unattributed };
 	}
 
 	#add(record: FailureRecord): boolean {

@@ -1,11 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import type { SlimmingSimulatorStatus } from '../../shared/slimming-protocol';
+import type {
+	SlimmingCheckpointMetadata,
+	SlimmingCompatibility,
+	SlimmingSimulatorStatus,
+} from '../../shared/slimming-protocol';
 import {
 	allSelectedCheckpointsAvailable,
 	allSelectedNeedAttention,
 	isExactExperimentalAcknowledgement,
+	limitSlimmingSelection,
 	managedOverrideUdids,
 	restoreAndDisableInput,
+	slimmingActionBlocks,
 	unknownCompatibilityBinding,
 } from './slimming-ui-model';
 
@@ -54,6 +60,113 @@ function unknownStatus(udid: string, key: string): SlimmingSimulatorStatus {
 }
 
 describe('Slimming renderer safety model', () => {
+	it('preserves a full batch when a newly selected row sorts ahead of it', () => {
+		const batch = Array.from({ length: 20 }, (_, i) => `device-${i + 1}`);
+		expect(limitSlimmingSelection(batch, ['device-0', ...batch])).toEqual(
+			batch
+		);
+		expect(limitSlimmingSelection(batch, [])).toEqual([]);
+		expect(limitSlimmingSelection([], [...batch, 'device-21'])).toEqual(batch);
+	});
+
+	const { compatibility } = unknownStatus(FIRST_UDID, 'tuple-a');
+	if (!compatibility) throw new Error('Missing compatibility fixture');
+	const verified: SlimmingCompatibility = {
+		...compatibility,
+		status: 'verified',
+		acknowledgementRequired: false,
+		verifiedOperations: ['apply_profile', 'restore_managed', 'undo_last'],
+	};
+	const checkpoint: SlimmingCheckpointMetadata = {
+		id: 'last-checkpoint',
+		createdAt: 1,
+		sourceOperationId: 'operation-1',
+		helperVersion: verified.tuple.helperVersion,
+		catalogVersion: verified.tuple.catalogVersion,
+		compatibilityMatrixVersion: verified.matrixVersion,
+	};
+
+	it('requires a fresh check for every selected simulator, even if one is verified', () => {
+		const state = {
+			statusBySimulator: {
+				[FIRST_UDID]: status(FIRST_UDID, { compatibility: verified }),
+			},
+			previewBySimulator: {},
+			checkpointBySimulator: {},
+		};
+		expect(slimmingActionBlocks([FIRST_UDID], state)).toEqual({});
+		const blocks = slimmingActionBlocks([FIRST_UDID, SECOND_UDID], state);
+		expect(blocks.apply).toContain('Preview changes');
+		expect(blocks.undo).toContain(SECOND_UDID.slice(0, 8));
+		expect(blocks.restore).toEqual(blocks.apply);
+	});
+
+	it('prefers preview compatibility and respects the operations allowed on limited systems', () => {
+		const compatibility: SlimmingCompatibility = {
+			...verified,
+			status: 'limited',
+			verifiedOperations: ['restore_managed'],
+		};
+		const state = {
+			statusBySimulator: {
+				[FIRST_UDID]: status(FIRST_UDID, { compatibility: verified }),
+			},
+			previewBySimulator: {
+				[FIRST_UDID]: {
+					simulatorUdid: FIRST_UDID,
+					currentDisabledServiceIds: [],
+					desiredDisabledServiceIds: [],
+					toDisableServiceIds: [],
+					toEnableServiceIds: [],
+					requiresCheckpoint: true,
+					requiresReboot: false,
+					executable: false,
+					compatibility,
+					previewedAt: 5,
+				},
+			},
+			checkpointBySimulator: {},
+		};
+		const blocks = slimmingActionBlocks([FIRST_UDID], state);
+		expect(blocks.apply).toContain('unverified');
+		expect(blocks.undo).toContain('unverified');
+		expect(blocks.restore).toBeUndefined();
+		compatibility.status = 'blocked';
+		compatibility.message = 'Unsupported runtime';
+		expect(slimmingActionBlocks([FIRST_UDID], state).restore).toContain(
+			'Unsupported runtime'
+		);
+	});
+
+	it.each([
+		'helperVersion',
+		'catalogVersion',
+		'compatibilityMatrixVersion',
+	] as const)(
+		'keeps restore available when %s changes and protects emergency Undo',
+		(field) => {
+			const device = status(FIRST_UDID, {
+				compatibility: verified,
+				checkpointAvailable: true,
+			});
+			const state = {
+				statusBySimulator: { [FIRST_UDID]: device },
+				previewBySimulator: {},
+				checkpointBySimulator: { [FIRST_UDID]: { ...checkpoint } },
+			};
+			expect(slimmingActionBlocks([FIRST_UDID], state)).toEqual({});
+			state.checkpointBySimulator[FIRST_UDID][field] = 'previous';
+			expect(slimmingActionBlocks([FIRST_UDID], state)).toEqual({
+				undo: expect.stringContaining('different SimSlim version'),
+			});
+			device.condition = 'needs-attention';
+			const emergency = slimmingActionBlocks([FIRST_UDID], state);
+			expect(emergency.undo).toBeUndefined();
+			expect(emergency.apply).toContain('Undo');
+			expect(emergency.restore).toContain('Undo');
+		}
+	);
+
 	it('finds every known or potentially active managed override target', () => {
 		expect(
 			managedOverrideUdids({

@@ -1,4 +1,4 @@
-import { readFile, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { laneSchemeSchema, METRO_ENV_NAME } from '../shared/lane-protocol';
@@ -28,7 +28,7 @@ export type WorktreeExpoIdentity = {
 	bundleIdentifier?: string;
 };
 
-const worktreeConfigSchema = z.strictObject({
+export const worktreeConfigSchema = z.strictObject({
 	lane: z.strictObject({
 		envNames: z
 			.array(z.string().regex(METRO_ENV_NAME))
@@ -63,7 +63,9 @@ export async function readWorktreeLaneConfig(
 		);
 	}
 	try {
-		return worktreeConfigSchema.parse(JSON.parse(file.text)).lane;
+		return worktreeConfigSchema.parse(
+			JSON.parse(file.text.replace(/^\uFEFF/, ''))
+		).lane;
 	} catch {
 		throw new Error(
 			`Invalid ${LANE_CONFIG_FILE}. Check lane.envNames and the lane.ios scheme and bundle identifier.`
@@ -227,21 +229,27 @@ export async function readExpoIdentity(
 ): Promise<WorktreeExpoIdentity> {
 	const { ios } = await readWorktreeLaneConfig(worktreePath);
 	if (ios) return ios;
-	for (const file of ['app.json', 'app.config.json']) {
+	// Expo prefers app.config.json when both exist. A wrapped Expo config
+	// can omit its slug and still declare a valid development identity.
+	for (const file of ['app.config.json', 'app.json']) {
+		const raw = await readBoundedText(
+			path.join(worktreePath, file),
+			MAX_CONFIG_BYTES,
+			{ noFollow: true }
+		);
+		if (raw.status !== 'ok') continue;
 		try {
-			const raw = await readFile(path.join(worktreePath, file), {
-				encoding: 'utf8',
-			});
-			if (raw.length > MAX_CONFIG_BYTES) continue;
-			const parsed: unknown = JSON.parse(raw);
+			const parsed: unknown = JSON.parse(raw.text.replace(/^\uFEFF/, ''));
 			const expo =
-				stringAt(parsed, ['expo', 'slug']) !== undefined
-					? (parsed as { expo: unknown }).expo
+				parsed && typeof parsed === 'object' && 'expo' in parsed
+					? parsed.expo
 					: parsed;
-			const declared = (expo as { scheme?: unknown } | undefined)?.scheme;
+			const config = expo as
+				| { scheme?: unknown; ios?: { scheme?: unknown } }
+				| undefined;
 			const slug = stringAt(expo, ['slug']);
 			const resolvedScheme = [
-				...(Array.isArray(declared) ? declared : [declared]),
+				...[config?.scheme, config?.ios?.scheme].flat(),
 				slug === undefined ? undefined : devClientDefaultScheme(slug),
 			].find(
 				(candidate): candidate is string =>

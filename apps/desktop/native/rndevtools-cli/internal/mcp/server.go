@@ -58,9 +58,8 @@ type Transport func(ctx context.Context, request protocol.Request, timeout time.
 type Config struct {
 	Version   string
 	Transport Transport
-	// Lookup reads environment variables (os.Getenv). Agent attribution comes
-	// from it: Claude Code and Codex pass their session identifiers to the
-	// MCP servers they spawn.
+	// Lookup reads session variables (os.Getenv) for clients such as Claude Code.
+	// Codex also supplies the current thread on individual requests.
 	Lookup func(string) string
 	// ReadFile loads a capture for embedding; defaults to os.ReadFile.
 	ReadFile func(string) ([]byte, error)
@@ -527,8 +526,10 @@ const instructions = `RN Devtools controls the iOS Simulators on this Mac and, w
 	`it started itself; act and network are not gated, so a hold does not keep other sessions out ` +
 	`of the app itself. Start with lane ` +
 	`(operation "up") for a worktree; leave udid out and the desktop picks a free device, or parks a ` +
-	`deviceRequest for the user when none is free (then poll lane with operation ls). A booted Simulator nobody holds can ` +
-	`still be one a person is using, so pass udid when the user named a device or is using one. Pass ` +
+	`deviceRequest for the user when none is free (then poll lane with operation ls). A new lane skips running devices. ` +
+	`Use lane with operation status to view an existing lane without relaunching. Attach an embedded viewer to its ` +
+	`exact simulatorUdid. Keep lifecycle and Metro in RN Devtools and use one input controller at a time. Pass udid for ` +
+	`a specific device intended for this lane. Pass ` +
 	`restart to lane (operation up or launch) when the app on the lane's Simulator was started by another lane or by ` +
 	`hand: a dev client only re-pointed at a new Metro stays registered as a debug target on the Metro it ` +
 	`came from (a lane restarts its app on its first dev-client launch by itself). To recover a Simulator this exact session ` +
@@ -600,10 +601,34 @@ func Tools() []Tool {
 	return tools
 }
 
+type requestMeta struct {
+	ThreadID json.RawMessage `json:"threadId"`
+}
+
+// Codex sends _meta.threadId outside the tool's arguments. Resolve it per
+// request: simultaneous calls can belong to different chats, and an inherited
+// thread ID can be the parent's. Other clients own their metadata namespace.
+func (server *Server) requestLookup(meta requestMeta) (func(string) string, *rpcError) {
+	server.lock.Lock()
+	clientName := server.clientName
+	server.lock.Unlock()
+	if len(meta.ThreadID) == 0 || !strings.EqualFold(clientName, "codex-mcp-client") {
+		return server.config.Lookup, nil
+	}
+	var threadID string
+	if json.Unmarshal(meta.ThreadID, &threadID) == nil {
+		if lookup := command.CodexThreadLookup(threadID); lookup != nil {
+			return lookup, nil
+		}
+	}
+	return nil, &rpcError{Code: codeInvalidParams, Message: "invalid Codex _meta.threadId"}
+}
+
 func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rpcError) {
 	var call struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
+		Meta      requestMeta    `json:"_meta"`
 	}
 	if err := json.Unmarshal(params, &call); err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: "tools/call needs name and arguments"}
@@ -615,13 +640,17 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 	if call.Arguments == nil {
 		call.Arguments = map[string]any{}
 	}
-	parsed, err := command.Build(kind, call.Arguments, server.config.Lookup)
+	lookup, rpcErr := server.requestLookup(call.Meta)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	parsed, err := command.Build(kind, call.Arguments, lookup)
 	if err != nil {
 		// Argument problems are reported as a tool error, not a protocol error,
 		// so the model sees the message and can correct the call.
 		return toolError("invalid_arguments", err.Error(), false, fmt.Sprintf("Check the %s tool's input schema.", kind)), nil
 	}
-	response, err := server.send(ctx, parsed)
+	response, err := server.send(ctx, parsed, lookup)
 	if err != nil {
 		return toolError(classifyTransportError(err)), nil
 	}
@@ -632,13 +661,13 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 	return server.toolSuccess(kind, response.Result), nil
 }
 
-func (server *Server) send(ctx context.Context, parsed command.Parsed) (protocol.Response, error) {
+func (server *Server) send(ctx context.Context, parsed command.Parsed, lookup func(string) string) (protocol.Response, error) {
 	requestID, err := protocol.NewRequestID("mcp-")
 	if err != nil {
 		return protocol.Response{}, err
 	}
 	request := protocol.Request{Protocol: protocol.Name, ID: requestID, Command: parsed.Command}
-	if agent := server.agent(); agent != nil {
+	if agent := server.agent(lookup); agent != nil {
 		request.Agent = agent
 	}
 	if _, err := protocol.EncodeRequest(request); err != nil {
@@ -650,8 +679,8 @@ func (server *Server) send(ctx context.Context, parsed command.Parsed) (protocol
 // agent attributes requests to the coding-agent session that spawned this
 // server. The session variables win; failing those, the MCP client's name
 // identifies at least which agent product is calling.
-func (server *Server) agent() map[string]any {
-	if agent := command.AgentFromEnvironment(server.config.Lookup); agent != nil {
+func (server *Server) agent(lookup func(string) string) map[string]any {
+	if agent := command.AgentFromEnvironment(lookup); agent != nil {
 		return agent
 	}
 	server.lock.Lock()

@@ -1235,6 +1235,73 @@ export class SimulatorService {
 		this.#appsByDevice.set(udid, await this.#provider.listApps(udid, signal));
 	}
 
+	async #bootDevice(
+		device: SimulatorDevice,
+		context: SimulatorActionContext,
+		signal: AbortSignal,
+		onWarning: (warning: string) => void
+	): Promise<void> {
+		const { udid } = device;
+		if (device.state !== 'booted' && device.state !== 'booting') {
+			context.assertLifecycleOwnership?.();
+			try {
+				await this.#run(['boot', udid], signal, { timeoutMs: 120_000 });
+			} catch (error) {
+				if (
+					signal.aborted ||
+					!(error instanceof SimulatorCommandError) ||
+					(error.kind !== 'failed' && error.kind !== 'timeout')
+				)
+					throw error;
+				// Another viewer can win the race to boot this device, and a
+				// timed-out simctl can leave CoreSimulator finishing the boot.
+				await this.#refreshInventory(signal);
+				const current = this.#requireDevice(udid);
+				if (current.state !== 'booting' && current.state !== 'booted') {
+					if (error.kind === 'timeout') {
+						throw new Error(
+							`simctl boot timed out. The Simulator is ${current.state}.`
+						);
+					}
+					throw error;
+				}
+			}
+		}
+		context.assertLifecycleOwnership?.();
+		try {
+			// Never pass -b here: it can issue a second boot if another viewer
+			// or the operator has since shut the device down.
+			await this.#run(['bootstatus', udid], signal, { timeoutMs: 180_000 });
+		} catch (error) {
+			if (error instanceof SimulatorCommandError && error.kind === 'timeout') {
+				throw new Error(
+					'simctl bootstatus timed out. Check the device state before retrying. The Simulator may still be booting.'
+				);
+			}
+			throw error;
+		}
+		context.assertLifecycleOwnership?.();
+		try {
+			await this.#provider.openSimulator(udid, signal);
+		} catch (error) {
+			if (
+				signal.aborted ||
+				!(error instanceof SimulatorCommandError) ||
+				(error.kind !== 'failed' && error.kind !== 'timeout')
+			)
+				throw error;
+			// The device is ready even when Simulator.app or DeviceHub cannot
+			// show its window. An embedded viewer can still attach by UDID.
+			onWarning(
+				`Simulator booted, but its window could not open (${errorText(error)}). Select this device in your simulator viewer.`.slice(
+					0,
+					MAX_JOB_ERROR_LENGTH
+				)
+			);
+		}
+		await this.#refreshInventory(signal);
+	}
+
 	async #execute(
 		action: SimulatorAction,
 		context: SimulatorActionContext,
@@ -1281,15 +1348,7 @@ export class SimulatorService {
 						'Simulator created, but Xcode did not return a valid device ID. Refresh the list to open it.'
 					);
 				const device = this.#requireDevice(created.data);
-				if (device.state !== 'booted')
-					await this.#run(['boot', device.udid], signal, {
-						timeoutMs: 120_000,
-					});
-				await this.#run(['bootstatus', device.udid, '-b'], signal, {
-					timeoutMs: 180_000,
-				});
-				await this.#provider.openSimulator(device.udid, signal);
-				await this.#refreshInventory(signal);
+				await this.#bootDevice(device, context, signal, onWarning);
 				await this.#refreshApps(device.udid, signal);
 			}
 			return undefined;
@@ -1351,23 +1410,7 @@ export class SimulatorService {
 		await this.#refreshInventory(signal);
 		const device = this.#requireDevice(action.udid);
 		if (action.kind === 'device.boot') {
-			// A prior boot request may still be running after its simctl caller timed out.
-			const bootInProgress = device.state === 'booting';
-			if (!bootInProgress && device.state !== 'booted') {
-				context.assertLifecycleOwnership?.();
-				await this.#run(['boot', action.udid], signal, { timeoutMs: 120_000 });
-			}
-			context.assertLifecycleOwnership?.();
-			await this.#run(
-				bootInProgress
-					? ['bootstatus', action.udid]
-					: ['bootstatus', action.udid, '-b'],
-				signal,
-				{ timeoutMs: 180_000 }
-			);
-			context.assertLifecycleOwnership?.();
-			await this.#provider.openSimulator(action.udid, signal);
-			await this.#refreshInventory(signal);
+			await this.#bootDevice(device, context, signal, onWarning);
 			return undefined;
 		}
 		if (action.kind === 'device.shutdown') {
@@ -1512,6 +1555,7 @@ export class SimulatorService {
 		}
 		if (action.kind === 'app.install') {
 			const appPath = await validatedSelectedPath(context.selectedPath, 'app');
+			context.assertLifecycleOwnership?.();
 			await this.#run(['install', action.udid, appPath], signal, {
 				timeoutMs: 120_000,
 			});
@@ -1569,6 +1613,7 @@ export class SimulatorService {
 			return undefined;
 		}
 		if (action.kind === 'app.terminate') {
+			context.assertLifecycleOwnership?.();
 			try {
 				await this.#run(
 					['terminate', action.udid, action.bundleIdentifier],
@@ -1638,6 +1683,7 @@ export class SimulatorService {
 			return undefined;
 		}
 		if (action.kind === 'url.open') {
+			context.assertLifecycleOwnership?.();
 			if (action.bundleIdentifier) {
 				const warning = await this.#approveUrlScheme(
 					action.udid,
@@ -1646,6 +1692,7 @@ export class SimulatorService {
 					signal
 				);
 				if (warning) onWarning(warning);
+				context.assertLifecycleOwnership?.();
 			}
 			await this.#run(['openurl', action.udid, action.url], signal);
 			return undefined;

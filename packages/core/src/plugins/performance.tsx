@@ -146,7 +146,7 @@ function defaultScheduler(): PerformanceScheduler {
 
 function defaultAppStateSource(): PerformanceAppStateSource {
 	return {
-		getCurrentState: () => AppState.currentState,
+		getCurrentState: () => AppState.currentState ?? 'unknown',
 		subscribe: (listener) => {
 			const subscription = AppState.addEventListener('change', listener);
 			return () => subscription.remove();

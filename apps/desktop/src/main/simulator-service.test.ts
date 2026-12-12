@@ -287,7 +287,7 @@ describe('simulator service', () => {
 			expect(job.deviceUdid).toBe(UDID);
 			expect(provider.commands.map((command) => command.args)).toEqual([
 				['boot', UDID],
-				['bootstatus', UDID, '-b'],
+				['bootstatus', UDID],
 			]);
 			expect(provider.opened).toEqual([UDID]);
 			expect(service.getState().devices[0]?.state).toBe('booted');
@@ -460,7 +460,7 @@ describe('simulator service', () => {
 		expect(receipt.accepted).toBe(true);
 		await waitForJob(service, receipt.jobId ?? '');
 		expect(provider.commands[0]?.args).toEqual(['boot', UDID]);
-		expect(provider.commands[1]?.args).toEqual(['bootstatus', UDID, '-b']);
+		expect(provider.commands[1]?.args).toEqual(['bootstatus', UDID]);
 		expect(provider.opened).toEqual([UDID]);
 
 		const unknown = service.runAction(
@@ -473,6 +473,75 @@ describe('simulator service', () => {
 		await waitForJob(service, unknown.jobId ?? '', 'failed');
 		expect(provider.commands).toHaveLength(2);
 		await service.stop();
+	});
+
+	it.each([
+		['timeout', 'booting'],
+		['failed', 'booted'],
+	] as const)(
+		'follows a %s boot passively when a fresh inventory confirms the device is %s',
+		async (kind, state) => {
+			const provider = new FakeProvider();
+			provider.deviceState = 'shutdown';
+			const { service } = await createService(provider);
+			provider.runSimctl.mockImplementationOnce(async () => {
+				provider.deviceState = state;
+				throw new SimulatorCommandError('xcrun failed', { kind });
+			});
+			try {
+				const receipt = service.runAction(
+					parsedAction({ actionId: 'race', kind: 'device.boot', udid: UDID })
+				);
+				await waitForJob(service, receipt.jobId ?? '');
+				expect(provider.runSimctl.mock.calls.map(([args]) => args)).toEqual([
+					['boot', UDID],
+					['bootstatus', UDID],
+				]);
+				expect(provider.opened).toEqual([UDID]);
+			} finally {
+				await service.stop();
+			}
+		}
+	);
+
+	it('reports the failed boot stage when the Simulator remains shut down', async () => {
+		const provider = new FakeProvider();
+		provider.deviceState = 'shutdown';
+		const { service } = await createService(provider);
+		provider.runSimctl.mockRejectedValueOnce(
+			new SimulatorCommandError('xcrun timed out.', { kind: 'timeout' })
+		);
+		try {
+			const receipt = service.runAction(
+				parsedAction({ actionId: 'timeout', kind: 'device.boot', udid: UDID })
+			);
+			const job = await waitForJob(service, receipt.jobId ?? '', 'failed');
+			expect(job.message).toContain('simctl boot timed out');
+			expect(provider.runSimctl).toHaveBeenCalledOnce();
+			expect(provider.opened).toEqual([]);
+		} finally {
+			await service.stop();
+		}
+	});
+
+	it('keeps a booted Simulator usable when its standalone viewer fails to open', async () => {
+		const provider = new FakeProvider();
+		const { service } = await createService(provider);
+		provider.openSimulator.mockRejectedValueOnce(
+			new SimulatorCommandError('open failed', { kind: 'failed' })
+		);
+		try {
+			const receipt = service.runAction(
+				parsedAction({ actionId: 'viewer', kind: 'device.boot', udid: UDID })
+			);
+			const job = await waitForJob(service, receipt.jobId ?? '');
+			expect(job.warnings).toEqual([expect.stringContaining('window')]);
+			expect(provider.commands.map(({ args }) => args)).toEqual([
+				['bootstatus', UDID],
+			]);
+		} finally {
+			await service.stop();
+		}
 	});
 
 	it.each([true, false])(
@@ -1023,6 +1092,66 @@ describe('simulator service', () => {
 			'spawn',
 		]);
 		await service.stop();
+	});
+
+	it.each(['app.terminate', 'app.install', 'url.open'] as const)(
+		'revalidates device ownership before a queued %s changes the Simulator',
+		async (kind) => {
+			const provider = new FakeProvider();
+			const { service } = await createService(provider);
+			const root = await mkdtemp(path.join(tmpdir(), 'rndt-action-'));
+			temporaryDirectories.push(root);
+			const selectedPath = path.join(root, 'ExampleApp.app');
+			await mkdir(selectedPath);
+			try {
+				const action = parsedAction({
+					actionId: 'queued-app-change',
+					kind,
+					udid: UDID,
+					...(kind === 'app.install'
+						? {}
+						: { bundleIdentifier: 'com.example.app' }),
+					...(kind === 'url.open' ? { url: 'exampleapp://home' } : {}),
+				});
+				const receipt = service.runAction(action, {
+					selectedPath,
+					assertLifecycleOwnership: () => {
+						throw new Error('The lane stopped.');
+					},
+				});
+				const failed = await waitForJob(service, receipt.jobId ?? '', 'failed');
+				expect(failed.message).toBe('The lane stopped.');
+				expect(provider.commands).toEqual([]);
+			} finally {
+				await service.stop();
+			}
+		}
+	);
+
+	it('checks again between URL approval and opening the app', async () => {
+		const provider = new FakeProvider();
+		const { service } = await createService(provider);
+		try {
+			const receipt = service.runAction(
+				parsedAction({
+					kind: 'url.open',
+					actionId: 'late-url',
+					udid: UDID,
+					url: 'exampleapp://home',
+					bundleIdentifier: 'com.example.app',
+				}),
+				{
+					assertLifecycleOwnership: () => {
+						if (provider.commands.length) throw new Error('The lane stopped.');
+					},
+				}
+			);
+			const failed = await waitForJob(service, receipt.jobId ?? '', 'failed');
+			expect(failed.message).toBe('The lane stopped.');
+			expect(provider.commands.map(({ args }) => args[0])).toEqual(['spawn']);
+		} finally {
+			await service.stop();
+		}
 	});
 
 	it('counts terminating an app that is not running as done, and fails on anything else', async () => {

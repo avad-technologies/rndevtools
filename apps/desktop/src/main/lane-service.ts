@@ -77,6 +77,7 @@ import type {
 	SimulatorMutationCoordinatorPort,
 	SimulatorMutationLease,
 } from './simulator-mutation-coordinator';
+import type { SimulatorActionContext } from './simulator-service';
 import { boundText } from './supabase/cli-redact';
 import {
 	LANE_BACKEND_DEFAULT_WAIT_MS,
@@ -133,7 +134,10 @@ const MAX_BACKEND_REASON_LENGTH = 1_024;
 export type LaneSimulatorPort = {
 	getState: () => SimulatorState;
 	refresh: () => Promise<SimulatorState>;
-	runAction: (action: SimulatorAction) => SimulatorActionReceipt;
+	runAction: (
+		action: SimulatorAction,
+		context?: Pick<SimulatorActionContext, 'assertLifecycleOwnership'>
+	) => SimulatorActionReceipt;
 	cancelJob: (jobId: string) => boolean;
 	subscribe: (listener: (state: SimulatorState) => void) => () => void;
 };
@@ -1373,7 +1377,8 @@ export class LaneService {
 						kind: 'device.boot',
 						udid: device.udid,
 					},
-					signal
+					signal,
+					warnings
 				);
 			}
 
@@ -1447,6 +1452,19 @@ export class LaneService {
 		}
 		// The stored lane holds the app, the device, and the port from here.
 		this.#reservations.delete(reservation);
+		// An explicit retry can bypass a pending request. Retire its card even
+		// if launch fails, since cloning for this app would now orphan a device.
+		for (const request of this.#deviceRequests.values()) {
+			if (
+				request.status === 'pending' &&
+				laneAppDirectory(request) === candidateApp
+			) {
+				this.#updateDeviceRequest(request, {
+					status: 'dismissed',
+					message: `Lane ${lane.id} was created separately. Check its status before launching.`,
+				});
+			}
+		}
 		this.#touch();
 		// The repository may be new to the store; make its worktrees visible
 		// without waiting for the next explicit refresh.
@@ -1569,9 +1587,9 @@ export class LaneService {
 	/**
 	 * The free Simulator a lane gets when the agent named none: nobody's lane,
 	 * no other start's reservation, nobody's live claim, available in the
-	 * inventory. iPhones first (the dev client is a phone app), booted before
-	 * shut down so the lane starts fast, then the newest runtime, then by name
-	 * so the choice is stable.
+	 * inventory. Another app's embedded viewer can own a booted or booting
+	 * device without an RN Devtools hold. Only an explicit UDID or an existing
+	 * lane can select one. Prefer iPhones, then the newest runtime and name.
 	 */
 	#pickFreeDevice(
 		devices: readonly SimulatorDevice[],
@@ -1581,7 +1599,9 @@ export class LaneService {
 		const holds = this.#holds?.() ?? new Map<string, DeviceHold>();
 		const candidates = devices.filter(
 			(device) =>
-				device.isAvailable && !laneUdids.has(device.udid.toUpperCase())
+				device.isAvailable &&
+				device.state === 'shutdown' &&
+				!laneUdids.has(device.udid.toUpperCase())
 		);
 		const free = new Set(
 			freeDevices(
@@ -1595,7 +1615,6 @@ export class LaneService {
 			.sort(
 				(left, right) =>
 					Number(isPhone(right)) - Number(isPhone(left)) ||
-					Number(right.state === 'booted') - Number(left.state === 'booted') ||
 					runtimeVersion(right) - runtimeVersion(left) ||
 					left.name.localeCompare(right.name)
 			)[0]?.udid;
@@ -1614,10 +1633,15 @@ export class LaneService {
 		const holds = this.#holds?.();
 		let byLanes = 0;
 		let bySessions = 0;
+		let running = 0;
 		for (const device of available) {
 			const udid = device.udid.toUpperCase();
 			if (laneUdids.has(udid)) byLanes += 1;
 			else if (holds?.get(udid)) bySessions += 1;
+			else if (device.state !== 'shutdown') running += 1;
+		}
+		if (running) {
+			return `No free shut-down Simulator. ${running} may be in use outside RN Devtools. To share an intended device, select it in Lanes or pass its exact --udid. The first launch can restart the app.`;
 		}
 		return `All ${available.length} available Simulators are in use: ${byLanes} by lanes, ${bySessions} claimed by other sessions.`;
 	}
@@ -1978,6 +2002,23 @@ export class LaneService {
 		}
 	}
 
+	/** Never terminate or re-open a previous app after a worktree changes variant. */
+	async #checkStoredIdentity(lane: Lane): Promise<void> {
+		const identity = await this.#worktrees.readExpoIdentity(
+			laneAppDirectory(lane)
+		);
+		if (
+			(lane.bundleIdentifier &&
+				identity.bundleIdentifier !== lane.bundleIdentifier) ||
+			(lane.scheme &&
+				identity.scheme?.toLowerCase() !== lane.scheme.toLowerCase())
+		) {
+			throw new Error(
+				`The worktree's iOS identity changed since lane ${lane.id} started. Check .rndevtools.json and the Expo build settings. To use the new identity, stop your lane with \`rndevtools lane --operation down --lane-id ${lane.id}\` and run \`${laneUpCommand(lane)} --udid ${lane.simulatorUdid}\`.`
+			);
+		}
+	}
+
 	async #resumeLaneNow(
 		existing: Lane,
 		input: Extract<LaneOperation, { kind: 'lane.start' }>,
@@ -1989,6 +2030,9 @@ export class LaneService {
 	): Promise<Lane> {
 		reservation.simulatorUdid = existing.simulatorUdid;
 		reservation.worktreePath = existing.worktreePath;
+		await this.#checkStoredIdentity(existing);
+		this.#assertOperationActive(signal);
+		this.#requireLane(existing.id);
 		let lane = existing;
 		// Retrying an existing lane must validate and honor --slim too.
 		const slimRequest = input.slimProfileId
@@ -2017,6 +2061,9 @@ export class LaneService {
 				worktreePath: laneAppDirectory(lane),
 				...(environment.metroEnv ? { metroEnv: environment.metroEnv } : {}),
 			});
+			// A separate simulator tool can have taken a dead Metro's port
+			// without a lane reservation. Catch that before boot or backend work.
+			await this.#checkMetroPort(lane);
 			this.#assertOperationActive(signal);
 			this.#requireLane(lane.id);
 		}
@@ -2035,7 +2082,8 @@ export class LaneService {
 					kind: 'device.boot',
 					udid: lane.simulatorUdid,
 				},
-				signal
+				signal,
+				warnings
 			);
 		}
 		if (slimRequest) {
@@ -2187,6 +2235,12 @@ export class LaneService {
 		signal: AbortSignal
 	): Promise<number> {
 		this.#assertOperationActive(signal);
+		// The in-memory reservation cannot prevent an external listener from
+		// taking the port during a boot, a slim or backend startup.
+		const stored = this.#store.get(lane.id);
+		await this.#checkMetroPort(lane);
+		this.#assertOperationActive(signal);
+		if (stored) this.#requireLane(lane.id);
 		const pid = await this.#metro.start({
 			worktreePath: laneAppDirectory(lane),
 			port: lane.port,
@@ -2216,6 +2270,16 @@ export class LaneService {
 		this.#verifiedMetros.set(lane.id, pid);
 		this.#metroIdentityErrors.delete(lane.id);
 		return pid;
+	}
+
+	async #checkMetroPort(lane: Lane): Promise<void> {
+		if (await this.#metro.isPortFree(lane.port)) return;
+		const retry = this.#store.get(lane.id)
+			? `To lease another port, stop lane ${lane.id} and start it again.`
+			: 'Retry the up operation without a preferred port.';
+		throw new Error(
+			`Metro port ${lane.port} is already in use by another process. Leave that process running. ${retry}`
+		);
 	}
 
 	#assertOperationActive(signal: AbortSignal): void {
@@ -2297,7 +2361,7 @@ export class LaneService {
 				metro === 'gone'
 					? `Metro isn't running for lane ${laneId}. Run \`${laneUpCommand(current ?? lane)}\` to start it again.`
 					: metro === 'exited'
-						? `Metro for ${lane.branch} exited before it became ready. Read the lane's log for the bundler error.`
+						? `Metro for ${lane.branch} exited before it became ready. Check the lane's log. Expo starts directly without your package script or automatic dotenv loading. Declare required settings in .rndevtools.json under lane.envNames and supply them in this app’s .env.local.`
 						: `Metro on port ${lane.port} did not become ready within ${LANE_METRO_HEALTH_TIMEOUT_MS / 1_000}s. Read the lane's log for the bundler error.`
 			);
 		}
@@ -2319,6 +2383,8 @@ export class LaneService {
 		// one with no URL. Any other URL is a deep link.
 		const devClient =
 			url === undefined || opensLaneDevClient(target, lane.port);
+		await this.#checkStoredIdentity(lane);
+		this.#assertLaunchTarget(lane, signal);
 		// Opening a scheme the Simulator has no app for fails with an opaque
 		// FBSOpenApplicationServiceErrorDomain error; check first and say what to
 		// build. The check only runs when the worktree told us its bundle id.
@@ -2366,7 +2432,9 @@ export class LaneService {
 							url: target,
 							...ownApp,
 						},
-						signal
+						signal,
+						undefined,
+						lane
 					);
 					for (const warning of opened.warnings ?? []) {
 						openWarnings.add(warning);
@@ -2492,7 +2560,9 @@ export class LaneService {
 					udid: lane.simulatorUdid,
 					bundleIdentifier,
 				},
-				signal
+				signal,
+				undefined,
+				lane
 			);
 		} catch (error) {
 			if (signal.aborted) throw error;
@@ -3025,7 +3095,14 @@ export class LaneService {
 				this.#verifiedMetros.get(lane.id) === lane.metroPid &&
 				(await this.#metro.isHealthy(lane.port, lane.metroPid))
 			) {
-				this.#assertLaunchTarget(lane, signal);
+				// Publish the verified packager independently of the app. A missing
+				// dev client must not leave native planning waiting on a healthy Metro.
+				const current = this.#assertLaunchTarget(lane, signal);
+				if (current.metro !== 'ready') {
+					await this.#store.upsert({ ...current, metro: 'ready' });
+					this.#touch();
+					this.#assertLaunchTarget(lane, signal);
+				}
 				return 'ready';
 			}
 			if (
@@ -3891,9 +3968,23 @@ export class LaneService {
 
 	async #runSimulatorAction(
 		action: SimulatorAction,
-		signal: AbortSignal
+		signal: AbortSignal,
+		warnings?: string[],
+		launchTarget?: Lane
 	): Promise<SimulatorJob> {
-		const receipt = this.#simulator.runAction(action);
+		// A stop or a Metro replacement may win while the action waits in
+		// the Simulator queue. Check the lease again at the actual mutation.
+		const receipt = this.#simulator.runAction(
+			action,
+			launchTarget
+				? {
+						assertLifecycleOwnership: () => {
+							const current = this.#assertLaunchTarget(launchTarget, signal);
+							this.#assertRequiredBackendReady(current);
+						},
+					}
+				: undefined
+		);
 		if (!receipt.accepted || !receipt.jobId) {
 			throw new Error(receipt.error ?? 'The Simulator action was rejected.');
 		}
@@ -3901,6 +3992,7 @@ export class LaneService {
 			cancel: true,
 			abortError: () => new Error(OPERATION_CANCELLED),
 		});
+		for (const warning of job.warnings ?? []) warn(warnings, warning);
 		if (job.status !== 'complete') throw new SimulatorJobError(job);
 		return job;
 	}
@@ -3954,7 +4046,7 @@ export class LaneService {
 			? ''
 			: ` --url ${shellWord(laneDevClientLaunchUrl('<scheme>', lane.port))}`;
 		throw new Error(
-			`${lane.bundleIdentifier} is not installed on this Simulator, so there is no dev client to open. Call \`rndevtools native --operation plan --worktree ${shellWord(laneAppDirectory(lane))} --udid ${lane.simulatorUdid}\` first. If it requires a build, run \`npx expo run:ios --device ${lane.simulatorUdid} --no-bundler\` from the worktree, then \`rndevtools lane --operation launch --lane-id ${lane.id}${url} --restart\`${url ? ', with <scheme> the URL scheme the app registers' : ''}: the build opens the app against port 8081, and the restart reopens it with this lane's Metro. Metro on port ${lane.port} is still running.`
+			`${lane.bundleIdentifier} is not installed on this Simulator, so there is no dev client to open. Call \`rndevtools native --operation plan --worktree ${shellWord(laneAppDirectory(lane))} --udid ${lane.simulatorUdid}\` first. Check the development identity in .rndevtools.json. Use a matching cached install when available. Follow the project's build policy if the plan confirms a miss. After installation run \`rndevtools lane --operation launch --lane-id ${lane.id}${url} --restart\`${url ? ', with <scheme> the URL scheme the app registers' : ''}. Metro on port ${lane.port} is still running.`
 		);
 	}
 

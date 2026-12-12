@@ -291,7 +291,7 @@ export const laneOperationSchema = z.discriminatedUnion('kind', [
 		worktreePath: absolutePathSchema,
 		/**
 		 * The Simulator to run on. When omitted the desktop picks a free iPhone
-		 * (nobody's lane, nobody's claim), booted ones first. When none is free
+		 * that is shut down, with no lane or claim. When none is free
 		 * the start is parked as a device request for the user to settle.
 		 */
 		simulatorUdid: laneUdidSchema.optional(),

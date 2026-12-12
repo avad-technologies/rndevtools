@@ -117,7 +117,7 @@ export function StoragePanel() {
 			{
 				id: 'key',
 				header: 'Key',
-				minWidth: 340,
+				minWidth: 148,
 				isRowHeader: true,
 				cell: (entry) => (
 					<div className="min-w-0 py-0.5">
@@ -133,10 +133,10 @@ export function StoragePanel() {
 			{
 				id: 'value',
 				header: 'Value',
-				minWidth: 280,
+				minWidth: 146,
 				cell: (entry) =>
 					entry.sensitive ? (
-						<span className="flex items-center gap-1.5 text-xs text-(--text-3)">
+						<span className="flex items-center gap-1.5 text-xs leading-4 text-(--text-3)">
 							<EyeOff className="h-3.5 w-3.5" /> Value intentionally hidden
 						</span>
 					) : (

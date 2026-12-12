@@ -78,6 +78,7 @@ import {
 	laneVerb,
 	shellWord,
 } from './lane-agent-text';
+import { worktreeConfigSchema } from './lane-worktree';
 import { NativeHostResponseError } from './native-host-client';
 import type { NativePlanResult } from './native-plan';
 import { sanitizeDialogText } from './security';
@@ -179,7 +180,8 @@ type SimulatorPort = {
 /** Delivers native HID input to a Simulator; see `native-host-client.ts`. */
 type SimulatorInputPort = (
 	input: SimulatorInput,
-	signal?: AbortSignal
+	signal: AbortSignal,
+	assertAccess: () => void
 ) => Promise<SimulatorInputResult>;
 
 /** Fingerprints a worktree; see `native-plan.ts`. Absent in tests that skip it. */
@@ -213,6 +215,7 @@ type AgentPort = {
 	getState: () => AgentState;
 	refresh: () => Promise<AgentState>;
 	runOperation: (operation: AgentOperation) => Promise<AgentState>;
+	noteSessionActivity?: (agent: SessionIdentity) => void;
 	touch: (
 		agent: { kind: AgentKind; sessionId: string },
 		simulatorUdid: string
@@ -1213,13 +1216,22 @@ function laneForTarget(
 	state: LaneState,
 	target: { laneId?: string | undefined; worktreePath?: string | undefined }
 ) {
-	const lane = target.laneId
-		? state.lanes.find((candidate) => candidate.id === target.laneId)
-		: state.lanes.find(
-				(candidate) =>
-					laneAppDirectory(candidate) === target.worktreePath ||
-					candidate.worktreePath === target.worktreePath
-			);
+	const directory = target.worktreePath && posix.resolve(target.worktreePath);
+	const matches = state.lanes.filter((candidate) =>
+		target.laneId
+			? candidate.id === target.laneId
+			: laneAppDirectory(candidate) === directory ||
+				candidate.worktreePath === directory
+	);
+	if (matches.length > 1) {
+		throw new AgentCliError({
+			code: 'ambiguous_target',
+			message: 'This checkout has multiple app lanes.',
+			recovery:
+				'Run `rndevtools lane --operation ls` and retry with the exact --lane-id.',
+		});
+	}
+	const lane = matches[0];
 	if (!lane) {
 		throw new AgentCliError({
 			code: 'lane_not_found',
@@ -1231,6 +1243,49 @@ function laneForTarget(
 		});
 	}
 	return lane;
+}
+
+/** A viewer needs the actual device, not a second launch or a new lease. */
+function laneStatus(
+	lane: Lane,
+	inventory: SimulatorState,
+	desktop: DesktopState
+) {
+	const udid = lane.simulatorUdid.toUpperCase();
+	const device = inventory.devices.find(
+		(item) => item.udid.toUpperCase() === udid
+	);
+	// An accepted URL and a healthy packager say nothing about the app's
+	// connection. Never infer it from a device name, a simulated session,
+	// another app on this phone, or just the last session to connect.
+	const matches = desktop.devices.filter(
+		(session) =>
+			device?.state === 'booted' &&
+			session.status === 'online' &&
+			session.info.simulatorUdid?.toUpperCase() === udid &&
+			lane.bundleIdentifier !== undefined &&
+			session.info.bundleIdentifier === lane.bundleIdentifier
+	);
+	const [match] = matches;
+	return {
+		laneId: lane.id,
+		appDirectory: laneAppDirectory(lane),
+		simulatorUdid: udid,
+		simulatorState: device?.state ?? 'unknown',
+		metro: lane.metro,
+		port: lane.port,
+		...(lane.bundleIdentifier
+			? { bundleIdentifier: lane.bundleIdentifier }
+			: {}),
+		...(lane.lastLaunchedAt ? { lastLaunchedAt: lane.lastLaunchedAt } : {}),
+		...(match && matches.length === 1
+			? { appConnection: 'connected', deviceId: match.info.id }
+			: { appConnection: matches.length > 1 ? 'ambiguous' : 'unconfirmed' }),
+		next:
+			device?.state !== 'booted'
+				? 'Check the device in RN Devtools. Only its owner should boot it.'
+				: 'Select this exact simulatorUdid in the embedded viewer. Keep Metro and lifecycle in RN Devtools. Use doctor to inspect app sessions or capture to verify the screen.',
+	};
 }
 
 /**
@@ -1668,6 +1723,11 @@ export function createAgentCommandRouter(
 ): AgentCliHandler {
 	const route = createRoutes(dependencies);
 	return async (command, context) => {
+		// Even a read proves the caller is here. Record it before a command
+		// such as agents refreshes discovery and expires abandoned claims.
+		if (context.agent && command.kind !== 'release') {
+			dependencies.agents?.noteSessionActivity?.(context.agent);
+		}
 		const result = await route(command, context);
 		if (context.agent && dependencies.agents) {
 			for (const udid of touchedSimulators(
@@ -1745,11 +1805,14 @@ function createRoutes({
 						recovery: `Boot it with \`rndevtools simulator --operation boot --udid ${target.udid}\` when this session holds it (its lane's or its claim's), or start a lane on it with \`rndevtools lane --operation up --worktree <app directory> --udid ${target.udid}\`, then retry.`,
 					});
 				}
-				assertDeviceAccess(agents, target.udid, context.agent);
+				const assertAccess = () =>
+					assertDeviceAccess(agents, target.udid, context.agent);
+				assertAccess();
 				try {
 					return await simulatorInput(
 						{ ...command.input, udid: target.udid },
-						context.signal
+						context.signal,
+						assertAccess
 					);
 				} catch (error) {
 					if (error instanceof AgentCliError) throw error;
@@ -1823,37 +1886,39 @@ function createRoutes({
 						command.sessionCwd
 					);
 				}
-				const target = simulatorByUdid(
-					await simulator.refresh(),
-					command.udid ?? required('release requires udid or all.')
-				);
+				// Release only touches this session's stored claim. An external
+				// viewer may already have removed the device from CoreSimulator.
+				const requested =
+					command.udid ?? required('release requires udid or all.');
+				const udid =
+					command.kind === 'claim'
+						? simulatorByUdid(await simulator.refresh(), requested).udid
+						: requested.toUpperCase();
 				// A claim is a hold, so a device someone else holds is refused.
 				// Nothing is awaited between this check and the claim, so two
 				// sessions racing for a free device cannot both get it.
 				if (command.kind === 'claim') {
-					assertDeviceAccess(agents, target.udid, context.agent);
+					assertDeviceAccess(agents, udid, context.agent);
 				}
 				const state = await agents.runOperation(
 					command.kind === 'claim'
 						? {
 								kind: 'agent.claim',
-								simulatorUdid: target.udid,
+								simulatorUdid: udid,
 								agent: context.agent,
 								...(command.note ? { note: command.note } : {}),
 							}
 						: {
 								kind: 'agent.release',
-								simulatorUdid: target.udid,
+								simulatorUdid: udid,
 								agent: context.agent,
 							}
 				);
 				return {
-					udid: target.udid,
+					udid,
 					you: context.agent,
-					agents: state.byDevice[target.udid] ?? [],
-					claims: state.claims.filter(
-						(claim) => claim.simulatorUdid === target.udid
-					),
+					agents: state.byDevice[udid] ?? [],
+					claims: state.claims.filter((claim) => claim.simulatorUdid === udid),
 				};
 			}
 			case 'native': {
@@ -1953,23 +2018,71 @@ function createRoutes({
 							: 'Call lane with operation up, this worktree, and launch=false to reserve its Simulator and Metro port, then call native with operation plan again.',
 					};
 				};
+				const active = lanes
+					?.getState()
+					.lanes.find(
+						(lane) =>
+							laneAppDirectory(lane) === plan.projectRoot &&
+							(!target || lane.simulatorUdid === target.udid)
+					);
+				const wrongTarget =
+					plan.laneIdentityMismatch ||
+					(active?.bundleIdentifier &&
+						plan.bundleIdentifier &&
+						active.bundleIdentifier !== plan.bundleIdentifier);
+				const problem = wrongTarget
+					? {
+							code: 'lane_identity_mismatch',
+							message:
+								'The lane targets a different iOS bundle than the one reported by Expo.',
+							recovery:
+								'Check the development variant in this app’s ignored .env.local. In .rndevtools.json next to app.json, list its required settings under lane.envNames and set lane.ios to the development scheme and bundleIdentifier from the plan. Recreate only your own lane and retry the plan.',
+						}
+					: plan.cache === 'unknown'
+						? {
+								code: 'cache_unknown',
+								message:
+									'RN Devtools could not verify a local cached binary for this provider and fingerprint.',
+								recovery:
+									'Check the project’s build cache settings and artifact before deciding whether a build is needed.',
+							}
+						: undefined;
 				if (command.operation === 'plan') {
+					// Validate the fragment with the actual config parser. Existing
+					// envNames stay local. A plan never writes to the app checkout.
+					// Dynamic-only apps may have no static identity to compare.
+					const suggested = worktreeConfigSchema.safeParse({
+						lane: {
+							ios: {
+								scheme: plan.scheme,
+								bundleIdentifier: plan.bundleIdentifier,
+							},
+						},
+					});
 					let advice: string;
-					if (plan.cache === 'hit') {
+					if (problem) {
+						advice = `${problem.message} ${problem.recovery}`;
+					} else if (plan.cache === 'hit') {
 						advice = target
 							? `install: a cached binary matches this fingerprint; run \`rndevtools native --operation install --worktree ${shellWord(command.worktreePath)} --udid ${target.udid}${configurationFlag}\` to put it on the Simulator without building.`
 							: 'cached: a binary for this fingerprint exists; pass --udid to install it.';
+					} else if (installed) {
+						advice =
+							'This bundle is installed. Reuse it for JavaScript-only changes if its native inputs match. The installed bundle identifier alone cannot verify its fingerprint.';
 					} else {
 						const step = await buildStep();
 						advice =
 							'first' in step
 								? `build: ${step.first}`
 								: plan.cache === 'miss'
-									? `build: no cached binary for this fingerprint; run \`${step.command}\` once (the build cache will store it for every other worktree), ${step.afterward}.`
+									? `build: no cached binary for this fingerprint; run \`${step.command}\` from this app directory, ${step.afterward}.`
 									: `build: this project declares no buildCacheProvider, so every worktree builds; run \`${step.command}\`, ${step.afterward}.`;
 					}
 					return {
 						...plan,
+						...(suggested.success
+							? { suggestedLaneConfig: suggested.data }
+							: {}),
 						...(target ? { simulatorUdid: target.udid } : {}),
 						...(installed !== undefined ? { installed } : {}),
 						recommendation: installedUnknown
@@ -1981,6 +2094,16 @@ function createRoutes({
 				// Installing can replace the dev client a lane runs, so only the
 				// device's holder may.
 				assertDeviceAccess(agents, target.udid, context.agent);
+				if (problem) throw new AgentCliError(problem);
+				if (plan.cache === 'no-provider') {
+					throw new AgentCliError({
+						code: 'no_cache_provider',
+						message:
+							'This project declares no buildCacheProvider for a cached install.',
+						recovery:
+							'Call native with operation plan and the same device to check for an installed client before considering a build.',
+					});
+				}
 				// app.list proves a bundle exists, not its native fingerprint.
 				// An explicit install must refresh an older binary of that bundle.
 				if (plan.cache !== 'hit' || !plan.artifactPath) {
@@ -2005,7 +2128,11 @@ function createRoutes({
 						},
 						context.signal,
 						true,
-						{ selectedPath: plan.artifactPath }
+						{
+							selectedPath: plan.artifactPath,
+							assertLifecycleOwnership: () =>
+								assertDeviceAccess(agents, target.udid, context.agent),
+						}
 					)) as SimulatorJob
 				);
 				return {
@@ -2035,6 +2162,15 @@ function createRoutes({
 					.map(compactConnectedSession);
 				return {
 					broker: brokerSummary,
+					...(lanes
+						? {
+								laneFeatures: {
+									worktreeConfig: true,
+									status: true,
+									autoSelect: 'shutdown',
+								},
+							}
+						: {}),
 					...(setupCheck ? { agentSetup: setupCheck } : {}),
 					connectedDevices: connectedSessions.length,
 					connectedSessions,
@@ -2521,6 +2657,14 @@ function createRoutes({
 				// the very session that started it.
 				const laneAgent = command.agent ?? context.agent;
 				switch (command.operation) {
+					case 'status': {
+						const inventory = await simulator.refresh();
+						return laneStatus(
+							laneForTarget(lanes.getState(), command),
+							inventory,
+							broker.getState()
+						);
+					}
 					case 'ls': {
 						const state = await lanes.refresh();
 						return {

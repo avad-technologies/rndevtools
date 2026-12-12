@@ -106,6 +106,86 @@ describe('persistent failure monitoring', () => {
 		).toBe(0o600);
 		expect((await stat(path.join(root, 'history'))).mode & 0o777).toBe(0o700);
 	});
+	it('folds legacy copies of one crash and keeps its resolution on later scans', async () => {
+		const file = path.join(root, 'reports/SpringBoard.ips');
+		const crash = (at: number) =>
+			JSON.stringify({
+				procName: 'SpringBoard',
+				coalitionName: `com.apple.CoreSimulator.SimDevice.${udid}`,
+				captureTime: new Date(at).toISOString(),
+				exception: { type: 'EXC_CRASH', signal: 'SIGABRT' },
+			});
+		await writeFile(file, crash(now));
+		const service = make();
+		await service.start();
+		const first = (await service.scan()).records[0];
+		await service.stop();
+		const legacy = Array.from({ length: 3 }, (_, index) => ({
+			...first,
+			id: failureId(`report:SpringBoard.ips:${now + index}`),
+			...(index === 1 ? { resolvedAt: now + 50 } : {}),
+		}));
+		await writeFile(
+			path.join(root, 'history/history.json'),
+			JSON.stringify({
+				version: 1,
+				records: legacy,
+				contexts: [],
+			})
+		);
+		const restored = make();
+		await restored.start();
+		expect(restored.getState().records).toHaveLength(1);
+		await utimes(file, new Date(now), new Date(now + 60_000));
+		expect((await restored.scan()).records).toEqual([
+			expect.objectContaining({ at: now, resolvedAt: now + 50 }),
+		]);
+		await writeFile(file, crash(now + 1_000));
+		await utimes(file, new Date(now), new Date(now + 61_000));
+		const records = (await restored.scan()).records;
+		expect(records.map((record) => record.at)).toEqual([now + 1_000, now]);
+		expect(records[0]?.resolvedAt).toBeUndefined();
+	});
+
+	it('removes a retired report’s attribution to a lane started after capture', async () => {
+		await mkdir(path.join(root, 'history'));
+		const capture = Date.parse('2026-01-01T18:00:00.125Z');
+		const context = {
+			id: lane.id,
+			worktreePath: lane.worktreePath,
+			simulatorUdid: udid,
+			port: lane.port,
+			startedAt: capture + 1_000,
+		};
+		await writeFile(
+			path.join(root, 'history/history.json'),
+			JSON.stringify({
+				version: 1,
+				contexts: [context],
+				records: [2_000, 3_000].map((delay) => ({
+					id: failureId(`legacy-${delay}`),
+					at: capture + delay,
+					kind: 'simulator-diagnostic',
+					severity: 'warning',
+					title: 'Simulator resource diagnostic',
+					detail: 'Date/Time: 2026-01-01 10:00:00.125 -0800',
+					source: 'Simulator.diag',
+					laneId: lane.id,
+					project: lane.worktreePath,
+					simulatorUdid: udid,
+					port: lane.port,
+				})),
+			})
+		);
+		const service = make();
+		await service.start();
+		const { records } = service.getState();
+		expect(records).toHaveLength(1);
+		expect(records[0]?.at).toBe(capture);
+		expect(records[0]?.laneId).toBeUndefined();
+		expect(records[0]?.project).toBeUndefined();
+	});
+
 	it('reads only its own history at start, and scans for reports in the background once scanning starts', async () => {
 		await writeFile(
 			path.join(root, 'reports/SpringBoard.ips'),

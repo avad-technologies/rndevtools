@@ -7,15 +7,15 @@ accept arbitrary launchd labels from Electron or the renderer.
 Base source:
 
 - Repository: <https://github.com/MobAI-App/simslim>
-- Release: `v0.14.0`
-- Commit: `7e374b3839d49608a681d1f8b9ca0dd83d35189e`
+- Release: [v0.16.0](https://github.com/MobAI-App/simslim/releases/tag/v0.16.0)
+- Commit: `364ace333750c62980e13365a8abc1c98fd2135b`
 - License: MIT, reproduced in `apps/desktop/THIRD_PARTY_NOTICES.md`
 - Clean-base manifest: `UPSTREAM_SOURCE_SHA256SUMS`
 - Reviewed patch: `RNDEVTOOLS_PATCHSET_rndevtools.1.patch`
 - Final vendored-tree manifest: `VENDORED_SOURCE_SHA256SUMS`
 
-The vendored package contains all 21 non-test root Go files and `LICENSE` from
-that commit. Eighteen Go files and the license remain byte-identical to
+The vendored package contains all 22 non-test root Go files and `LICENSE` from
+that commit. Nineteen Go files and the license remain byte-identical to
 upstream. Patch set `rndevtools.1` changes exactly three files:
 
 - `clone.go` replaces upstream's same-user `ps eww` environment scan with an
@@ -30,7 +30,7 @@ The build-time verifier hard-codes and checks the SHA-256 of the clean-base
 manifest, the deterministic patch artifact, and the final vendored manifest.
 It proves unchanged files still match the pinned base, only the three disclosed
 files differ, every final vendored byte matches the reviewed snapshot, and the
-module graph contains only this helper plus `github.com/mobai-app/simslim v0.14.0`.
+module graph contains only this helper plus `github.com/mobai-app/simslim v0.16.0`.
 Changing source and merely regenerating an editable checksum file therefore
 does not pass the build.
 
@@ -58,17 +58,21 @@ and `com.apple.gamed` (XCUITest launch latency) from slimmable labels to
 restore-only `AlwaysEnabled` services, next to `com.apple.sharingd`, and listed
 `com.apple.navd` under widgets as well as connectivity.
 
-The v0.14.0 update adds five slimmable labels (three device-management jobs,
-App Clips, and accessibility assets): 173 slimmable and 176 managed labels.
-It preserves installed app bundles during disk cleanup and bounds/retries
-launchd reads while a boot session settles. The complete root package also
-includes live service toggles, profile saving, and a kqueue watcher that can
-seed shutdown devices before their first boot. This adapter does not invoke
-those new mutation entry points or the watcher; all changes still use its
-exact-device, checkpointed transition flow. The upstream release commit's
-GitHub signature was verified, the MIT license is unchanged, and the three
-local patches rebased without conflicts. The compatibility matrix remains
-empty until the disposable-Simulator suite is rerun against this base.
+The v0.16.0 release retains the v0.14.0 profile definitions byte for byte,
+including the 173 slimmable and three restore-only labels. During clone
+sanitation, it tolerates CoreSimulator removing the already cleared
+`data/tmp` directory. It still checks the rest of the data tree and enforces
+resolved-path confinement during cleanup. The upstream package now also
+supports per-boot watcher cancellation and shared-cache diagnostics. This
+adapter does not start the watcher or invoke its own cache maintenance.
+Changes still use the exact-device, checkpointed transition flow.
+
+GitHub verified the signature of the release commit. The MIT license is
+unchanged. All three local patches rebased without changes to their logic.
+Checkpoints and acknowledgements remain bound to the exact helper build
+and catalog. Undo a previous build's changes before replacing that build
+if its precise saved state is needed. The compatibility matrix remains
+empty pending the disposable-Simulator suite on this base.
 
 Verification proves exact managed override equality and the absence of
 disabled launchd job registrations through `launchctl print`. Immediately
@@ -97,7 +101,7 @@ macOS/Xcode/CoreSimulator/runtime/helper/catalog tuple.
 
 ## Hermetic module pin
 
-`go.mod` names `github.com/mobai-app/simslim v0.14.0`; `vendor/modules.txt`
+`go.mod` names `github.com/mobai-app/simslim v0.16.0`; `vendor/modules.txt`
 binds the checked-in package to that identity. Checks force vendor mode with
 network and workspace resolution disabled. Builds use a minimal allowlisted
 environment, `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOWORK=off`, and explicit

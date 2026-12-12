@@ -52,6 +52,16 @@ export function RestorePanel() {
 		? (sourceSelections[selected.id] ??
 			selected.sources.map((source) => source.id))
 		: [];
+	const unavailable = new Map<string, string[]>();
+	for (const command of ['rename', 'duplicate', 'remove', 'restore']) {
+		const reason = actionUnavailableReason('restore', command);
+		if (!reason) continue;
+		const name =
+			command === 'remove'
+				? 'Delete'
+				: command.charAt(0).toUpperCase() + command.slice(1);
+		unavailable.set(reason, [...(unavailable.get(reason) ?? []), name]);
+	}
 	const selectedReceipts = selected
 		? restoreReceipts
 				.filter((receipt) => receipt.pointId === selected.id)
@@ -117,9 +127,9 @@ export function RestorePanel() {
 						>
 							<Camera className="h-3.5 w-3.5" /> Capture current state
 						</Button>
-						<div className="mt-2 flex items-center justify-end gap-3">
+						<div className="mt-3 flex flex-col items-start gap-1.5">
 							{actionUnavailableReason('restore', 'resetBaseline') ? (
-								<span className="text-right text-xs text-(--text-3)">
+								<span className="text-xs text-(--text-3)">
 									{actionUnavailableReason('restore', 'resetBaseline')}
 								</span>
 							) : null}
@@ -203,6 +213,7 @@ export function RestorePanel() {
 									</h2>
 									<TextField
 										className="mt-2"
+										isDisabled={!canRunAction('restore', 'rename')}
 										value={pointLabelDraft}
 										onChange={(value) =>
 											setPointLabels((current) => ({
@@ -293,24 +304,11 @@ export function RestorePanel() {
 									/>
 								</div>
 							</div>
-							{(() => {
-								const reasons = [
-									['Rename', actionUnavailableReason('restore', 'rename')],
-									[
-										'Duplicate',
-										actionUnavailableReason('restore', 'duplicate'),
-									],
-									['Restore', actionUnavailableReason('restore', 'restore')],
-								].filter(([, reason]) => reason) as [string, string][];
-								if (reasons.length === 0) return null;
-								return (
-									<p className="-mt-2 mb-4 text-right text-xs text-(--text-3)">
-										{reasons
-											.map(([label, reason]) => `${label}: ${reason}`)
-											.join(' · ')}
-									</p>
-								);
-							})()}
+							{Array.from(unavailable, ([reason, actions]) => (
+								<p key={reason} className="mb-4 text-xs text-(--text-3)">
+									{actions.join(', ')} unavailable. {reason}
+								</p>
+							))}
 							<div className="mb-5 grid grid-cols-3 overflow-hidden rounded-lg border border-foreground/8 bg-foreground/[0.025]">
 								<div className="border-r border-foreground/8 p-4">
 									<p className="m-0 text-xs uppercase tracking-[0.08em] text-(--text-3)">

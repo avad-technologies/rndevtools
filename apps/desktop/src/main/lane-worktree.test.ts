@@ -194,6 +194,22 @@ describe('readExpoIdentity', () => {
 		});
 	});
 
+	it('prefers app.config.json and reads an iOS scheme without requiring a slug', async () => {
+		await writeFile(
+			path.join(root, 'app.json'),
+			JSON.stringify({ expo: { slug: 'example', scheme: 'exampleapp' } })
+		);
+		const ios = {
+			scheme: 'exampleappdev',
+			bundleIdentifier: 'com.example.app.dev',
+		};
+		await writeFile(
+			path.join(root, 'app.config.json'),
+			JSON.stringify({ expo: { ios } })
+		);
+		expect(await readExpoIdentity(root)).toEqual(ios);
+	});
+
 	it('uses the app’s lane-specific iOS dev client and variable names', async () => {
 		await writeFile(
 			path.join(root, 'app.json'),

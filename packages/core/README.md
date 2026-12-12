@@ -325,10 +325,14 @@ Host applications must provide `GestureHandlerRootView` and
 
 | Host | Supported |
 | --- | --- |
-| Expo SDK | 56 and 57 |
-| React Native | 0.85 and 0.86 |
+| Expo SDK | 56 through 58 |
+| React Native | 0.85 through 0.88 |
 | `react-native-worklets` | 0.8 through 0.x |
-| `@expo/ui` | 56 and 57 |
+| `@expo/ui` | 56 through 58 |
+
+Use the React and native library versions that ship with your Expo SDK.
+The example uses SDK 58, React Native 0.88 and React 19.3.0. Run
+`npx expo install --check` in your app before rebuilding the dev client.
 
 The lower bounds were verified against an Expo 56.0.19 / React Native
 0.85.3 host: every named import this package takes from `@expo/ui`,

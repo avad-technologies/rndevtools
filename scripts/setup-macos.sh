@@ -12,11 +12,14 @@ app_identifier=io.github.adalloul0928.rndevtools
 usage() {
     cat <<'EOF'
 Usage: bash scripts/setup-macos.sh [--agents codex,claude] [--applications-dir /absolute/path] [--dmg /absolute/file.dmg]
+       bash scripts/setup-macos.sh --update-only VERSION --applications-dir /absolute/path --dmg /absolute/file.dmg
 
 Install or upgrade RN Devtools and configure Codex and Claude Code.
 Setup restarts an older desktop and restores its active lanes. A new copy
 goes into ~/Applications. Supply --dmg to use an official, notarized DMG.
 Use --agents codex or --agents claude to configure one client.
+Use --update-only to upgrade an existing desktop to the specified newer
+version while leaving all agent configuration untouched.
 EOF
 }
 
@@ -26,15 +29,22 @@ fail() {
 }
 
 agents=codex,claude
+agents_requested=false
+update_version=
 applications_dir=
 dmg=
 while (( $# )); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
-        --agents|--applications-dir|--dmg)
+        --agents|--applications-dir|--dmg|--update-only)
             (( $# >= 2 )) || fail "$1 requires a value."
             case "$1" in
-                --agents) agents=$2 ;;
+                --agents) agents=$2; agents_requested=true ;;
+                --update-only)
+                    [[ -z "$update_version" && "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+                        fail 'Supply one three-part version with --update-only.'
+                    update_version=$2
+                    ;;
                 --applications-dir) applications_dir=$2 ;;
                 --dmg) dmg=$2 ;;
             esac
@@ -44,6 +54,10 @@ while (( $# )); do
     esac
 done
 
+if [[ -n "$update_version" ]]; then
+    if $agents_requested; then fail '--update-only cannot be combined with --agents.'; fi
+    [[ -n "$applications_dir" && -n "$dmg" ]] || fail '--update-only requires --applications-dir and --dmg.'
+fi
 case "$agents" in
     codex|claude|codex,claude|claude,codex) ;;
     *) fail 'Choose codex, claude, or codex,claude with --agents.' ;;
@@ -69,7 +83,12 @@ script_dir=$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")" && pwd -P)
 lock_dir="$HOME/Library/Application Support/RN Devtools/setup"
 /bin/mkdir -p "$lock_dir"
 if [[ ${RNDEVTOOLS_SETUP_LOCK-} != "$lock_dir/lock" ]]; then
-    set -- --agents "$agents" --applications-dir "$applications_dir"
+    set -- --applications-dir "$applications_dir"
+    if [[ -n "$update_version" ]]; then
+        set -- "$@" --update-only "$update_version"
+    else
+        set -- "$@" --agents "$agents"
+    fi
     if [[ -n "$dmg" ]]; then set -- "$@" --dmg "$dmg"; fi
     exec /usr/bin/lockf -k -t 0 "$lock_dir/lock" /usr/bin/env \
         RNDEVTOOLS_SETUP_LOCK="$lock_dir/lock" /bin/bash "$script_dir/setup-macos.sh" "$@"
@@ -247,7 +266,7 @@ roll_back() {
 }
 
 stage_download() {
-    local expected_version=
+    local expected_version=$update_version
     if [[ -z "$dmg" ]]; then
         expected_version=$release_version
         dmg="$scratch/RN-Devtools.dmg"
@@ -311,6 +330,11 @@ if [[ -e "$app" || -L "$app" ]]; then
         if [[ "$order" != 1 ]]; then download=false; fi
     fi
 fi
+if [[ -n "$update_version" ]]; then
+    [[ -n "$installed_version" ]] || fail '--update-only requires an existing signed RN Devtools installation.'
+    order=$(installer_state compare "$update_version" "$installed_version")
+    [[ "$order" == 1 ]] || fail "RN Devtools $update_version must be newer than the installed $installed_version."
+fi
 
 if $download; then
     stage_download
@@ -338,6 +362,9 @@ if $rollback_pending; then
     restore_lanes || fail 'RN Devtools was upgraded. Rerun setup to finish lane recovery.'
     finish_transaction || fail "Could not clear completed upgrade files in $transaction."
 fi
+
+# Desktop-initiated updates must not run setup or change agent settings.
+if [[ -n "$update_version" ]]; then exit 0; fi
 
 skipped=false
 configure() {

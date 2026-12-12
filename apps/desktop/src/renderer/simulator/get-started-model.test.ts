@@ -7,6 +7,7 @@ import {
 } from './get-started-model';
 
 const fresh: GetStartedInput = {
+	nativeStatus: 'checking',
 	capability: {
 		status: 'checking',
 		runtimeAvailability: { available: 0 },
@@ -45,6 +46,7 @@ describe('Get started tasks', () => {
 	it('derives each task from what the runtimes report', () => {
 		const tasks = getStartedTasks({
 			...fresh,
+			nativeStatus: 'available',
 			capability: {
 				status: 'available',
 				xcodeVersion: '27.0',
@@ -68,6 +70,28 @@ describe('Get started tasks', () => {
 		});
 	});
 
+	it('keeps the Mac check open until a runtime is available and flags an untrusted helper', () => {
+		const input = {
+			...fresh,
+			capability: {
+				status: 'available' as const,
+				runtimeAvailability: { available: 0 },
+			},
+			nativeStatus: 'available' as const,
+		};
+		expect(getStartedTasks(input)[0]?.done).toBe(false);
+		input.capability.runtimeAvailability.available = 1;
+		expect(
+			getStartedTasks({ ...input, nativeStatus: 'untrusted' })[0]
+		).toMatchObject({
+			done: false,
+			detail: expect.stringContaining('signed helper'),
+		});
+		expect(
+			getStartedTasks({ ...input, nativeStatus: 'unavailable' })[0]?.done
+		).toBe(true);
+	});
+
 	it('leaves out local Supabase where this Mac cannot run it', () => {
 		const tasks = getStartedTasks({ ...fresh, supabase: undefined });
 		expect(tasks.some((task) => task.id === 'local-supabase')).toBe(false);
@@ -76,6 +100,7 @@ describe('Get started tasks', () => {
 
 	it('is complete once every task is done', () => {
 		const tasks = getStartedTasks({
+			nativeStatus: 'available',
 			capability: {
 				status: 'available',
 				runtimeAvailability: { available: 2 },

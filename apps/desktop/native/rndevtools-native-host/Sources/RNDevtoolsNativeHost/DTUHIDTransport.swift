@@ -28,9 +28,9 @@ final class DTUHIDTransport: SimulatorInputTransport {
   enum Timing {
     static let livenessTimeout: DispatchTimeInterval = .seconds(4)
     static let livenessAttempts = 5
-    static let livenessRetryBackoff: UInt32 = 4  // seconds
+    static let livenessRetryMilliseconds = 4_000
     /// After an answered probe, the time the guest needs before the first real event lands.
-    static let replyTailMilliseconds: UInt32 = 200
+    static let replyTailMilliseconds = 200
     /// Queued events need this long to cross into the guest before the process exits.
     static let drainMilliseconds: UInt32 = 80
   }
@@ -43,30 +43,38 @@ final class DTUHIDTransport: SimulatorInputTransport {
   private var sentSinceDrain = 0
 
   /// Connects to `device`'s digitizer service and confirms `dtuhidd` answers.
-  init(device: AnyObject, sleep: (UInt32) -> Void = { Foundation.sleep($0) }) throws {
+  init(device: AnyObject, cancellation: any CancellationChecking, pause: (Int) -> Void) throws {
     var lastFailure: NativeHostError?
     var connected: xpc_connection_t?
     for attempt in 1...Timing.livenessAttempts {
-      let candidate = try DTUHIDTransport.connect(device: device)
+      try cancellation.check()
+      var candidate: xpc_connection_t?
       do {
-        try DTUHIDTransport.confirmLiveness(candidate, queue: queue)
-        connected = candidate
+        // The guest may report Booted before the service registers its port.
+        // Retry only connection setup, never a gesture that might have landed.
+        let session = try DTUHIDTransport.connect(device: device)
+        candidate = session
+        try DTUHIDTransport.confirmLiveness(session, queue: queue, cancellation: cancellation)
+        connected = session
         break
-      } catch let error as NativeHostError {
-        xpc_connection_cancel(candidate)
-        lastFailure = error
-        if attempt < Timing.livenessAttempts { sleep(Timing.livenessRetryBackoff) }
+      } catch {
+        if let candidate { xpc_connection_cancel(candidate) }
+        guard let failure = error as? NativeHostError, failure.code == "simulator_input_failed",
+          failure.retryable
+        else { throw error }
+        lastFailure = failure
+        if attempt < Timing.livenessAttempts { pause(Timing.livenessRetryMilliseconds) }
       }
     }
     guard let connected else {
       throw NativeHostError(
         code: "simulator_input_failed",
         message:
-          "dtuhidd did not answer a liveness probe after \(Timing.livenessAttempts) attempts: \(lastFailure?.message ?? "no reply").",
+          "Could not reach dtuhidd after \(Timing.livenessAttempts) attempts: \(lastFailure?.message ?? "no reply").",
         retryable: true)
     }
     connection = connected
-    usleep(Timing.replyTailMilliseconds * 1_000)
+    pause(Timing.replyTailMilliseconds)
   }
 
   func deliver(_ event: SimulatorInputEvent) throws {
@@ -110,6 +118,11 @@ final class DTUHIDTransport: SimulatorInputTransport {
   // MARK: - Connection
 
   private static func connect(device: AnyObject) throws -> xpc_connection_t {
+    guard device.responds(to: #selector(DeviceLookupMessaging.lookup(_:error:))) else {
+      throw NativeHostError(
+        code: "simulator_input_unavailable",
+        message: "CoreSimulator does not expose the Simulator service lookup.")
+    }
     guard let handle = dlopen(nil, RTLD_NOW) else {
       throw NativeHostError(
         code: "simulator_input_unavailable", message: "libxpc could not be opened.")
@@ -136,8 +149,9 @@ final class DTUHIDTransport: SimulatorInputTransport {
       let detail =
         (error as? NSError)?.localizedDescription ?? "the service is not registered in the guest"
       throw NativeHostError(
-        code: "simulator_input_unavailable",
-        message: "The Simulator does not vend \(DTUHIDMessages.digitizerService) (\(detail)).")
+        code: "simulator_input_failed",
+        message: "The Simulator does not vend \(DTUHIDMessages.digitizerService) (\(detail)).",
+        retryable: true)
     }
     guard let endpoint = endpointFromPort(port, 0, 0)?.takeRetainedValue() as? xpc_object_t,
       let connection = connectionFromEndpoint(endpoint)?.takeRetainedValue() as? xpc_connection_t
@@ -151,7 +165,9 @@ final class DTUHIDTransport: SimulatorInputTransport {
     return connection
   }
 
-  private static func confirmLiveness(_ connection: xpc_connection_t, queue: DispatchQueue) throws {
+  private static func confirmLiveness(
+    _ connection: xpc_connection_t, queue: DispatchQueue, cancellation: any CancellationChecking
+  ) throws {
     xpc_connection_set_event_handler(connection) { _ in }
     xpc_connection_set_target_queue(connection, queue)
     xpc_connection_resume(connection)
@@ -167,9 +183,13 @@ final class DTUHIDTransport: SimulatorInputTransport {
       }
       answered.signal()
     }
-    guard answered.wait(timeout: .now() + Timing.livenessTimeout) == .success else {
-      throw NativeHostError(
-        code: "simulator_input_failed", message: "no reply within 4s", retryable: true)
+    let deadline = DispatchTime.now() + Timing.livenessTimeout
+    while answered.wait(timeout: min(deadline, .now() + .milliseconds(20))) == .timedOut {
+      try cancellation.check()
+      guard DispatchTime.now() < deadline else {
+        throw NativeHostError(
+          code: "simulator_input_failed", message: "no reply within 4s", retryable: true)
+      }
     }
     if let failure = outcome.failure {
       throw NativeHostError(code: "simulator_input_failed", message: failure, retryable: true)

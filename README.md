@@ -42,7 +42,7 @@ Local Supabase uses separate databases with shared default signing keys. Enable 
 
 ## Try the demo
 
-The [Expo example](examples/expo-demo/README.md) includes diagnostic plugins, the desktop connection, native build caching, and a local Supabase project. Use Node.js 24, pnpm 12.4.1, and Xcode:
+The [Expo example](examples/expo-demo/README.md) includes diagnostic plugins, the desktop connection, native build caching, and a local Supabase project. Use Node.js 26.15.0, pnpm 12.27.0, and Xcode:
 
 ```sh
 git clone https://github.com/avad-technologies/rndevtools.git
@@ -55,7 +55,7 @@ Open RN Devtools alongside the demo. To connect your own app, follow the [React 
 
 ## Build the desktop app from source
 
-Source builds use Node.js 24, pnpm 12.4.1, Go 1.27, and Xcode's Swift toolchain. **Desktop source builders need a [HeroUI Pro](https://heroui.pro/) license and `HEROUI_AUTH_TOKEN`.** The React Native packages and the demo do not.
+Source builds use Node.js 26.15.0, pnpm 12.27.0, Go 1.27, and Xcode's Swift toolchain. **Desktop source builders need a [HeroUI Pro](https://heroui.pro/) license and `HEROUI_AUTH_TOKEN`.** The React Native packages and the demo do not.
 
 ```sh
 pnpm install

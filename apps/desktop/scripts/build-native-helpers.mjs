@@ -48,7 +48,7 @@ if (!simulatorHelperTeamFlag) {
 const packageManifest = JSON.parse(
 	readFileSync(join(desktopDirectory, 'package.json'), 'utf8')
 );
-const catalogVersion = 'simslim-v0.14.0-7e374b38-rndevtools.1-presets.3';
+const catalogVersion = 'simslim-v0.16.0-364ace33-rndevtools.1-presets.3';
 verifyVendoredSimSlim(goPackage);
 verifyVendoredGoToml(cliPackage);
 // The Go helpers take the version through -ldflags below; the Swift host

@@ -1911,30 +1911,31 @@ describe('agent command router', () => {
 			};
 		}
 
-		const plan = (cache: 'hit' | 'miss' | 'no-provider') => async () => ({
-			projectRoot: '/Users/dev/app',
-			platform: 'ios' as const,
-			configuration: 'Debug',
-			fingerprintHash: 'f'.repeat(40),
-			sourceCount: 12,
-			...(cache === 'no-provider'
-				? {}
-				: {
-						provider: {
-							plugin: '@rndevtools/react-native/build-cache',
-							cacheEntry: '/Users/dev/Library/Caches/rndevtools/native/x',
-						},
-					}),
-			cache,
-			...(cache === 'hit'
-				? {
-						artifactPath:
-							'/Users/dev/Library/Caches/rndevtools/native/x/ExampleApp.app',
-					}
-				: {}),
-			bundleIdentifier: 'com.example.app',
-			scheme: 'exampleapp',
-		});
+		const plan =
+			(cache: 'hit' | 'miss' | 'unknown' | 'no-provider') => async () => ({
+				projectRoot: '/Users/dev/app',
+				platform: 'ios' as const,
+				configuration: 'Debug',
+				fingerprintHash: 'f'.repeat(40),
+				sourceCount: 12,
+				...(cache === 'no-provider'
+					? {}
+					: {
+							provider: {
+								plugin: '@rndevtools/react-native/build-cache',
+								cacheEntry: '/Users/dev/Library/Caches/rndevtools/native/x',
+							},
+						}),
+				cache,
+				...(cache === 'hit'
+					? {
+							artifactPath:
+								'/Users/dev/Library/Caches/rndevtools/native/x/ExampleApp.app',
+						}
+					: {}),
+				bundleIdentifier: 'com.example.app',
+				scheme: 'exampleapp',
+			});
 
 		it('reports the absent planner with a typed recovery path', async () => {
 			const { dependencies } = fixture();
@@ -1982,6 +1983,133 @@ describe('agent command router', () => {
 			// even with --no-bundler, so the Debug advice leaves the flag out.
 			expect(String(result.recommendation)).not.toMatch(/--configuration/);
 			expect(actions).toHaveLength(0);
+		});
+
+		it.each([
+			['unknown', 'cache_unknown', /verify a local cached binary/],
+			['static mismatch', 'lane_identity_mismatch', /lane.envNames.*lane.ios/],
+			['stale lane', 'lane_identity_mismatch', /lane.envNames.*lane.ios/],
+		] as const)(
+			'withholds install and build advice for %s',
+			async (issue, code, message) => {
+				const { dependencies } = fixture();
+				const { port, actions } = simulatorWithApps([]);
+				const handler = createAgentCommandRouter({
+					...dependencies,
+					simulator: port,
+					lanes: buildLanes(undefined, 'ready', {
+						bundleIdentifier:
+							issue === 'stale lane' ? 'com.example.stale' : 'com.example.app',
+					}),
+					nativePlan: async () => ({
+						...(await plan(issue === 'unknown' ? 'unknown' : 'hit')()),
+						...(issue === 'static mismatch'
+							? { laneIdentityMismatch: true as const }
+							: {}),
+					}),
+				});
+				const input = {
+					kind: 'native',
+					configuration: 'Debug',
+					worktreePath: '/Users/dev/app',
+					udid: UDID,
+				} as const;
+				const result = (await handler(
+					{ ...input, operation: 'plan' },
+					context
+				)) as Record<string, unknown>;
+				expect(result.recommendation).toMatch(message);
+				expect(result.suggestedLaneConfig).toEqual({
+					lane: {
+						ios: {
+							scheme: 'exampleapp',
+							bundleIdentifier: 'com.example.app',
+						},
+					},
+				});
+				expect(result.recommendation).not.toMatch(
+					/expo run:ios|--operation install/
+				);
+				await expect(
+					handler({ ...input, operation: 'install' }, context)
+				).rejects.toMatchObject({ code });
+				expect(actions.map(({ action }) => action.kind)).toEqual(['app.list']);
+			}
+		);
+
+		it('proposes a validated launch target even when no static or stored identity was available', async () => {
+			const { dependencies } = fixture();
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				nativePlan: plan('hit'),
+			});
+			await expect(
+				handler(
+					{
+						kind: 'native',
+						operation: 'plan',
+						configuration: 'Debug',
+						worktreePath: '/Users/dev/app',
+					},
+					context
+				)
+			).resolves.toMatchObject({
+				suggestedLaneConfig: {
+					lane: {
+						ios: { scheme: 'exampleapp', bundleIdentifier: 'com.example.app' },
+					},
+				},
+			});
+		});
+
+		it('omits a lane configuration proposal if the evaluated scheme is invalid', async () => {
+			const { dependencies } = fixture();
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				nativePlan: async () => ({
+					...(await plan('hit')()),
+					laneIdentityMismatch: true,
+					scheme: 'invalid://example.com',
+				}),
+			});
+			await expect(
+				handler(
+					{
+						kind: 'native',
+						operation: 'plan',
+						configuration: 'Debug',
+						worktreePath: '/Users/dev/app',
+					},
+					context
+				)
+			).resolves.not.toHaveProperty('suggestedLaneConfig');
+		});
+
+		it('distinguishes a cache miss from a missing app for JavaScript-only work', async () => {
+			const { dependencies } = fixture();
+			const { port } = simulatorWithApps(['com.example.app']);
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				simulator: port,
+				lanes: buildLanes(),
+				nativePlan: plan('miss'),
+			});
+			await expect(
+				handler(
+					{
+						kind: 'native',
+						operation: 'plan',
+						configuration: 'Debug',
+						worktreePath: '/Users/dev/app',
+						udid: UDID,
+					},
+					context
+				)
+			).resolves.toMatchObject({
+				cache: 'miss',
+				installed: true,
+				recommendation: expect.stringContaining('JavaScript-only'),
+			});
 		});
 
 		it('names a configuration other than Debug in the build advice', async () => {
@@ -2072,7 +2200,7 @@ describe('agent command router', () => {
 				context
 			)) as Record<string, unknown>;
 			expect(miss.recommendation).toBe(
-				`build: no cached binary for this fingerprint; run \`${build}\` once (the build cache will store it for every other worktree), ${restart}.`
+				`build: no cached binary for this fingerprint; run \`${build}\` from this app directory, ${restart}.`
 			);
 			const uncached = (await route('no-provider')(
 				{ ...native, operation: 'plan' },
@@ -2086,6 +2214,12 @@ describe('agent command router', () => {
 			).rejects.toMatchObject({
 				code: 'cache_miss',
 				recovery: `Run \`${build}\`, ${restart}.`,
+			});
+			await expect(
+				route('no-provider')({ ...native, operation: 'install' }, context)
+			).rejects.toMatchObject({
+				code: 'no_cache_provider',
+				recovery: expect.stringContaining('check for an installed client'),
 			});
 			// The command itself never names a port.
 			for (const text of [miss.recommendation, uncached.recommendation]) {
@@ -2119,7 +2253,7 @@ describe('agent command router', () => {
 				context
 			)) as Record<string, unknown>;
 			expect(miss.recommendation).toBe(
-				`build: no cached binary for this fingerprint; run \`${build}\` once (the build cache will store it for every other worktree), ${afterward}.`
+				`build: no cached binary for this fingerprint; run \`${build}\` from this app directory, ${afterward}.`
 			);
 			const uncached = (await route('no-provider')(
 				{ ...native, operation: 'plan' },
@@ -2178,7 +2312,7 @@ describe('agent command router', () => {
 					context
 				)) as Record<string, unknown>;
 				expect(planned.recommendation).toBe(
-					`build: no cached binary for this fingerprint; run \`${build}\` once (the build cache will store it for every other worktree), ${afterward}.`
+					`build: no cached binary for this fingerprint; run \`${build}\` from this app directory, ${afterward}.`
 				);
 				await expect(
 					route({ ...native, operation: 'install' }, context)
@@ -2687,6 +2821,7 @@ describe('agent command router', () => {
 				({ action }) => action.kind === 'app.install'
 			);
 			expect(install?.context).toEqual({
+				assertLifecycleOwnership: expect.any(Function),
 				selectedPath:
 					'/Users/dev/Library/Caches/rndevtools/native/x/ExampleApp.app',
 			});
@@ -2851,6 +2986,30 @@ describe('agent command router', () => {
 		}
 		const session = { kind: 'claude' as const, sessionId: 'claude-1' };
 
+		it('observes the exact caller before discovery can expire its holds, including reads without a device', async () => {
+			const { dependencies } = fixture();
+			const { port } = agentsPort();
+			const events: unknown[] = [];
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				agents: {
+					...port,
+					noteSessionActivity: (agent) => events.push(agent),
+					refresh: async () => {
+						events.push('refresh');
+						return port.refresh();
+					},
+				},
+			});
+			await handler({ kind: 'agents' }, { ...context, agent: session });
+			await handler({ kind: 'agents' }, context);
+			await handler(
+				{ kind: 'release', all: true },
+				{ ...context, agent: session }
+			);
+			expect(events).toEqual([session, 'refresh', 'refresh']);
+		});
+
 		it('lists sessions and per-device attachments', async () => {
 			const { dependencies } = fixture();
 			const { port } = agentsPort();
@@ -2870,7 +3029,7 @@ describe('agent command router', () => {
 		});
 
 		it('claims and releases only as the session the CLI is running inside', async () => {
-			const { dependencies } = fixture();
+			const { dependencies, setSimulator } = fixture();
 			const { port, operations } = agentsPort();
 			const handler = createAgentCommandRouter({
 				...dependencies,
@@ -2895,8 +3054,14 @@ describe('agent command router', () => {
 			});
 			expect(claimed).toMatchObject({ udid: UDID, you: session });
 			expect((claimed.agents as unknown[]).length).toBe(1);
+			// A removed device can no longer be claimed. Its owner can still
+			// release that claim alone without releasing other running lanes.
+			setSimulator({ ...simulatorState(), devices: [] });
+			await expect(
+				handler({ kind: 'claim', udid: UDID }, { ...context, agent: session })
+			).rejects.toMatchObject({ code: 'target_not_found' });
 			await handler(
-				{ kind: 'release', udid: UDID },
+				{ kind: 'release', udid: UDID.toLowerCase() },
 				{ ...context, agent: session }
 			);
 			expect(operations[1]).toEqual({
@@ -3603,6 +3768,122 @@ describe('agent command router', () => {
 		});
 	});
 
+	it('looks up the viewer target without launching or taking ownership and requires a unique live app match', async () => {
+		const { dependencies, setDesktop, simulatorActions, setSimulator } =
+			fixture();
+		const lane: Lane = {
+			id: 'lane-11111111-2222-4333-8444-555555555555',
+			worktreePath: '/Users/dev/app',
+			appPath: '/Users/dev/app/mobile',
+			branch: 'feature',
+			simulatorUdid: UDID,
+			bundleIdentifier: 'com.example.app',
+			environment: 'development',
+			port: 8100,
+			metro: 'ready',
+			logPath: '/Users/dev/lane.log',
+			startedAt: now,
+			agent: { kind: 'claude', sessionId: 'owner', lastSeenAt: now },
+		};
+		const state: LaneState = {
+			revision: 1,
+			updatedAt: now,
+			environments: [...DEFAULT_LANE_ENVIRONMENTS],
+			lanes: [lane],
+			worktrees: [],
+			repositories: [],
+			deviceRequests: [],
+		};
+		const unused = () => {
+			throw new Error('unexpected mutation or touch');
+		};
+		const handler = createAgentCommandRouter({
+			...dependencies,
+			lanes: { getState: () => state, refresh: unused, runOperation: unused },
+			agents: {
+				getState: unused,
+				refresh: unused,
+				runOperation: unused,
+				touch: unused,
+			},
+		});
+		const status = () =>
+			handler(
+				{
+					kind: 'lane',
+					operation: 'status',
+					worktreePath: '/Users/dev/app/mobile/',
+				},
+				{ ...context, agent: { kind: 'codex', sessionId: 'reader' } }
+			);
+		const demo = createDemoDevice(now);
+		const exact: DeviceSession = {
+			...demo,
+			status: 'online',
+			info: {
+				...demo.info,
+				id: 'app-session',
+				simulatorUdid: UDID,
+				bundleIdentifier: 'com.example.app',
+			},
+		};
+		const desktop = desktopState();
+		desktop.devices = [
+			{ ...exact, status: 'simulated' },
+			{ ...exact, status: 'offline' },
+			{ ...exact, info: { ...exact.info, simulatorUdid: OTHER_UDID } },
+			{
+				...exact,
+				info: { ...exact.info, bundleIdentifier: 'com.example.other' },
+			},
+		];
+		setDesktop(desktop);
+		await expect(status()).resolves.toMatchObject({
+			laneId: lane.id,
+			simulatorUdid: UDID,
+			simulatorState: 'booted',
+			metro: 'ready',
+			port: 8100,
+			appConnection: 'unconfirmed',
+		});
+		desktop.devices.push(exact);
+		await expect(status()).resolves.toMatchObject({
+			appConnection: 'connected',
+			deviceId: 'app-session',
+		});
+		desktop.devices.push({
+			...exact,
+			info: { ...exact.info, id: 'another-session' },
+		});
+		await expect(status()).resolves.toMatchObject({
+			appConnection: 'ambiguous',
+		});
+		expect(await status()).not.toHaveProperty('deviceId');
+		setSimulator({ ...simulatorState(), devices: [] });
+		await expect(status()).resolves.toMatchObject({
+			simulatorState: 'unknown',
+			appConnection: 'unconfirmed',
+		});
+		expect(simulatorActions).toEqual([]);
+		state.lanes.push({
+			...lane,
+			id: 'lane-22222222-2222-4333-8444-555555555555',
+			appPath: '/Users/dev/app/other',
+			simulatorUdid: OTHER_UDID,
+		});
+		for (const operation of ['status', 'launch', 'down', 'log'] as const) {
+			await expect(
+				handler(
+					{ kind: 'lane', operation, worktreePath: lane.worktreePath },
+					context
+				)
+			).rejects.toMatchObject({ code: 'ambiguous_target' });
+		}
+		await expect(
+			handler({ kind: 'lane', operation: 'status', laneId: lane.id }, context)
+		).resolves.toMatchObject({ simulatorUdid: UDID });
+	});
+
 	it('reports absent lane support with a typed recovery path', async () => {
 		const { handler } = fixture();
 		await expect(
@@ -3642,20 +3923,22 @@ describe('agent command router', () => {
 		};
 		const operations: LaneOperation[] = [];
 		const inputs: unknown[] = [];
+		let handoffBeforeDispatch = false;
+		let holder: typeof owner | typeof stranger = owner;
 		const access = (
 			udid: string,
 			requester?: { kind: string; sessionId: string }
 		) =>
-			!requester || requester.sessionId === owner.sessionId
+			!requester || requester.sessionId === holder.sessionId
 				? ({ allowed: true } as const)
 				: ({
 						allowed: false,
-						reason: `Simulator ${udid} is held by claude session owner-session through lane ${lane.id}.`,
+						reason: `Simulator ${udid} is held by ${holder.kind} session ${holder.sessionId} through lane ${lane.id}.`,
 						hold: {
 							simulatorUdid: udid,
 							via: 'lane' as const,
 							laneId: lane.id,
-							holder: owner,
+							holder,
 							holderLive: true,
 						},
 					} as const);
@@ -3675,7 +3958,9 @@ describe('agent command router', () => {
 					};
 				},
 			},
-			simulatorInput: async (input) => {
+			simulatorInput: async (input, _signal, assertAccess) => {
+				if (handoffBeforeDispatch) holder = stranger;
+				assertAccess();
 				inputs.push(input);
 				return {
 					udid: input.udid,
@@ -3761,6 +4046,17 @@ describe('agent command router', () => {
 			'lane.stop',
 		]);
 		expect(operations[0]).toMatchObject({ agent: owner });
+		expect(inputs).toHaveLength(1);
+		handoffBeforeDispatch = true;
+		await expect(
+			handler(
+				{
+					kind: 'input',
+					input: { kind: 'button', udid: UDID, button: 'home' },
+				},
+				asOwner
+			)
+		).rejects.toMatchObject({ code: 'device_held' });
 		expect(inputs).toHaveLength(1);
 	});
 

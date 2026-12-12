@@ -234,8 +234,9 @@ describe('createActionServices', () => {
 
 		expect(action).toHaveBeenCalledTimes(1);
 		const confirmationCall = jest.mocked(Alert.alert).mock.calls[0];
+		expect(confirmationCall?.[0]).toMatch(/^Highlight /);
 		expect(
-			new TextEncoder().encode(confirmationCall?.[0]).byteLength,
+			new TextEncoder().encode(confirmationCall?.[0] ?? '').byteLength,
 		).toBeLessThanOrEqual(256);
 		expect(
 			new TextEncoder().encode(confirmationCall?.[1] ?? '').byteLength,

@@ -85,23 +85,19 @@ func ReadOnlyTools() []string {
 var toolMeta = map[protocol.Command]meta{
 	protocol.CommandLane: {
 		title: "Run a worktree on its own Simulator",
-		description: "Start, stop, list, launch, or read logs for a lane: one git worktree on one iOS " +
-			"Simulator with its own Metro port leased by RN Devtools, so parallel agents never " +
-			"collide on port 8081 or a shared device. Use it whenever asked to run a branch, open the " +
-			"simulator, start the app for a worktree, or fix a Metro port clash. operation \"up\" needs the " +
-			"absolute worktree path; udid is optional (omit it and RN Devtools picks a free iPhone, booted first; " +
+		description: "Run an Expo app in an isolated iOS Simulator and Metro. Use status with worktree or lane-id for a read-only embedded viewer target and app connection check. " +
+			"For dynamic apps check .rndevtools.json lane.envNames and lane.ios, then native (operation plan). " +
+			"up takes the absolute app directory. Omit udid for a free shut-down device, or name the intended one; " +
 			"when none is free the result has completed=true, no lane, and a deviceRequest for the user to settle in the app: poll " +
 			"ls until it is fulfilled with a laneId, or dismissed; its message says if the launch failed, and how to retry). It boots the device, starts Metro, and opens the dev client; if it is " +
 			"not installed, call the native tool (operation plan) before building, as the error says. " +
 			"up again for the same worktree returns its lane and relaunches. " +
-			"A lane's first dev-client launch restarts the app (only with ios.bundleIdentifier in app.json; the result's " +
+			"A lane's first dev-client launch restarts the app (with the bundle identifier from lane.ios or app.json; the result's " +
 			"warnings say when it could not, or, for a launch held back for the local backend, only the lane's log); " +
 			"pass restart to up or launch when another lane or a person started it. " +
 			"A failed launch names the lane and the command that retries it. " +
 			"\"down\" stops Metro and releases the port (lane-id). \"ls\" lists lanes. \"launch\" re-opens " +
-			"the dev client or a deep link (lane-id, url, restart). \"log\" tails Metro (lane-id, max-characters). Optional " +
-			"slim applies a SimSlim profile before Metro starts when SimSlim is on " +
-			"and the device is free or yours; lane.slim says applied, skipped (why), or failed. " +
+			"the dev client or a deep link (lane-id, url, restart). \"log\" tails Metro (lane-id, max-characters). Optional slim requests a SimSlim profile. " +
 			"Optional backend (auto, off, required): auto, the development default, also starts this " +
 			"worktree's local Supabase and hands Metro its URL and publishable key, so never start Supabase by hand " +
 			"for a lane; lane.backend reports ready, starting (the app launches once it is ready; wait (condition job) on its " +
@@ -134,7 +130,7 @@ var toolMeta = map[protocol.Command]meta{
 	},
 	protocol.CommandSimulators: {
 		title:       "List Simulators",
-		description: "List the iOS Simulators on this Mac with name, udid, runtime, state (booted or shutdown), lanes, and attached agents. Call this first to choose a udid for lane (operation up), input, or capture; prefer a booted device nobody else has claimed.",
+		description: "List iOS Simulators on this Mac with name, udid, runtime and state. Use agents to check holds and lane with operation status for the exact viewer target. A booted device may already be in use outside RN Devtools.",
 		readOnly:    true,
 	},
 	protocol.CommandSimulator: {
@@ -182,12 +178,12 @@ var toolMeta = map[protocol.Command]meta{
 		description: "operation \"plan\" fingerprints an Expo worktree's native code and reports whether a matching dev-client " +
 			"build is cached or must be built, and whether the bundle exists on the Simulator (installed is left out when the Simulator's apps cannot be listed: " +
 			"it is not booted, or the listing failed; the recommendation then says why). A bundle ID alone does not verify its native fingerprint. Follow " +
-			"its recommendation (install: / cached: / build:); it builds nothing and takes about two seconds, or up to 15 s longer when a build " +
+			"its recommendation. Resolve lane identity mismatches before install. An unknown cache is inconclusive. Follow project build approvals. The plan builds nothing and takes about two seconds, or up to 15 s longer when a build " +
 			"is due and the worktree's lane is still starting. Call it when lane (operation up) reports the dev " +
 			"client is missing, and before running expo run:ios yourself. operation \"install\" puts a cached " +
 			"build on the Simulator (udid), refreshing an older copy of the same bundle. Reserve a lane first when asked (lane with operation up and launch=false). " +
 			"The build command names no port, because Expo CLI refuses --port with --no-bundler, and the build opens the app against port 8081: " +
-			"after it, call lane with operation launch, the lane-id, and restart, so the app starts with the lane's Metro; the recommendation leaves restart out for a lane started without an ios.bundleIdentifier in app.json, which cannot restart the app, " +
+			"after it, call lane with operation launch, the lane-id, and restart, so the app starts with the lane's Metro; the recommendation leaves restart out for a lane started without an ios.bundleIdentifier, which cannot restart the app, " +
 			"and gives a url for a lane started without a URL scheme. worktree is the absolute app directory; configuration Debug (default) " +
 			"or Release. A first native build takes 5-15 minutes; tell the user it is running rather than waiting " +
 			"silently, and do not restart it. If the user asked you not to build, report the command instead.",
@@ -289,10 +285,13 @@ func resourceTemplates() []map[string]any {
 	}
 }
 
+type resourceRequest struct {
+	URI  string      `json:"uri"`
+	Meta requestMeta `json:"_meta"`
+}
+
 func (server *Server) readResource(ctx context.Context, params json.RawMessage) (any, *rpcError) {
-	var request struct {
-		URI string `json:"uri"`
-	}
+	var request resourceRequest
 	if err := json.Unmarshal(params, &request); err != nil || request.URI == "" {
 		return nil, &rpcError{Code: codeInvalidParams, Message: "resources/read needs a uri"}
 	}
@@ -303,35 +302,35 @@ func (server *Server) readResource(ctx context.Context, params json.RawMessage) 
 	path := strings.TrimPrefix(request.URI, scheme)
 	switch {
 	case path == "simulators":
-		return server.jsonResource(ctx, request.URI, protocol.CommandSimulators, map[string]any{})
+		return server.jsonResource(ctx, request, protocol.CommandSimulators, map[string]any{})
 	case path == "lanes":
-		return server.jsonResource(ctx, request.URI, protocol.CommandLane, map[string]any{"operation": "ls"})
+		return server.jsonResource(ctx, request, protocol.CommandLane, map[string]any{"operation": "ls"})
 	case path == "supabase":
-		return server.jsonResource(ctx, request.URI, protocol.CommandSupabase, map[string]any{"operation": "ls"})
+		return server.jsonResource(ctx, request, protocol.CommandSupabase, map[string]any{"operation": "ls"})
 	case path == "agents":
-		return server.jsonResource(ctx, request.URI, protocol.CommandAgents, map[string]any{})
+		return server.jsonResource(ctx, request, protocol.CommandAgents, map[string]any{})
 	case strings.HasPrefix(path, "screen/"):
 		udid := strings.TrimPrefix(path, "screen/")
 		if !command.ValidUDID(udid) {
 			return nil, &rpcError{Code: codeInvalidParams, Message: "screen resources are addressed by Simulator UDID"}
 		}
-		return server.screenResource(ctx, request.URI, strings.ToUpper(udid))
+		return server.screenResource(ctx, request, strings.ToUpper(udid))
 	}
 	return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown resource %q", request.URI)}
 }
 
-func (server *Server) jsonResource(ctx context.Context, uri string, kind protocol.Command, arguments map[string]any) (any, *rpcError) {
-	result, rpcErr := server.run(ctx, kind, arguments)
+func (server *Server) jsonResource(ctx context.Context, request resourceRequest, kind protocol.Command, arguments map[string]any) (any, *rpcError) {
+	result, rpcErr := server.run(ctx, request.Meta, kind, arguments)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 	return map[string]any{
-		"contents": []any{map[string]any{"uri": uri, "mimeType": "application/json", "text": compact(result)}},
+		"contents": []any{map[string]any{"uri": request.URI, "mimeType": "application/json", "text": compact(result)}},
 	}, nil
 }
 
-func (server *Server) screenResource(ctx context.Context, uri string, udid string) (any, *rpcError) {
-	result, rpcErr := server.run(ctx, protocol.CommandCapture, map[string]any{"udid": udid, "format": "jpeg"})
+func (server *Server) screenResource(ctx context.Context, request resourceRequest, udid string) (any, *rpcError) {
+	result, rpcErr := server.run(ctx, request.Meta, protocol.CommandCapture, map[string]any{"udid": udid, "format": "jpeg"})
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -356,18 +355,22 @@ func (server *Server) screenResource(ctx context.Context, uri string, udid strin
 		mimeType = "image/jpeg"
 	}
 	return map[string]any{
-		"contents": []any{map[string]any{"uri": uri, "mimeType": mimeType, "blob": base64.StdEncoding.EncodeToString(data)}},
+		"contents": []any{map[string]any{"uri": request.URI, "mimeType": mimeType, "blob": base64.StdEncoding.EncodeToString(data)}},
 	}, nil
 }
 
 // run executes a command for a resource read, mapping failures to JSON-RPC
 // errors since resources have no isError channel.
-func (server *Server) run(ctx context.Context, kind protocol.Command, arguments map[string]any) (json.RawMessage, *rpcError) {
-	parsed, err := command.Build(kind, arguments, server.config.Lookup)
+func (server *Server) run(ctx context.Context, meta requestMeta, kind protocol.Command, arguments map[string]any) (json.RawMessage, *rpcError) {
+	lookup, rpcErr := server.requestLookup(meta)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	parsed, err := command.Build(kind, arguments, lookup)
 	if err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
 	}
-	response, err := server.send(ctx, parsed)
+	response, err := server.send(ctx, parsed, lookup)
 	if err != nil {
 		code, message, _, recovery := classifyTransportError(err)
 		return nil, &rpcError{Code: codeInternal, Message: fmt.Sprintf("%s: %s", code, message), Data: map[string]any{"recovery": recovery}}

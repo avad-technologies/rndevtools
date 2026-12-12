@@ -105,7 +105,7 @@ const COMPATIBILITY: SimHelperCompatibility = {
 		hostArchitecture: 'arm64',
 		helperVersion: '0.1.0',
 		helperBuildCommit: 'a'.repeat(40),
-		catalogVersion: 'simslim-v0.14.0-7e374b38-rndevtools.1-presets.3',
+		catalogVersion: 'simslim-v0.16.0-364ace33-rndevtools.1-presets.3',
 	},
 	verifiedOperations: [],
 };
@@ -178,18 +178,18 @@ class FakeHelper implements SlimmingHelperProvider {
 			protocolVersion: 2 as const,
 			platform: 'darwin' as const,
 			architecture: 'arm64' as const,
-			catalogVersion: 'simslim-v0.14.0-7e374b38-rndevtools.1-presets.3',
+			catalogVersion: 'simslim-v0.16.0-364ace33-rndevtools.1-presets.3',
 			catalogSource: {
 				repository: 'https://github.com/MobAI-App/simslim' as const,
 				commit: 'b'.repeat(40),
 				profilesSha256: 'c'.repeat(64),
 				patchSet: 'rndevtools.1' as const,
 				upstreamSourceManifestSha256:
-					'cd8843eca8ac08e7b44fcab27582bc8d76ca29ee80a8334e6873c3c7dd568056' as const,
+					'eaef517f10003175de281c725eabd0d83c8a6ae14b896fa4b0c5ea268bda2673' as const,
 				patchSha256:
-					'045c1b21248398f066d20766bf178dc307fdee3ca5ef5fcea11f889dcddc1063' as const,
+					'25f6b0cd7dd7592495c5343d1dc17d73cfbbf3650cb627676533157f70b9a59f' as const,
 				vendoredSourceManifestSha256:
-					'f5082751ccb44251861356158fce6a88a5c736dfe52844929db77bacf99af694' as const,
+					'cdc109bdd20840b12afb762103e5a1a3616483078307eede11410c1b46fc83fc' as const,
 			},
 			capabilities: {
 				operations: [
@@ -231,7 +231,7 @@ class FakeHelper implements SlimmingHelperProvider {
 		}))
 	);
 	listProfiles = vi.fn(async () => ({
-		catalogVersion: 'simslim-v0.14.0-7e374b38-rndevtools.1-presets.3',
+		catalogVersion: 'simslim-v0.16.0-364ace33-rndevtools.1-presets.3',
 		categories: [
 			{
 				id: 'telemetry',

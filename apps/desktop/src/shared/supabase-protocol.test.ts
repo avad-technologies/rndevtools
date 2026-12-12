@@ -2325,6 +2325,13 @@ describe('global, repository, request and clean-up availability', () => {
 		expect(supabaseRepositoryActionAvailability(app, 'recheck', ctx)).toEqual({
 			allowed: true,
 		});
+		expect(
+			supabaseRepositoryActionAvailability(
+				{ ...app, cli: { ...app.cli, version: '3.6.0' } },
+				'prepare',
+				ctx
+			)
+		).toEqual({ allowed: true });
 		expect(supabaseRepositoryActionAvailability(app, 'prepare', ctx)).toEqual({
 			allowed: false,
 			check: 'state',

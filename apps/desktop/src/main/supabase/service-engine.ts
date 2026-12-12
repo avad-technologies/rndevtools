@@ -58,6 +58,7 @@ import {
 import {
 	MainOnlyCredentials,
 	parseSupabaseStackDestroy,
+	parseSupabaseStackInstall,
 	parseSupabaseStackList,
 	parseSupabaseStackLogs,
 	parseSupabaseStackPrepare,
@@ -3696,9 +3697,20 @@ export class SupabaseEngine implements SupabaseServiceApi {
 				),
 			};
 		}
+		// CLI v3 --stack accepts names. An unknown ID on start would create
+		// a named stack, so resume only from this worktree's current branch.
+		const fromProject =
+			cli.dialect.gate !== 'unsupported' && cli.dialect.selector === '--stack';
+		if (
+			fromProject &&
+			input.stackId !== undefined &&
+			input.stackId !== facts.expectedStackId
+		) {
+			return { ok: false, error: this.errorView(supabaseBranchMovedError()) };
+		}
 		const leasedPorts = await this.#startOverrides(facts);
 		const operation: SupabaseCliOperation =
-			input.mode === 'create' || input.stackId === undefined
+			fromProject || input.mode === 'create' || input.stackId === undefined
 				? {
 						kind: 'stack.start',
 						workdir: detection.projectRoot,
@@ -3715,7 +3727,9 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		const delays: number[] = [...BUSY_RETRY_DELAYS_MS];
 		let partialRetried = false;
 		let portRetried = false;
-		const check = input.precondition;
+		const check =
+			input.precondition ??
+			(fromProject ? () => this.#stillOnHead(facts) : undefined);
 		const refused = { value: false };
 		const precondition = check
 			? async () => {
@@ -4189,8 +4203,8 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	}
 
 	/**
-	 * `stack prepare --runtime native` on a managed worktree, then a stop of
-	 * the stack it registered: the services are downloaded once.
+	 * CLI v3 installs artifacts without creating a stack. CLI v2 prepares
+	 * a stack, which needs to be stopped afterwards.
 	 */
 	async prepareStep(
 		facts: SupabaseWorktreeFacts,
@@ -4209,6 +4223,38 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			};
 		}
 		job.step('download', 'current');
+		if (cli.dialect.gate !== 'unsupported' && cli.dialect.features.install) {
+			const installed = await this.#runLifecycle(
+				cli,
+				{ kind: 'stack.install', workdir: detection.projectRoot },
+				parseSupabaseStackInstall,
+				job,
+				{ label: 'prepare', precondition: () => this.#stillOnHead(facts) }
+			);
+			if (!installed.ok) {
+				const error = this.errorView(installed.error);
+				job.step('download', 'failed', error.title);
+				return { ok: false, error };
+			}
+			job.step('download', 'done');
+			this.#cache = { state: 'warm', measuredAt: this.now() };
+			return { ok: true };
+		}
+		// Legacy prepare registers an owner and stops it afterwards. Never
+		// let that stop a live stack or a stack this desktop does not own.
+		const expected = facts.expectedStackId;
+		if (
+			!expected ||
+			this.isLive(expected) ||
+			(this.entry(expected) && !this.stackStore.record(expected))
+		) {
+			const error = supabaseDesktopError(
+				'refused',
+				'Pre-download needs an unused worktree or a stopped managed stack.'
+			);
+			job.step('download', 'failed', error.title);
+			return { ok: false, error };
+		}
 		const outcome = await this.#runLifecycle(
 			cli,
 			{
@@ -4218,7 +4264,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			},
 			parseSupabaseStackPrepare,
 			job,
-			{ label: 'prepare' }
+			{ label: 'prepare', precondition: () => this.#stillOnHead(facts) }
 		);
 		if (!outcome.ok) {
 			const error = this.errorView(outcome.error);
@@ -4227,6 +4273,9 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		}
 		job.step('download', 'done');
 		const stackId = outcome.value.id;
+		if (stackId !== expected) {
+			return { ok: false, error: this.errorView(supabaseBranchMovedError()) };
+		}
 		if (!this.stackStore.record(stackId)) {
 			await this.stackStore.upsertRecord({
 				id: stackId,
@@ -4291,11 +4340,10 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			);
 		}
 		if (facts.mode.value === 'observed') {
-			const code: SupabaseEnsureRefusal['agentCode'] = !detection.stackFlag
-				.optedIn
-				? 'stack_flag_missing'
-				: detection.configConflict
-					? 'config_conflict'
+			const code: SupabaseEnsureRefusal['agentCode'] = detection.configConflict
+				? 'config_conflict'
+				: !detection.stackFlag.optedIn
+					? 'stack_flag_missing'
 					: facts.cli && !facts.cli.ok
 						? 'cli_missing'
 						: 'cli_unverified';

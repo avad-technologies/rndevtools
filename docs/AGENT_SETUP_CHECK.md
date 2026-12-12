@@ -83,6 +83,46 @@ When running without the SessionEnd hook, explicitly close a completed lane or r
 and doctor against the bundled CLI. It does not change simulator/database state
 or establish which tools an already-running Claude/Codex chat has loaded.
 
+## Embedded Simulator viewers
+
+To install MCP, skills and guidance without changing shell hooks or command
+rules, run `rndevtools setup --agents codex,claude --no-hook`. An existing
+disabled registration stays disabled. Use **Repair Codex connection** in
+the setup check to enable it explicitly. Reload each client, then run
+`rndevtools agent-check --operation probe`. The check can still suggest
+the optional hooks and command rules after both connections are configured.
+
+Keep a viewer installed when it can attach to a device by UDID. An overlapping
+tool registration alone does not establish a conflict. Follow the
+[shared Simulator workflow](../apps/desktop/README.md#share-a-simulator-with-an-embedded-viewer)
+to check the lane without acquiring a hold or relaunching the app.
+
+For clients outside the setup list, use the desktop's
+`Contents/Resources/native/rndevtools` executable as a stdio MCP server with
+the single argument `mcp` if the client supports it. Give each independent
+session a unique `RNDEVTOOLS_AGENT_SESSION_ID` if the client does not provide
+a session ID. Keep that ID stable across the session's commands and release
+its holds when done. Viewer support and MCP support are independent.
+
+## Verify independent sessions
+
+Open two different app worktrees and run one agent in each. Check the native
+plan in both directories first. In each session use its own app directory for
+`lane --operation up` and `lane --operation status`. Compare the two lane IDs,
+Simulator UDIDs and Metro ports. Use `agents` to check that each hold belongs
+to the expected session. A second session targeting the same worktree should
+see the existing owner. Use that device as a viewer or choose another checkout.
+
+Codex can send a thread ID on each MCP request. Claude Code supplies its
+session ID to the subprocess. If the reported owner starts with `mcp-`, check
+the client configuration and use the CLI from the agent's own shell for
+independent work. A shared fallback ID cannot distinguish two chats.
+
+Some headless Claude Code sessions have no entry in Claude's session registry.
+An RN Devtools request with that exact session ID counts as recent activity.
+When discovery is available, ten minutes of silence from an unlisted session
+can release its holds. Check ownership again before resuming after a pause.
+
 ## Local CLI
 
 ```sh

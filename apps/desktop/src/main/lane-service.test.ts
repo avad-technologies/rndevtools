@@ -144,6 +144,7 @@ class FakeSimulator implements LaneSimulatorPort {
 	installedApps: string[] | undefined;
 	/** When set, a boot's job finishes only once this settles. */
 	bootGate: Promise<unknown> | undefined;
+	bootWarnings: string[] | undefined;
 	onBootStarted: (() => void) | undefined;
 	/** What every `url.open` job reports it could not do, as it completes. */
 	openWarnings: string[] | undefined;
@@ -159,7 +160,9 @@ class FakeSimulator implements LaneSimulatorPort {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	};
-	runAction = (action: SimulatorAction): SimulatorActionReceipt => {
+	runAction: LaneSimulatorPort['runAction'] = (
+		action: SimulatorAction
+	): SimulatorActionReceipt => {
 		this.actions.push(action);
 		const jobId = `simulator-${this.actions.length}`;
 		const failure = this.failNext ?? this.failKinds[action.kind];
@@ -176,6 +179,9 @@ class FakeSimulator implements LaneSimulatorPort {
 				finishedAt: 2,
 				message: failure ?? 'done',
 				deviceUdid: 'udid' in action ? action.udid : undefined,
+				...(action.kind === 'device.boot' && this.bootWarnings
+					? { warnings: this.bootWarnings }
+					: {}),
 				...(action.kind === 'url.open' && this.openWarnings
 					? { warnings: this.openWarnings }
 					: {}),
@@ -658,6 +664,28 @@ describe('LaneService', () => {
 		expect(service.getState().repositories).toEqual([REPO]);
 	});
 
+	it('reports viewer warnings when a new or resumed lane boots its Simulator', async () => {
+		healthyMetro();
+		const up = (actionId: string) =>
+			service.runOperation({
+				actionId,
+				kind: 'lane.start',
+				worktreePath: WORKTREE,
+				simulatorUdid: UDID,
+				environment: 'development',
+				launch: false,
+			});
+		simulator.bootWarnings = ['Simulator window could not open.'];
+		const started = await up('new');
+		expect(started.completed).toBe(true);
+		expect(started.warnings).toEqual(simulator.bootWarnings);
+		simulator.state = simulatorState([{ udid: UDID, state: 'shutdown' }]);
+		simulator.bootWarnings = ['DeviceHub window could not open.'];
+		const resumed = await up('resume');
+		expect(resumed.lane?.id).toBe(started.lane?.id);
+		expect(resumed.warnings).toEqual(simulator.bootWarnings);
+	});
+
 	it('does not boot an already-booted simulator', async () => {
 		metro.healthyPorts.add(8_100);
 		await service.runOperation({
@@ -690,6 +718,7 @@ describe('LaneService', () => {
 		expect(metro.started).toHaveLength(1);
 
 		// Metro still healthy: nothing restarts, the same lane comes back.
+		const portProbe = vi.spyOn(metro, 'isPortFree');
 		const again = await service.runOperation({
 			actionId: 'op-2',
 			kind: 'lane.start',
@@ -700,6 +729,8 @@ describe('LaneService', () => {
 		});
 		expect(again.completed).toBe(true);
 		expect(again.lane?.id).toBe(laneId);
+		expect(portProbe).not.toHaveBeenCalled();
+		portProbe.mockRestore();
 		expect(metro.started).toHaveLength(1);
 		expect(service.getState().lanes).toHaveLength(1);
 
@@ -1377,6 +1408,8 @@ describe('LaneService', () => {
 		});
 		expect(receipt.completed).toBe(false);
 		expect(receipt.error).toMatch(/exited before it became ready/);
+		expect(receipt.error).toContain('lane.envNames');
+		expect(receipt.error).toContain('.env.local');
 		expect(service.getState().lanes).toHaveLength(1);
 		expect(simulator.actions.map((action) => action.kind)).toEqual([
 			'device.boot',
@@ -1856,7 +1889,7 @@ describe('LaneService', () => {
 			});
 			expect(up).toMatchObject({
 				completed: false,
-				error: `Lane ${laneId} is stopping. Wait for that stop to finish: \`rndevtools lane --operation down --lane-id ${laneId}\` waits for it and says how it ended. Then run \`rndevtools lane --operation up --worktree ${WORKTREE} --environment staging\` to start the app's lane again.`,
+				error: `Lane ${laneId} is stopping. Wait for that stop to finish: \`rndevtools lane --operation down --lane-id ${laneId}\` waits for it and says how it ended. Then run \`rndevtools lane --operation up --worktree ${WORKTREE} --environment staging --backend off\` to start the app's lane again.`,
 			});
 			expect(up).not.toHaveProperty('lane');
 		} finally {
@@ -2358,7 +2391,7 @@ describe('LaneService', () => {
 				// so the receipt names no lane for one.
 				expect(launched).toMatchObject({
 					completed: false,
-					error: `Lane ${laneId} is stopping. Wait for that stop to finish: \`rndevtools lane --operation down --lane-id ${laneId}\` waits for it and says how it ended. Then run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start the app's lane again.`,
+					error: `Lane ${laneId} is stopping. Wait for that stop to finish: \`rndevtools lane --operation down --lane-id ${laneId}\` waits for it and says how it ended. Then run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start the app's lane again.`,
 				});
 				expect(launched).not.toHaveProperty('lane');
 				expect(service.getState().lanes.map((lane) => lane.id)).toEqual([
@@ -3211,6 +3244,10 @@ describe('LaneService', () => {
 		}
 
 		it('never share a Simulator or a port', async () => {
+			simulator.state = simulatorState([
+				{ udid: UDID, state: 'shutdown' },
+				{ udid: OTHER_UDID, state: 'shutdown' },
+			]);
 			const receipts = await Promise.all([up(WORKTREE), up(OTHER_WORKTREE)]);
 			expect(receipts.map((receipt) => receipt.completed)).toEqual([
 				true,
@@ -3223,8 +3260,10 @@ describe('LaneService', () => {
 			expect(service.getState().lanes).toHaveLength(2);
 		});
 
-		it('give the one free booted Simulator to one lane and park the other start', async () => {
-			simulator.state = simulatorState([{ udid: OTHER_UDID, state: 'booted' }]);
+		it('give the one free shut-down Simulator to one lane and park the other start', async () => {
+			simulator.state = simulatorState([
+				{ udid: OTHER_UDID, state: 'shutdown' },
+			]);
 			const receipts = await Promise.all([up(WORKTREE), up(OTHER_WORKTREE)]);
 			const lanes = lanesOf(receipts);
 			expect(lanes).toHaveLength(1);
@@ -3397,7 +3436,7 @@ describe('LaneService', () => {
 			});
 			expect(result.completed).toBe(false);
 			expect(result.error).toBe(
-				`Metro isn't running for lane ${laneId}. Run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start it again.`
+				`Metro isn't running for lane ${laneId}. Run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start it again.`
 			);
 			expect(result.lane).toMatchObject({ id: laneId, metro: 'stopped' });
 			expect(simulator.actions).toEqual([]);
@@ -3432,7 +3471,7 @@ describe('LaneService', () => {
 			});
 			expect(result.completed).toBe(false);
 			expect(result.error).toBe(
-				`Metro isn't running for lane ${laneId}. Run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start it again.`
+				`Metro isn't running for lane ${laneId}. Run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start it again.`
 			);
 			expect(simulator.actions).toHaveLength(opened);
 			// The receipt and the lane say so, so the retry an agent is given
@@ -3450,7 +3489,7 @@ describe('LaneService', () => {
 					{ interrupted: false, backendFailed: false }
 				)
 			).toContain(
-				`run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start Metro again and open the dev client.`
+				`run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start Metro again and open the dev client.`
 			);
 		});
 
@@ -3476,7 +3515,7 @@ describe('LaneService', () => {
 			});
 			expect(result.completed).toBe(false);
 			expect(result.error).toBe(
-				`Metro isn't running for lane ${started.lane?.id}. Run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start it again.`
+				`Metro isn't running for lane ${started.lane?.id}. Run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start it again.`
 			);
 			expect(verify).toHaveBeenCalledWith(
 				started.lane?.metroPid,
@@ -3836,7 +3875,7 @@ describe('LaneService', () => {
 			expect(service.getState().lanes[0]?.metro).toBe('starting');
 		});
 
-		it("restarts a dead lane's Metro instead of trusting another packager on its port", async () => {
+		it("leaves another tool's packager alone when it took a dead lane's port", async () => {
 			metro.healthyPorts.add(8_100);
 			const first = await service.runOperation({
 				actionId: 'op-1',
@@ -3848,6 +3887,9 @@ describe('LaneService', () => {
 			});
 			metro.deadPids.add(first.lane?.metroPid as number);
 			metro.listeners.set(8_100, 31_337);
+			metro.busyPorts.add(8_100);
+			simulator.state = simulatorState([{ udid: UDID, state: 'shutdown' }]);
+			const actions = simulator.actions.length;
 			const again = await service.runOperation({
 				actionId: 'op-2',
 				kind: 'lane.start',
@@ -3856,9 +3898,62 @@ describe('LaneService', () => {
 				environment: 'development',
 				launch: false,
 			});
+			expect(again.completed).toBe(false);
+			expect(again.error).toContain('Metro port 8100 is already in use');
 			expect(again.lane?.id).toBe(first.lane?.id);
+			expect(simulator.actions).toHaveLength(actions);
+			expect(metro.started).toHaveLength(1);
+			expect(metro.stopped).toEqual([]);
+			expect(metro.listeners.get(8_100)).toBe(31_337);
+
+			metro.busyPorts.clear();
+			metro.listeners.delete(8_100);
+			const retry = await service.runOperation({
+				actionId: 'op-3',
+				kind: 'lane.start',
+				worktreePath: WORKTREE,
+				simulatorUdid: UDID,
+				environment: 'development',
+				launch: false,
+			});
+			expect(retry.completed).toBe(true);
+			expect(retry.lane?.id).toBe(first.lane?.id);
 			expect(metro.started).toHaveLength(2);
-			expect(again.lane?.metroPid).not.toBe(first.lane?.metroPid);
+			expect(retry.lane?.metroPid).not.toBe(first.lane?.metroPid);
+		});
+
+		it('does not respawn Metro if the lane stopped during the final port check', async () => {
+			const up = () =>
+				service.runOperation({
+					actionId: 'op-port-race',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+				});
+			const first = await up();
+			metro.deadPids.add(first.lane?.metroPid as number);
+			const checking = deferred<void>();
+			const release = deferred<boolean>();
+			const probe = vi
+				.spyOn(metro, 'isPortFree')
+				.mockResolvedValueOnce(true)
+				.mockImplementationOnce(() => {
+					checking.resolve();
+					return release.promise;
+				});
+			const resume = up();
+			try {
+				await checking.promise;
+				await service.stopLane(first.lane?.id as string);
+			} finally {
+				release.resolve(true);
+				probe.mockRestore();
+			}
+			expect((await resume).completed).toBe(false);
+			expect(metro.started).toHaveLength(1);
+			expect(service.getState().lanes).toEqual([]);
 		});
 
 		it("reports ready on reconcile only for the lane's own Metro", async () => {
@@ -4527,6 +4622,22 @@ describe('LaneService', () => {
 			} finally {
 				stop.mockRestore();
 			}
+		});
+
+		it('rechecks the port after boot and releases a new lane when another tool took it', async () => {
+			simulator.onBootStarted = () => {
+				metro.busyPorts.add(8_100);
+			};
+			const receipt = await up();
+			expect(receipt.completed).toBe(false);
+			expect(receipt.error).toContain('Metro port 8100 is already in use');
+			expect(kinds()).toEqual(['device.boot']);
+			expect(metro.started).toEqual([]);
+			expect(metro.stopped).toEqual([]);
+			expect(lanes.getState().lanes).toEqual([]);
+			expect(backends.detached).toContain(backends.ensured[0]?.laneId);
+			const retry = await up({ launch: false });
+			expect(retry.lane?.port).toBe(8_101);
 		});
 
 		it('ensures the backend while the Simulator boots, then hands Metro exactly the mapped public names', async () => {
@@ -5600,12 +5711,36 @@ describe('LaneService', () => {
 			});
 		}
 
-		it('prefers a free booted device when no Simulator is named', async () => {
+		it('leaves a booted device for its external viewer when no Simulator is named', async () => {
 			const receipt = await up();
 			expect(receipt.completed).toBe(true);
 			// OTHER_UDID is booted in the fixture, UDID is shut down.
-			expect(receipt.lane?.simulatorUdid).toBe(OTHER_UDID);
+			expect(receipt.lane?.simulatorUdid).toBe(UDID);
 			expect(receipt.deviceRequest).toBeUndefined();
+		});
+
+		it('parks instead of taking a running device and accepts an explicit retry without a stale clone request', async () => {
+			simulator.state = simulatorState([{ udid: OTHER_UDID, state: 'booted' }]);
+			const waiting = await up();
+			expect(waiting.deviceRequest?.message).toContain('exact --udid');
+			expect(simulator.actions).toEqual([]);
+			expect(metro.started).toEqual([]);
+			const selected = await up({ simulatorUdid: OTHER_UDID });
+			expect(selected.lane?.simulatorUdid).toBe(OTHER_UDID);
+			expect((await up()).lane?.id).toBe(selected.lane?.id);
+			expect(service.getState().deviceRequests[0]).toMatchObject({
+				id: waiting.deviceRequest?.id,
+				status: 'dismissed',
+			});
+			expect(simulator.actions).toEqual([]);
+			expect(metro.started).toHaveLength(1);
+		});
+
+		it('never automatically takes a device in transition', async () => {
+			for (const device of simulator.state.devices) device.state = 'booting';
+			expect((await up()).deviceRequest?.status).toBe('pending');
+			expect(simulator.actions).toEqual([]);
+			expect(metro.started).toEqual([]);
 		});
 
 		it('skips devices other sessions hold and devices with lanes', async () => {
@@ -5646,6 +5781,41 @@ describe('LaneService', () => {
 			expect(again.lane?.id).toBe(first.lane?.id);
 			expect(service.getState().lanes).toHaveLength(1);
 		});
+
+		it.each([
+			{
+				change: 'a variant change',
+				identity: { scheme: 'exampledev', bundleIdentifier: 'com.example.dev' },
+			},
+			{ change: 'removing the app config', identity: {} },
+			{
+				change: 'losing the scheme',
+				identity: { bundleIdentifier: 'com.example.app' },
+			},
+		])(
+			'prevents a stale lane from terminating the old app after $change',
+			async ({ identity }) => {
+				const started = await up({ simulatorUdid: OTHER_UDID, backend: 'off' });
+				const laneId = started.lane?.id as string;
+				metro.healthyPorts.add(8100);
+				worktrees.identity = identity;
+				for (const receipt of [
+					await up({ launch: true }),
+					await service.runOperation({
+						actionId: 'stale-app',
+						kind: 'lane.launch',
+						laneId,
+						restart: true,
+					}),
+				]) {
+					expect(receipt.completed).toBe(false);
+					expect(receipt.error).toContain('iOS identity changed');
+					expect(receipt.error).toContain(`--backend off --udid ${OTHER_UDID}`);
+				}
+				expect(simulator.actions).toEqual([]);
+				expect(metro.started).toHaveLength(1);
+			}
+		);
 
 		it('parks a device request when nothing is free, and the user settles it', async () => {
 			// Take both devices with lanes for other apps.
@@ -6018,7 +6188,7 @@ describe('LaneService', () => {
 				)
 			);
 			expect(request?.message).toContain(
-				` Metro on port ${settled.lane?.port} is still running. The lane keeps its Simulator and port ${settled.lane?.port}. Once the cause is fixed, run \`rndevtools lane --operation up --worktree ${THIRD_WORKTREE}\` to launch it again; it starts Metro again first if Metro exited. \`rndevtools lane --operation log --lane-id ${laneId}\` shows Metro's output.`
+				` Metro on port ${settled.lane?.port} is still running. The lane keeps its Simulator and port ${settled.lane?.port}. Once the cause is fixed, run \`rndevtools lane --operation up --worktree ${THIRD_WORKTREE} --backend off\` to launch it again; it starts Metro again first if Metro exited. \`rndevtools lane --operation log --lane-id ${laneId}\` shows Metro's output.`
 			);
 			// Settled once, it cannot be settled again into a second lane.
 			const again = await service.runOperation({
@@ -6074,7 +6244,7 @@ describe('LaneService', () => {
 			// The restart the start asked for goes with its retry.
 			expect(message).toMatch(
 				new RegExp(
-					`run \`rndevtools lane --operation up --worktree ${THIRD_WORKTREE} --restart\` to launch it again; it starts Metro again first if Metro exited\\. \`rndevtools lane --operation log --lane-id ${settled.lane?.id}\` shows Metro's output\\.$`
+					`run \`rndevtools lane --operation up --worktree ${THIRD_WORKTREE} --backend off --restart\` to launch it again; it starts Metro again first if Metro exited\\. \`rndevtools lane --operation log --lane-id ${settled.lane?.id}\` shows Metro's output\\.$`
 				)
 			);
 		});
@@ -6392,7 +6562,7 @@ describe('LaneService', () => {
 				expect(missing.receipt.completed).toBe(false);
 				const laneId = missing.receipt.lane?.id;
 				expect(missing.receipt.error).toContain(
-					`then \`rndevtools lane --operation launch --lane-id ${laneId} --url '<scheme>://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8100&disableOnboarding=1&disableAutoLaunch=1' --restart\`, with <scheme> the URL scheme the app registers: the build opens the app against port 8081, and the restart reopens it with this lane's Metro.`
+					`After installation run \`rndevtools lane --operation launch --lane-id ${laneId} --url '<scheme>://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8100&disableOnboarding=1&disableAutoLaunch=1' --restart\`, with <scheme> the URL scheme the app registers.`
 				);
 			});
 
@@ -6425,12 +6595,13 @@ describe('LaneService', () => {
 			});
 			expect(receipt.completed).toBe(false);
 			expect(receipt.error).toMatch(/com\.example\.app is not installed/);
-			// Expo CLI refuses --port with --no-bundler, so the build names no
-			// port and the restart afterwards points the app at this lane.
+			expect(receipt.lane?.metro).toBe('ready');
+			expect(receipt.lane?.lastLaunchedAt).toBeUndefined();
+			expect(receipt.error).toContain('matching cached install');
 			expect(receipt.error).toContain(
-				`run \`npx expo run:ios --device ${UDID} --no-bundler\` from the worktree, then \`rndevtools lane --operation launch --lane-id ${receipt.lane?.id} --restart\`: the build opens the app against port 8081, and the restart reopens it with this lane's Metro.`
+				`After installation run \`rndevtools lane --operation launch --lane-id ${receipt.lane?.id} --restart\``
 			);
-			expect(receipt.error).not.toMatch(/`npx expo run:ios[^`]*--port/);
+			expect(receipt.error).not.toContain('expo run:ios');
 			expect(receipt.error).toMatch(/Metro on port 8100 is still running/);
 			// The plan it asks for names this lane's app directory and Simulator.
 			expect(receipt.error).toContain(
@@ -6811,6 +6982,25 @@ describe('LaneService', () => {
 				expect(service.getState().lanes[0]?.lastLaunchedAt).toBe(now);
 			}
 		);
+
+		it('invalidates a queued termination and URL open when the lane releases the device', async () => {
+			const started = await start({ launch: false });
+			const laneId = started.lane?.id as string;
+			const run = simulator.runAction;
+			const guards: Array<() => void> = [];
+			simulator.runAction = (action, context) => {
+				if (action.kind === 'app.terminate' || action.kind === 'url.open') {
+					const guard = context?.assertLifecycleOwnership;
+					if (guard) guards.push(guard);
+				}
+				return run(action);
+			};
+			expect((await launch(laneId, { restart: true })).completed).toBe(true);
+			expect(guards).toHaveLength(2);
+			for (const guard of guards) expect(guard).not.toThrow();
+			await service.stopLane(laneId);
+			for (const guard of guards) expect(guard).toThrow('does not exist');
+		});
 
 		it('stops waiting for the terminate when the launch is cancelled, and cancels its job', async () => {
 			const started = await start({ launch: false });

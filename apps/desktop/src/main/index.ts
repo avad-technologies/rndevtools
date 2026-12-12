@@ -77,7 +77,9 @@ import { createBuildInsightsIpcHandlers } from './build-insights-ipc';
 import { BuildInsightsService } from './build-insights-service';
 import { BuildInsightsStore } from './build-insights-store';
 import { desktopActionConfirmationCopy } from './desktop-action-confirmation';
+import { installationDirectory } from './desktop-install';
 import { DesktopSettingsStore } from './desktop-settings-store';
+import { DesktopUpdater } from './desktop-updater';
 import { FailureHandoff, handoffOpens } from './failure-handoff';
 import { createFailureIpcHandlers } from './failure-ipc';
 import { FailureService } from './failure-service';
@@ -174,6 +176,9 @@ const broker = new DesktopBroker({
 	includeDemoDevice: process.env.RNDEVTOOLS_DEMO === 'true',
 });
 const windows = new Set<BrowserWindow>();
+const updater = new DesktopUpdater(app.getVersion(), (state) =>
+	broadcast(IPC_CHANNELS.updateStateChanged, state)
+);
 const confirmationStore = new ActionConfirmationStore();
 let brokerStopped = false;
 let shutdownStarted = false;
@@ -837,7 +842,23 @@ function registerIpc(
 			});
 			shell.showItemInFolder(cli.executablePath);
 		},
-		setupAgentCli: async () => {
+		setupAgentCli: async (event) => {
+			const owner = ownerWindow(event);
+			if (!owner) return;
+			const choice = await showMessageBox(owner, {
+				type: 'question',
+				message: 'Set up RN Devtools for coding agents?',
+				detail:
+					'This registers MCP and installs skills and instructions for Claude Code and Codex across projects. It also registers Cursor and Kiro if present and links the CLI in ~/.local/bin. Existing viewers stay in place.',
+				buttons: ['Cancel', 'Set up'],
+				defaultId: 0,
+				cancelId: 0,
+				checkboxLabel:
+					'Also install Claude Code hooks and Codex command rules for Simulator and Metro commands',
+				checkboxChecked: false,
+				noLink: true,
+			});
+			if (choice.response !== 1 || owner.isDestroyed()) return;
 			// The verified CLI edits the operator's own agent configuration; the
 			// desktop only launches it and relays its report. Mutations stay in
 			// the Go code, which is tested against each file format.
@@ -847,6 +868,7 @@ function registerIpc(
 			});
 			return runAgentCliSetup(cli.executablePath, agentConfigHome, {
 				doctor: agentSetupDoctor,
+				installShellRules: choice.checkboxChecked,
 			});
 		},
 	});
@@ -860,6 +882,27 @@ function registerIpc(
 	});
 	ipcMain.handle(IPC_CHANNELS.getAppearance, appearanceHandlers.getAppearance);
 	ipcMain.handle(IPC_CHANNELS.setAppearance, appearanceHandlers.setAppearance);
+	ipcMain.handle(IPC_CHANNELS.getUpdateState, (event) => {
+		assertTrustedRenderer(event);
+		return updater.state;
+	});
+	ipcMain.handle(IPC_CHANNELS.installUpdate, (event) => {
+		assertTrustedRenderer(event);
+		const owner = ownerWindow(event);
+		if (!owner) return updater.state;
+		return updater.request(async (version) => {
+			const answer = await showMessageBox(owner, {
+				type: 'question',
+				message: `Update RN Devtools to ${version}?`,
+				detail: `This replaces version ${app.getVersion()} with the signed release from AVAD Technologies. RN Devtools will restart and try to restore your active lanes. Running tasks will be interrupted.`,
+				buttons: ['Update and Restart', 'Cancel'],
+				cancelId: 1,
+				defaultId: 1,
+				noLink: true,
+			});
+			return answer.response === 0 && !owner.isDestroyed();
+		});
+	});
 	ipcMain.handle(IPC_CHANNELS.getBootstrap, (event): DesktopBootstrap => {
 		assertTrustedRenderer(event);
 		return {
@@ -1501,7 +1544,9 @@ if (!app.requestSingleInstanceLock()) {
 			});
 			await stagedCertificateStore.start();
 			registerSimulatorCaptureProtocol(captureStore);
+			const simulatorMutationCoordinator = new SimulatorMutationCoordinator();
 			const nativeHostClient = new NativeHostClient({
+				mutationCoordinator: simulatorMutationCoordinator,
 				resourceDirectory: nativeResourceDirectory,
 				appVersion: app.getVersion(),
 				compositionWorkspaceDirectory: path.join(
@@ -1515,7 +1560,6 @@ if (!app.requestSingleInstanceLock()) {
 				appVersion: app.getVersion(),
 				mutationBroker: nativeHostClient,
 			});
-			const simulatorMutationCoordinator = new SimulatorMutationCoordinator();
 			simulatorService = new SimulatorService({
 				captureStore,
 				nativeHostProvider: nativeHostClient,
@@ -1700,8 +1744,8 @@ if (!app.requestSingleInstanceLock()) {
 					agents: agentService,
 					supabase: supabaseService,
 					nativePlan: runNativePlan,
-					simulatorInput: (input, signal) =>
-						nativeHostClient.sendSimulatorInput(input, signal),
+					simulatorInput: (input, signal, assertAccess) =>
+						nativeHostClient.sendSimulatorInput(input, signal, assertAccess),
 					recipes: {
 						list: () => recipeService?.getState().recipes ?? [],
 						get: (recipeId) => recipeService?.getRecipe(recipeId) ?? null,
@@ -1814,6 +1858,15 @@ if (!app.requestSingleInstanceLock()) {
 				);
 			};
 			openWindow();
+			if (
+				app.isPackaged &&
+				process.platform === 'darwin' &&
+				process.arch === 'arm64' &&
+				process.env.RNDEVTOOLS_DISABLE_UPDATE_CHECK !== 'true' &&
+				installationDirectory(process.resourcesPath)
+			) {
+				void updater.check();
+			}
 
 			app.on('activate', () => {
 				if (!shutdownStarted && BrowserWindow.getAllWindows().length === 0) {
@@ -1839,6 +1892,7 @@ app.on('before-quit', (event) => {
 	event.preventDefault();
 	if (shutdownStarted) return;
 	shutdownStarted = true;
+	updater.stop();
 	supabaseStatePublisher.dispose();
 	// Running recipes cancel first: their teardown still needs the Simulator,
 	// slimming, and broker services, which stop once it has finished.

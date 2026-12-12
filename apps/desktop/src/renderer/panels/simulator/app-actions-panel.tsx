@@ -26,8 +26,14 @@ import {
 	Type,
 	Upload,
 } from 'lucide-react';
-import { type ComponentType, useEffect, useId, useMemo, useState } from 'react';
-import { InfoPopover, PanelHeader } from '@/components/ui';
+import {
+	type ComponentType,
+	type ReactNode,
+	useId,
+	useMemo,
+	useState,
+} from 'react';
+import { EmptyPanel, PanelHeader } from '@/components/ui';
 import { targetConfig } from '@/simulator/target-config';
 import type { SimulatorCapability } from '../../../shared/simulator-protocol';
 import {
@@ -35,7 +41,7 @@ import {
 	DenseVirtualList,
 	SimulatorTargetSelect,
 } from '../../components/simulator-ui';
-import { Badge, SearchControl, Toolbar } from '../../components/ui';
+import { SearchControl, Toolbar } from '../../components/ui';
 import {
 	type SimulatorActionInput,
 	useSimulatorRuntime,
@@ -48,6 +54,8 @@ type AppActionDefinition = {
 	label: string;
 	description: string;
 	category: ActionCategory;
+	requiresApp?: boolean;
+	buttonLabel?: string;
 	icon: ComponentType<{ className?: string }>;
 	config:
 		| 'url'
@@ -63,9 +71,10 @@ type AppActionDefinition = {
 const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'install-app',
+		buttonLabel: 'Choose .app…',
 		label: 'Install .app bundle',
 		description:
-			'Choose a local Simulator .app bundle through a native file dialog.',
+			'Choose an .app built for the iOS Simulator. Selecting the bundle starts installation on the device below.',
 		category: 'App',
 		icon: Download,
 		config: 'none',
@@ -74,7 +83,8 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'refresh-apps',
 		label: 'Refresh installed apps',
-		description: 'Reload installed application metadata for the exact target.',
+		description:
+			'Load the apps installed on this Simulator. System apps are excluded.',
 		category: 'App',
 		icon: RefreshCw,
 		config: 'none',
@@ -82,9 +92,10 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'launch-app',
+		requiresApp: true,
 		label: 'Launch app',
 		description:
-			'Launch the selected app with optional locale and debug controls.',
+			'Start the selected app. Leave the fields blank to use its current settings.',
 		category: 'App',
 		icon: Play,
 		config: 'launch',
@@ -92,9 +103,9 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'relaunch-app',
+		requiresApp: true,
 		label: 'Relaunch app',
-		description:
-			'Terminate and launch the selected app with the same overrides.',
+		description: 'Quit the selected app and reopen it with the settings below.',
 		category: 'App',
 		icon: RotateCw,
 		config: 'launch',
@@ -103,7 +114,7 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'open-deep-link',
 		label: 'Open deep link',
-		description: 'Launch a universal link or registered app URL scheme.',
+		description: 'Open an app link or web address on this Simulator.',
 		category: 'App',
 		icon: Link,
 		config: 'url',
@@ -112,7 +123,7 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'open-universal-link',
 		label: 'Open universal link',
-		description: 'Route an HTTPS URL through associated domains.',
+		description: 'Open an HTTPS address using the app’s associated domains.',
 		category: 'App',
 		icon: ExternalLink,
 		config: 'url',
@@ -120,8 +131,10 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'send-push-notification',
+		requiresApp: true,
 		label: 'Push notification',
-		description: 'Deliver an APNs payload to an installed app.',
+		description:
+			'Send a simulated APNs notification. Include an aps object in the JSON payload.',
 		category: 'App',
 		icon: Bell,
 		config: 'text',
@@ -129,9 +142,9 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'terminate-app',
+		requiresApp: true,
 		label: 'Terminate app',
-		description:
-			'End the selected app process without shutting down the target.',
+		description: 'Quit the selected app and leave the Simulator running.',
 		category: 'App',
 		icon: Command,
 		config: 'none',
@@ -139,6 +152,8 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'uninstall-app',
+		buttonLabel: 'Uninstall app…',
+		requiresApp: true,
 		label: 'Uninstall app',
 		description:
 			'Remove the selected app and its local data after confirmation.',
@@ -149,8 +164,9 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'reveal-app-container',
+		requiresApp: true,
 		label: 'Reveal app bundle',
-		description: 'Reveal the verified app container in Finder.',
+		description: 'Open the installed app bundle in Finder.',
 		category: 'Data',
 		icon: FolderOpen,
 		config: 'none',
@@ -158,8 +174,9 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'reveal-data-container',
+		requiresApp: true,
 		label: 'Reveal app data',
-		description: 'Reveal the verified data container in Finder.',
+		description: 'Open the app’s data directory in Finder.',
 		category: 'Data',
 		icon: FolderOpen,
 		config: 'none',
@@ -167,6 +184,7 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'reveal-group-containers',
+		requiresApp: true,
 		label: 'Reveal group containers',
 		description:
 			'Reveal the selected app’s verified group-container directory.',
@@ -177,9 +195,10 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'reveal-app-group',
+		requiresApp: true,
 		label: 'Reveal App Group',
 		description:
-			'Reveal one exact App Group container after native path verification.',
+			'Open a shared container in Finder using its App Group identifier.',
 		category: 'Data',
 		icon: FolderOpen,
 		config: 'text',
@@ -188,7 +207,7 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'set-location',
 		label: 'Set location',
-		description: 'Apply a coordinate or repeatable route preset.',
+		description: 'Set a fixed location until you change or clear it.',
 		category: 'Environment',
 		icon: MapPin,
 		config: 'location',
@@ -197,7 +216,8 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'simulate-route',
 		label: 'Built-in route',
-		description: 'Replay a deterministic waypoint route against Core Location.',
+		description:
+			'Start at the selected location and move through three waypoints, two seconds apart.',
 		category: 'Environment',
 		icon: Navigation,
 		config: 'location',
@@ -205,9 +225,9 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'import-gpx-route',
+		buttonLabel: 'Choose GPX file…',
 		label: 'Import GPX route',
-		description:
-			'Choose and stream a bounded GPX route through the native dialog.',
+		description: 'Choose a GPX file to simulate movement along its route.',
 		category: 'Environment',
 		icon: Upload,
 		config: 'none',
@@ -216,7 +236,8 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'clear-location',
 		label: 'Clear simulated location',
-		description: 'Restore the target’s default Core Location behavior.',
+		description:
+			'Stop the current simulation and let Core Location determine location again.',
 		category: 'Environment',
 		icon: MapPin,
 		config: 'none',
@@ -225,7 +246,7 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'set-appearance-light',
 		label: 'Light appearance',
-		description: 'Override the target interface style to light.',
+		description: 'Switch this Simulator to light mode.',
 		category: 'Environment',
 		icon: Sun,
 		config: 'none',
@@ -234,7 +255,7 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'set-appearance-dark',
 		label: 'Dark appearance',
-		description: 'Override the target interface style to dark.',
+		description: 'Switch this Simulator to dark mode.',
 		category: 'Environment',
 		icon: Moon,
 		config: 'none',
@@ -243,7 +264,8 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'override-status-bar',
 		label: 'Status bar preset',
-		description: 'Normalize time, network, battery, and carrier values.',
+		description:
+			'Set the clock to 9:41, show full Wi-Fi signal and set the battery to 100%.',
 		category: 'Environment',
 		icon: CloudSun,
 		config: 'none',
@@ -289,7 +311,7 @@ const APP_ACTIONS: AppActionDefinition[] = [
 		id: 'pasteboard-to-simulator',
 		label: 'Paste into simulator',
 		description:
-			'Synchronize the host pasteboard into the exact Simulator target.',
+			'Replace the Simulator clipboard with the contents of your Mac clipboard.',
 		category: 'Data',
 		icon: Clipboard,
 		config: 'none',
@@ -298,7 +320,8 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	{
 		id: 'pasteboard-from-simulator',
 		label: 'Copy from simulator',
-		description: 'Synchronize the exact Simulator pasteboard back to the host.',
+		description:
+			'Replace your Mac clipboard with the contents of the Simulator clipboard.',
 		category: 'Data',
 		icon: Clipboard,
 		config: 'none',
@@ -306,9 +329,10 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'add-root-certificate',
+		buttonLabel: 'Choose certificate…',
 		label: 'Add trusted certificate',
 		description:
-			'Choose a bounded certificate and add it to the Simulator keychain.',
+			'Choose a certificate to trust as a root on this Simulator. Review it before confirming.',
 		category: 'Data',
 		icon: KeyRound,
 		config: 'none',
@@ -316,6 +340,7 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'reset-keychain',
+		buttonLabel: 'Reset keychain…',
 		label: 'Reset keychain',
 		description:
 			'Remove all Simulator keychain entries after native confirmation.',
@@ -326,8 +351,10 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'grant-permission',
+		requiresApp: true,
 		label: 'Grant app permission',
-		description: 'Grant one scoped TCC permission to an installed app.',
+		description:
+			'Give the selected app access to one service on this Simulator.',
 		category: 'Accessibility',
 		icon: ShieldCheck,
 		config: 'permission',
@@ -335,8 +362,10 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'revoke-permission',
+		requiresApp: true,
 		label: 'Revoke app permission',
-		description: 'Revoke one scoped TCC permission from the selected app.',
+		description:
+			'Remove the selected app’s access to one service on this Simulator.',
 		category: 'Accessibility',
 		icon: ShieldCheck,
 		config: 'permission',
@@ -344,9 +373,11 @@ const APP_ACTIONS: AppActionDefinition[] = [
 	},
 	{
 		id: 'reset-permission',
+		buttonLabel: 'Reset permission…',
+		requiresApp: true,
 		label: 'Reset app permission state',
 		description:
-			'Reset one TCC permission for the selected installed app after native confirmation.',
+			'Clear a saved permission decision for the selected app. The app can request access again.',
 		category: 'Accessibility',
 		icon: ShieldCheck,
 		config: 'permission',
@@ -370,7 +401,10 @@ export function AppActionsPanel() {
 	const [selectedActionId, setSelectedActionId] = useState(
 		APP_ACTIONS[0]?.id ?? ''
 	);
-	const [selectedBundleIdentifier, setSelectedBundleIdentifier] = useState('');
+	const [selection, setSelection] = useState<{
+		udid: string;
+		bundleIdentifier: string;
+	}>();
 	const normalizedQuery = query.trim().toLowerCase();
 	const actions = useMemo(
 		() =>
@@ -387,8 +421,7 @@ export function AppActionsPanel() {
 		[category, normalizedQuery]
 	);
 	const selectedAction =
-		APP_ACTIONS.find((action) => action.id === selectedActionId) ??
-		APP_ACTIONS[0];
+		actions.find((action) => action.id === selectedActionId) ?? actions[0];
 	const installedApps = useMemo(
 		() =>
 			selectedDevice
@@ -398,23 +431,88 @@ export function AppActionsPanel() {
 				: [],
 		[selectedDevice, state.appsByDevice]
 	);
-	useEffect(() => {
-		if (
-			installedApps.some(
-				(app) => app.bundleIdentifier === selectedBundleIdentifier
-			)
-		) {
-			return;
-		}
-		setSelectedBundleIdentifier(installedApps[0]?.bundleIdentifier ?? '');
-	}, [installedApps, selectedBundleIdentifier]);
-
+	// A filter or a device change must never submit an action for a hidden row or a stale app.
+	const selectedApp = installedApps.find(
+		(app) =>
+			selection?.udid === selectedDevice?.udid &&
+			selection?.bundleIdentifier === app.bundleIdentifier
+	);
+	const targetReady = Boolean(
+		isBridgeAvailable &&
+			selectedDevice?.isAvailable &&
+			selectedDevice.state === 'booted'
+	);
+	const canLoadApps = targetReady && state.capability.features.apps;
+	const loadingApps = state.jobs.some(
+		(job) =>
+			job.kind === 'app.list' &&
+			job.deviceUdid === selectedDevice?.udid &&
+			!job.finishedAt
+	);
+	const hasAppList =
+		selectedDevice && state.appsByDevice[selectedDevice.udid] !== undefined;
+	const appPicker = (
+		<div className="sim-field">
+			<span>Installed app</span>
+			<div className="sim-app-picker">
+				<NativeSelect fullWidth>
+					<NativeSelect.Trigger
+						aria-label="Select installed application"
+						disabled={!canLoadApps || installedApps.length === 0 || loadingApps}
+						value={selectedApp?.bundleIdentifier ?? ''}
+						onChange={(event) => {
+							if (selectedDevice)
+								setSelection({
+									udid: selectedDevice.udid,
+									bundleIdentifier: event.currentTarget.value,
+								});
+						}}
+					>
+						<NativeSelect.Option value="">
+							{installedApps.length
+								? 'Choose an app'
+								: hasAppList
+									? 'No user apps installed'
+									: 'Apps not loaded'}
+						</NativeSelect.Option>
+						{installedApps.map((app) => (
+							<NativeSelect.Option
+								key={app.bundleIdentifier}
+								value={app.bundleIdentifier}
+							>
+								{app.displayName} · {app.bundleIdentifier}
+							</NativeSelect.Option>
+						))}
+						<NativeSelect.Indicator>
+							<ChevronDown className="h-3 w-3" />
+						</NativeSelect.Indicator>
+					</NativeSelect.Trigger>
+				</NativeSelect>
+				<Button
+					size="sm"
+					variant="secondary"
+					isDisabled={!canLoadApps || loadingApps}
+					onPress={() => {
+						if (canLoadApps && selectedDevice)
+							void runAction({ kind: 'app.list', udid: selectedDevice.udid });
+					}}
+				>
+					<RefreshCw size={14} className={loadingApps ? 'animate-spin' : ''} />
+					{loadingApps ? 'Loading…' : hasAppList ? 'Refresh' : 'Load apps'}
+				</Button>
+			</div>
+		</div>
+	);
 	return (
-		<section className="panel-root">
+		<section className="panel-root sim-actions-panel">
 			<PanelHeader
 				actions={<SimulatorTargetSelect />}
-				description="Compose safe, explicit simulator commands without adding debug code to the mobile app. Semantic input is capability-gated and always visible in the action receipt."
-				meta={`${APP_ACTIONS.length} actions`}
+				description="Choose a booted Simulator, then select an action. For app-specific actions, load the installed apps and choose one."
+				meta={
+					actions.length === APP_ACTIONS.length
+						? `${APP_ACTIONS.length} actions`
+						: `${actions.length} of ${APP_ACTIONS.length} actions`
+				}
 				title="App Actions"
 			/>
 			<BridgeUnavailableNotice />
@@ -443,81 +541,78 @@ export function AppActionsPanel() {
 						</NativeSelect.Indicator>
 					</NativeSelect.Trigger>
 				</NativeSelect>
-				<NativeSelect className="sim-filter-select" fullWidth={false}>
-					<NativeSelect.Trigger
-						aria-label="Select installed application"
-						disabled={installedApps.length === 0}
-						value={selectedBundleIdentifier}
-						onChange={(event) =>
-							setSelectedBundleIdentifier(event.currentTarget.value)
-						}
-					>
-						{installedApps.length === 0 ? (
-							<NativeSelect.Option value="">No app loaded</NativeSelect.Option>
-						) : (
-							installedApps.map((app) => (
-								<NativeSelect.Option
-									key={app.bundleIdentifier}
-									value={app.bundleIdentifier}
-								>
-									{app.displayName}
-								</NativeSelect.Option>
-							))
-						)}
-						<NativeSelect.Indicator>
-							<ChevronDown className="h-3 w-3" />
-						</NativeSelect.Indicator>
-					</NativeSelect.Trigger>
-				</NativeSelect>
-				<span className="sim-toolbar-meta">
-					{selectedDevice ? selectedDevice.name : 'Select a booted target'}
-				</span>
 			</Toolbar>
-			<div className="sim-action-layout">
-				<div className="sim-list-pane">
-					<DenseVirtualList
-						ariaLabel="Simulator app actions"
-						emptyDescription="Try a broader search or choose another category."
-						emptyTitle="No actions match"
-						items={actions}
-						getId={(action) => action.id}
-						rowHeight={62}
-						selectedId={selectedAction?.id}
-						textValue={(action) => action.label}
-						onSelect={(action) => setSelectedActionId(action.id)}
-						renderItem={(action) => {
-							const Icon = action.icon;
-							return (
-								<>
-									<div className="sim-list-leading">
-										<Icon className="h-3.5 w-3.5" />
-									</div>
-									<div className="sim-list-copy">
-										<strong>{action.label}</strong>
-										<span>{action.description}</span>
-									</div>
-									<Badge tone={actionCategoryTone(action.category)}>
-										{action.category}
-									</Badge>
-								</>
-							);
-						}}
-					/>
-				</div>
-				<div className="sim-detail-pane panel-scroll">
-					{selectedAction ? (
+			{!selectedAction ? (
+				<EmptyPanel
+					title="No actions match"
+					description="Try a broader search or choose another category."
+					action={
+						<Button
+							size="sm"
+							variant="secondary"
+							onPress={() => {
+								setCategory('All');
+								setQuery('');
+							}}
+						>
+							Clear filters
+						</Button>
+					}
+				/>
+			) : (
+				<div className="sim-action-layout">
+					<div className="sim-list-pane">
+						<DenseVirtualList
+							ariaLabel="Simulator app actions"
+							items={actions}
+							getId={(action) => action.id}
+							rowHeight={44}
+							selectedId={selectedAction.id}
+							textValue={(action) => action.label}
+							onSelect={(action) => setSelectedActionId(action.id)}
+							renderItem={(action) => {
+								const Icon = action.icon;
+								return (
+									<>
+										<Icon className="sim-action-symbol" />
+										<div className="sim-list-copy">
+											<strong>{action.label}</strong>
+										</div>
+										<span className="sim-action-category">
+											{action.category}
+										</span>
+									</>
+								);
+							}}
+						/>
+					</div>
+					<div className="sim-detail-pane panel-scroll">
 						<ActionWorkbench
-							key={selectedAction.id}
+							key={`${selectedDevice?.udid}:${selectedAction.id}`}
 							action={selectedAction}
-							bundleIdentifier={selectedBundleIdentifier || undefined}
+							bundleIdentifier={
+								canLoadApps && !loadingApps
+									? selectedApp?.bundleIdentifier
+									: undefined
+							}
+							appPicker={selectedAction.requiresApp ? appPicker : null}
+							appHint={
+								loadingApps
+									? 'Loading installed apps…'
+									: !canLoadApps
+										? 'App discovery is unavailable.'
+										: !hasAppList
+											? 'Load apps to choose an installed app.'
+											: installedApps.length
+												? 'Choose an installed app.'
+												: 'Install a development build first.'
+							}
 							featureAvailable={
 								selectedAction.feature
 									? state.capability.features[selectedAction.feature]
 									: false
 							}
-							isRuntimeReady={Boolean(
-								isBridgeAvailable && selectedDevice?.state === 'booted'
-							)}
+							isRuntimeReady={targetReady}
 							targetName={selectedDevice?.name}
 							targetUdid={selectedDevice?.udid}
 							onRun={(actionInput) =>
@@ -526,15 +621,27 @@ export function AppActionsPanel() {
 								})
 							}
 						/>
-					) : null}
+					</div>
 				</div>
-			</div>
+			)}
 		</section>
 	);
 }
 
+function missingActionField(action: AppActionDefinition): string {
+	if (action.config === 'url') return 'Enter a valid URL.';
+	if (action.config === 'location') return 'Enter both coordinates.';
+	if (action.id === 'send-push-notification')
+		return 'Enter a valid APNs payload.';
+	if (action.id === 'reveal-app-group')
+		return 'Enter the App Group identifier.';
+	return 'Check the launch settings.';
+}
+
 function ActionWorkbench({
 	action,
+	appPicker,
+	appHint,
 	isRuntimeReady,
 	featureAvailable,
 	targetUdid,
@@ -543,6 +650,8 @@ function ActionWorkbench({
 	onRun,
 }: {
 	action: AppActionDefinition;
+	appPicker: ReactNode;
+	appHint: string;
 	isRuntimeReady: boolean;
 	featureAvailable: boolean;
 	targetUdid: string | undefined;
@@ -589,61 +698,57 @@ function ActionWorkbench({
 			value,
 		]
 	);
-	const canRun = isRuntimeReady && featureAvailable && actionInput !== null;
+	const reason = !isRuntimeReady
+		? 'Choose a booted Simulator.'
+		: !featureAvailable
+			? 'This tool is unavailable on this Mac.'
+			: action.requiresApp && !bundleIdentifier
+				? appHint
+				: actionInput
+					? null
+					: missingActionField(action);
+	const canRun = reason === null;
 	return (
 		<div className="sim-workbench">
-			<div className="sim-workbench-icon">
-				<Icon className="h-5 w-5 text-(--brand-text)" />
-			</div>
-			<p className="sim-eyebrow">{action.category} action</p>
-			<div className="panel-heading">
-				<h2>{action.label}</h2>
-				<InfoPopover label={action.label}>{action.description}</InfoPopover>
-			</div>
-			<div className="sim-form-stack">
-				<ActionConfiguration
-					action={action}
-					customLatitude={customLatitude}
-					customLongitude={customLongitude}
-					languages={languages}
-					locale={locale}
-					preset={preset}
-					setLanguages={setLanguages}
-					setLocale={setLocale}
-					setCustomLatitude={setCustomLatitude}
-					setCustomLongitude={setCustomLongitude}
-					setPreset={setPreset}
-					setSlowAnimations={setSlowAnimations}
-					setTimeZone={setTimeZone}
-					setValue={setValue}
-					slowAnimations={slowAnimations}
-					timeZone={timeZone}
-					value={value}
-				/>
-			</div>
-			{!featureAvailable ? (
-				<div className="sim-inline-note is-warning">
-					<Command className="h-3.5 w-3.5" />
-					This action is visible for planning, but the current native provider
-					does not expose it yet.
+			<header className="sim-action-heading">
+				<div className="sim-workbench-icon">
+					<Icon className="h-5 w-5 text-(--brand-text)" />
 				</div>
-			) : null}
-			{action.config === 'permission' && !bundleIdentifier ? (
-				<div className="sim-inline-note is-warning">
-					<ShieldCheck className="h-3.5 w-3.5" />
-					Select an installed app. Permission grant, revoke, and reset never
-					apply to all apps.
+				<div>
+					<p className="sim-eyebrow">{action.category}</p>
+					<h2>{action.label}</h2>
+				</div>
+			</header>
+			<p className="sim-action-description">{action.description}</p>
+			{appPicker || action.config !== 'none' ? (
+				<div className="sim-form-stack">
+					{appPicker}
+					<ActionConfiguration
+						action={action}
+						customLatitude={customLatitude}
+						customLongitude={customLongitude}
+						languages={languages}
+						locale={locale}
+						preset={preset}
+						setLanguages={setLanguages}
+						setLocale={setLocale}
+						setCustomLatitude={setCustomLatitude}
+						setCustomLongitude={setCustomLongitude}
+						setPreset={setPreset}
+						setSlowAnimations={setSlowAnimations}
+						setTimeZone={setTimeZone}
+						setValue={setValue}
+						slowAnimations={slowAnimations}
+						timeZone={timeZone}
+						value={value}
+					/>
 				</div>
 			) : null}
 			<div className="sim-run-footer">
 				<div>
 					<strong>{targetName ?? 'No target selected'}</strong>
-					<span id={reasonId}>
-						{canRun
-							? 'Booted and ready'
-							: actionInput
-								? 'Choose a booted target to run'
-								: 'Complete the required action fields'}
+					<span role="status" id={reasonId}>
+						{reason ?? `Booted · ${targetUdid?.slice(0, 8)}`}
 					</span>
 				</div>
 				<Button
@@ -652,29 +757,14 @@ function ActionWorkbench({
 					size="sm"
 					variant="primary"
 					onPress={() => {
-						if (actionInput) onRun(actionInput);
+						if (actionInput && canRun) onRun(actionInput);
 					}}
 				>
-					<Command className="h-3.5 w-3.5" /> {action.label}
+					{action.buttonLabel ?? action.label}
 				</Button>
 			</div>
 		</div>
 	);
-}
-
-export function actionCategoryTone(
-	category: ActionCategory
-): 'brand' | 'info' | 'warning' | 'default' {
-	switch (category) {
-		case 'App':
-			return 'brand';
-		case 'Environment':
-			return 'info';
-		case 'Accessibility':
-			return 'warning';
-		default:
-			return 'default';
-	}
 }
 
 export function defaultPreset(config: AppActionDefinition['config']): string {
@@ -720,44 +810,59 @@ function ActionConfiguration({
 	slowAnimations: boolean;
 	setSlowAnimations: (slowAnimations: boolean) => void;
 }) {
-	if (action.config === 'none') {
-		return (
-			<div className="sim-inline-note">
-				<RotateCw className="h-3.5 w-3.5" />
-				This action is ready with its safe default configuration.
-			</div>
-		);
-	}
+	if (action.config === 'none') return null;
 	if (action.config === 'launch') {
+		const invalidLocale =
+			Boolean(locale.trim()) && !isValidLocale(locale.trim());
+		const languageList = parseLanguages(languages);
+		const invalidLanguages =
+			languageList.length > 10 ||
+			languageList.some((item) => !isValidLanguage(item));
+		const invalidTimeZone =
+			Boolean(timeZone.trim()) && !isValidTimeZone(timeZone.trim());
 		return (
 			<>
-				<div className="sim-field">
-					<span>Locale</span>
-					<Input
-						aria-label="App locale override"
-						placeholder="en_US (optional)"
-						value={locale}
-						onChange={(event) => setLocale(event.currentTarget.value)}
-					/>
-				</div>
-				<div className="sim-field">
-					<span>Languages</span>
-					<Input
-						aria-label="App language overrides"
-						placeholder="en, fr-CA (optional)"
-						value={languages}
-						onChange={(event) => setLanguages(event.currentTarget.value)}
-					/>
+				<div className="sim-coordinate-fields">
+					<div className="sim-field">
+						<span>Locale</span>
+						<Input
+							aria-label="App locale override"
+							aria-invalid={invalidLocale}
+							placeholder="en_US (optional)"
+							value={locale}
+							onChange={(event) => setLocale(event.currentTarget.value)}
+						/>
+					</div>
+					<div className="sim-field">
+						<span>Languages</span>
+						<Input
+							aria-label="App language overrides"
+							aria-invalid={invalidLanguages}
+							placeholder="en, fr-CA (optional)"
+							value={languages}
+							onChange={(event) => setLanguages(event.currentTarget.value)}
+						/>
+					</div>
 				</div>
 				<div className="sim-field">
 					<span>Time zone</span>
 					<Input
 						aria-label="App time-zone override"
+						aria-invalid={invalidTimeZone}
 						placeholder="America/Los_Angeles (optional)"
 						value={timeZone}
 						onChange={(event) => setTimeZone(event.currentTarget.value)}
 					/>
 				</div>
+				{invalidLocale || invalidLanguages || invalidTimeZone ? (
+					<p role="alert" className="sim-field-error">
+						{invalidLocale
+							? 'Use a locale such as en_US.'
+							: invalidLanguages
+								? 'Enter up to 10 comma-separated language tags such as en, fr-CA.'
+								: 'Use a time zone such as America/Los_Angeles.'}
+					</p>
+				) : null}
 				<Switch
 					isSelected={slowAnimations}
 					size="sm"
@@ -766,7 +871,6 @@ function ActionConfiguration({
 					<Switch.Content>
 						<span className="sim-switch-copy">
 							<strong>Slow app animations</strong>
-							<small>Development-only app environment control.</small>
 						</span>
 					</Switch.Content>
 					<Switch.Control>
@@ -923,25 +1027,60 @@ function ActionConfiguration({
 		(action.id === 'open-universal-link'
 			? !isValidHttpsUrl(trimmedValue)
 			: !isValidUrl(trimmedValue));
-	const placeholder = isUrl
-		? targetConfig.deepLinkExample
-		: action.id === 'send-push-notification'
-			? '{"aps":{"alert":"Hello"}}'
-			: action.id === 'reveal-app-group'
-				? targetConfig.appGroupExample
-				: 'Enter deterministic input';
+	const isPush = action.id === 'send-push-notification';
+	const invalidValue =
+		trimmedValue.length > 0 &&
+		!isUrl &&
+		(isPush
+			? !isJsonObject(trimmedValue)
+			: !isValidBundleIdentifier(trimmedValue));
+	const placeholder =
+		action.id === 'open-universal-link'
+			? 'https://example.com/items/1'
+			: isUrl
+				? targetConfig.deepLinkExample
+				: action.id === 'send-push-notification'
+					? '{"aps":{"alert":"Hello"}}'
+					: action.id === 'reveal-app-group'
+						? targetConfig.appGroupExample
+						: 'Enter deterministic input';
 	return (
 		<>
 			<div className="sim-field">
-				<span>{isUrl ? 'URL' : 'Value'}</span>
-				<Input
-					aria-label={isUrl ? 'Action URL' : 'Action value'}
-					aria-invalid={isInvalidUrl}
-					placeholder={placeholder}
-					value={value}
-					onChange={(event) => setValue(event.currentTarget.value)}
-				/>
+				<span>
+					{isUrl
+						? 'URL'
+						: isPush
+							? 'APNs payload (JSON)'
+							: 'App Group identifier'}
+				</span>
+				{isPush ? (
+					<textarea
+						aria-label="APNs payload"
+						rows={5}
+						spellCheck={false}
+						aria-invalid={invalidValue}
+						placeholder={placeholder}
+						value={value}
+						onChange={(event) => setValue(event.currentTarget.value)}
+					/>
+				) : (
+					<Input
+						aria-label={isUrl ? 'Action URL' : 'App Group identifier'}
+						aria-invalid={isInvalidUrl || invalidValue}
+						placeholder={placeholder}
+						value={value}
+						onChange={(event) => setValue(event.currentTarget.value)}
+					/>
+				)}
 			</div>
+			{invalidValue ? (
+				<p role="alert" className="sim-field-error">
+					{isPush
+						? 'Use a JSON object with an aps object, up to 4,096 bytes.'
+						: 'Enter an App Group identifier such as group.com.example.app.'}
+				</p>
+			) : null}
 			{isInvalidUrl ? (
 				<p className="sim-field-error" role="alert">
 					{action.id === 'open-universal-link'
@@ -990,10 +1129,7 @@ export function buildSimulatorAction({
 			if (!bundleIdentifier) return null;
 			const localeValue = locale.trim();
 			const timeZoneValue = timeZone.trim();
-			const languageList = languages
-				.split(',')
-				.map((language) => language.trim())
-				.filter(Boolean);
+			const languageList = parseLanguages(languages);
 			if (
 				(localeValue && !isValidLocale(localeValue)) ||
 				languageList.length > 10 ||
@@ -1188,6 +1324,7 @@ function isValidTimeZone(value: string): boolean {
 }
 
 function isValidLocale(value: string): boolean {
+	if (value.length > 64) return false;
 	const segments = value.split(/[-_]/);
 	const language = segments.shift();
 	return Boolean(
@@ -1204,8 +1341,15 @@ function isValidLocale(value: string): boolean {
 	);
 }
 
+function parseLanguages(value: string): string[] {
+	return value
+		.split(',')
+		.map((item) => item.trim())
+		.filter(Boolean);
+}
+
 function isValidLanguage(value: string): boolean {
-	return !value.includes('_') && isValidLocale(value);
+	return value.length <= 35 && !value.includes('_') && isValidLocale(value);
 }
 
 function isValidBundleIdentifier(value: string): boolean {
@@ -1301,7 +1445,7 @@ function routeWaypoints(
 }
 
 function isValidUrl(value: string): boolean {
-	if (value.length === 0) return false;
+	if (value.length === 0 || value.length > 8192) return false;
 	try {
 		const protocol = new URL(value).protocol.toLowerCase();
 		return ![

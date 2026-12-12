@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 
 const SETUP_KEY = 'rndevtools.desktop.onboarding.setup';
+const STEP_KEY = 'rndevtools.desktop.onboarding.step';
 const CHECKLIST_KEY = 'rndevtools.desktop.onboarding.checklist';
 
 export const SETUP_STEPS = [
@@ -39,8 +40,12 @@ function write(key: string, value: string | null): void {
 	}
 }
 
+const savedStep = read(STEP_KEY);
 let snapshot: OnboardingSnapshot = {
-	setup: { open: false, step: 'welcome' },
+	setup: {
+		open: false,
+		step: SETUP_STEPS.find((step) => step === savedStep) ?? 'welcome',
+	},
 	setupDone: read(SETUP_KEY) === 'done',
 	checklistHidden: read(CHECKLIST_KEY) === 'hidden',
 };
@@ -52,17 +57,22 @@ function publish(next: Partial<OnboardingSnapshot>): void {
 }
 
 export function openSetup(step: SetupStep = 'welcome'): void {
+	write(STEP_KEY, step);
 	publish({ setup: { open: true, step } });
 }
 
 export function setSetupStep(step: SetupStep): void {
+	write(STEP_KEY, step);
 	publish({ setup: { ...snapshot.setup, step } });
 }
 
 /** Closing setup, finished or not, keeps it from opening by itself again. */
 export function closeSetup(): void {
 	write(SETUP_KEY, 'done');
-	publish({ setup: { ...snapshot.setup, open: false }, setupDone: true });
+	const step =
+		snapshot.setup.step === 'ready' ? 'welcome' : snapshot.setup.step;
+	write(STEP_KEY, step === 'welcome' ? null : step);
+	publish({ setup: { step, open: false }, setupDone: true });
 }
 
 export function setChecklistHidden(hidden: boolean): void {

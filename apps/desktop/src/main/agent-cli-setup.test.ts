@@ -55,7 +55,7 @@ describe('summarizeAgentCliSetup', () => {
 			'Updated ~/.claude.json',
 			'Already current ~/.codex/config.toml',
 			'Skipped ~/.cursor/mcp.json: not valid JSON; fix it by hand, then rerun setup',
-			'Restart your coding agent to load updated MCP registrations and command rules.',
+			'Restart your coding agent to load the new settings.',
 			'For Terminal commands, add ~/.local/bin to your shell PATH if needed; MCP uses the absolute executable path.',
 			'The RN Devtools desktop connection is working.',
 		]);
@@ -100,11 +100,15 @@ describe('summarizeAgentCliSetup', () => {
 		]);
 		expect(execFile).toHaveBeenLastCalledWith(
 			'/x/rndevtools',
-			['setup', '--config-home', '/fixture', '--no-doctor'],
+			['setup', '--config-home', '/fixture', '--no-hook', '--no-doctor'],
 			expect.anything(),
 			expect.any(Function)
 		);
 		await runAgentCliSetup('/x/rndevtools', '/Users/me');
+		expect(execFile.mock.lastCall?.[1]).toContain('--no-hook');
+		await runAgentCliSetup('/x/rndevtools', '/Users/me', {
+			installShellRules: true,
+		});
 		expect(execFile.mock.lastCall?.[1]).toEqual([
 			'setup',
 			'--config-home',

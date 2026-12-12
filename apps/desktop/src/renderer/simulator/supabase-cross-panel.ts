@@ -631,7 +631,7 @@ export function laneBackendSelect(
 			? 'Backend: off. Metro gets no Supabase variables for this lane.'
 			: effective === 'required'
 				? `Backend: required. The lane starts only if this worktree's database does (${timing}).`
-				: `Backend: starts or resumes this worktree's database (${timing}); the app opens when it is ready.`;
+				: `Backend: starts or resumes this worktree's database (${timing}).`;
 	return {
 		options,
 		value,

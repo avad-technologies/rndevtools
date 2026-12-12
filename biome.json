@@ -1,5 +1,5 @@
 {
-	"$schema": "https://biomejs.dev/schemas/2.5.15/schema.json",
+	"$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
 	"root": true,
 	"vcs": {
 		"enabled": true,
@@ -29,7 +29,26 @@
 	"linter": {
 		"enabled": true,
 		"rules": {
-			"preset": "recommended"
+			"preset": "recommended",
+			"correctness": {
+				"noReactNativeRawText": {
+					"level": "error",
+					"options": { "skip": ["UIText"] }
+				}
+			}
 		}
-	}
+	},
+	"overrides": [
+		{
+			"includes": [
+				"packages/core/src/plugins/*.tsx",
+				"packages/core/src/components/floating-snap.test.tsx"
+			],
+			"linter": {
+				"rules": {
+					"correctness": { "noComponentHookFactories": "off" }
+				}
+			}
+		}
+	]
 }

@@ -18,7 +18,8 @@ import (
 )
 
 const healthFileLimit = 2 * 1024 * 1024
-const healthRulesVersion = "2026-11-14.1"
+const healthRulesVersion = "2026-12-11.1"
+const viewerGuidance = "This tool can bypass RN Devtools holds. To share a Simulator, select the lane's exact UDID in its viewer, keep Metro and lifecycle in RN Devtools, and use one input controller at a time. Disabling the tool is optional."
 
 // HealthOptions are local filesystem inputs, never accepted through the MCP.
 type HealthOptions struct {
@@ -381,7 +382,11 @@ func CheckAgents(options HealthOptions) (HealthReport, error) {
 		c := &s.report.Clients[i]
 		c.Configuration = "checked"
 		for _, f := range s.report.Findings {
-			if f.Client == c.ID && f.Severity != "info" {
+			// Shell steering is optional. A client with just the MCP, skills
+			// and instructions is fully configured. Keep flagging policy
+			// conflicts (e.g. custom rules) that cannot be repaired here.
+			optional := (f.Rule == "hooks" || f.Rule == "codex-rules") && f.FixLabel != ""
+			if f.Client == c.ID && f.Severity != "info" && !optional {
 				c.Configuration = "attention"
 			}
 		}
@@ -505,7 +510,7 @@ func (s *healthScanner) scanCodex() {
 		if target != file {
 			scope = "Selected project (Codex)"
 		}
-		s.add(HealthFinding{Client: "codex", Rule: "controller", Severity: "warning", Title: controller + " can also control simulators", Detail: "This enabled MCP can bypass RN Devtools device holds. Disabling it preserves its configuration; existing client sessions need a reload.", file: target, format: "toml", keys: []string{"mcp_servers", name, "enabled"}, value: false, mode: "values", Scope: scope, FixLabel: "Disable MCP in Codex"})
+		s.add(HealthFinding{Client: "codex", Rule: "controller", Severity: "info", Title: controller + " can also control simulators", Detail: viewerGuidance, file: target, format: "toml", keys: []string{"mcp_servers", name, "enabled"}, value: false, mode: "values", Scope: scope, FixLabel: "Disable MCP in Codex"})
 	}
 	for name, value := range plugins {
 		entry, _ := value.(map[string]any)
@@ -520,7 +525,7 @@ func (s *healthScanner) scanCodex() {
 		if target != file {
 			scope = "Selected project (Codex)"
 		}
-		s.add(HealthFinding{Client: "codex", Rule: "plugin-controller", Severity: "warning", Title: controller + " plugin overlaps simulator control", Detail: "Disable this plugin's tools and routing skills for the shown scope. Its installation and other settings are kept. Reload Codex afterward.", file: target, format: "toml", keys: []string{"plugins", name, "enabled"}, value: false, mode: "values", Scope: scope, FixLabel: "Disable plugin in Codex"})
+		s.add(HealthFinding{Client: "codex", Rule: "plugin-controller", Severity: "info", Title: controller + " plugin overlaps simulator control", Detail: viewerGuidance, file: target, format: "toml", keys: []string{"plugins", name, "enabled"}, value: false, mode: "values", Scope: scope, FixLabel: "Disable plugin in Codex"})
 	}
 	s.report.Clients = append(s.report.Clients, HealthClient{ID: "codex", Name: "Codex", Connection: connection, Hooks: "not-verified"})
 }
@@ -596,7 +601,7 @@ func (s *healthScanner) scanClaude() {
 		if controller == "" {
 			continue
 		}
-		f := HealthFinding{Client: "claude", Rule: "controller", Severity: "warning", Title: controller + " can also control simulators", Detail: "This registered MCP can drive devices outside RN Devtools if approved in Claude. Choose a project to disable it without removing its registration. Project MCP approval is verified in Claude /mcp.", file: sources[name], keys: []string{"mcpServers", name}}
+		f := HealthFinding{Client: "claude", Rule: "controller", Severity: "info", Title: controller + " can also control simulators", Detail: viewerGuidance, file: sources[name], keys: []string{"mcpServers", name}}
 		if s.options.Project != "" {
 			list, _ := disabled.([]any)
 			list = append(append([]any{}, list...), name)
@@ -623,7 +628,7 @@ func (s *healthScanner) scanClaude() {
 		if s.options.Project != "" {
 			scope = "Selected project (Claude Code)"
 		}
-		s.add(HealthFinding{Client: "claude", Rule: "plugin-controller", Severity: "warning", Title: controller + " plugin overlaps simulator control", Detail: "Disable this plugin's tools and routing skills for the shown scope. Its installation and other settings are kept. Reload Claude afterward.", file: projectSettings, format: "json", keys: []string{"enabledPlugins", name}, value: false, mode: "values", Scope: scope, FixLabel: "Disable plugin in Claude"})
+		s.add(HealthFinding{Client: "claude", Rule: "plugin-controller", Severity: "info", Title: controller + " plugin overlaps simulator control", Detail: viewerGuidance, file: projectSettings, format: "json", keys: []string{"enabledPlugins", name}, value: false, mode: "values", Scope: scope, FixLabel: "Disable plugin in Claude"})
 	}
 	s.report.Clients = append(s.report.Clients, HealthClient{ID: "claude", Name: "Claude Code", Connection: connection, Hooks: "not-verified"})
 }
@@ -666,7 +671,7 @@ func (s *healthScanner) scanGuidance(client string) {
 		file := codexRulesPath(s.options.Home)
 		data, present := s.read(file, client)
 		if string(data) != codexRulesContent() {
-			f := HealthFinding{Client: client, Rule: "codex-rules", Severity: "warning", Title: "RN Devtools command rules need setup", Detail: "Install Codex rules for direct Simulator mutations and Metro starts. Restart Codex to load them.", file: file, format: "text", mode: "codex-rules", FixLabel: "Install Codex command rules"}
+			f := HealthFinding{Client: client, Rule: "codex-rules", Severity: "review", Title: "Optional Codex command rules", Detail: "Block direct Simulator changes and Metro starts in Codex. You can use RN Devtools without these rules. Restart Codex after installing them.", file: file, format: "text", mode: "codex-rules", FixLabel: "Install Codex command rules"}
 			if present && !bytes.HasPrefix(data, []byte(codexRulesHeader)) {
 				f.Detail = "The RN Devtools rules file contains custom content. Review it before installing the managed rules."
 				f.FixLabel = ""
@@ -679,7 +684,7 @@ func (s *healthScanner) scanGuidance(client string) {
 			hookStatus = "installed-unverified"
 		}
 	} else if !preCurrent || !endCurrent {
-		s.add(HealthFinding{Client: client, Rule: "hooks", Severity: "warning", Title: "RN Devtools steering hooks need setup", Detail: "Install shell steering and session cleanup hooks for Claude Code. Other hooks are preserved.", file: hookFile, format: "json", mode: "hooks", FixLabel: "Install RN Devtools hooks"})
+		s.add(HealthFinding{Client: client, Rule: "hooks", Severity: "review", Title: "Optional Claude Code hooks", Detail: "Check shell commands for conflicts and release devices when a session ends. You can use RN Devtools without these hooks. Existing hooks are preserved.", file: hookFile, format: "json", mode: "hooks", FixLabel: "Install RN Devtools hooks"})
 	} else {
 		hookStatus = "installed-unverified"
 	}

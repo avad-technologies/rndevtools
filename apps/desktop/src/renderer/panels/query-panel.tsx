@@ -7,7 +7,6 @@ import {
 import { DatabaseZap, RefreshCw, RotateCcw } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
-	Badge,
 	CodePreview,
 	DetailPlaceholder,
 	EmptyPanel,
@@ -83,6 +82,8 @@ export function QueryPanel() {
 		simulation?.families.find((family) => family.id === selectedFamilyId) ??
 		simulation?.families[0];
 
+	const unsupported =
+		selectedFamily?.modes.filter((mode) => !mode.supported) ?? [];
 	const filtered = useMemo(() => {
 		const needle = query.trim().toLowerCase();
 		return queries
@@ -138,7 +139,7 @@ export function QueryPanel() {
 			{
 				id: 'key',
 				header: 'Query key',
-				minWidth: 380,
+				minWidth: 164,
 				isRowHeader: true,
 				cell: (entry) => (
 					<div className="min-w-0 py-0.5">
@@ -175,7 +176,7 @@ export function QueryPanel() {
 			{
 				id: 'updated',
 				header: 'Updated',
-				width: 100,
+				width: 94,
 				align: 'end',
 				cell: (entry) => (
 					<span className="text-xs text-(--text-3)">
@@ -246,7 +247,7 @@ export function QueryPanel() {
 				) : null}
 			</Toolbar>
 			{simulation && selectedFamily ? (
-				<div className="mx-5 mt-4">
+				<div className="mx-4 my-3">
 					<SectionCard
 						icon={<DatabaseZap className="h-3.5 w-3.5" />}
 						title="Query simulation"
@@ -297,16 +298,19 @@ export function QueryPanel() {
 								))}
 							</div>
 						) : null}
-						<div className="mt-3 flex flex-wrap gap-2">
+						<div className="mt-2 flex flex-wrap gap-2">
 							{selectedFamily.modes.map((mode) => {
-								const reasonId = `query-sim-${selectedFamily.id}-${mode.mode}`;
 								return (
 									<Button
 										{...(mode.supported
 											? {}
-											: { 'aria-describedby': reasonId })}
+											: { 'aria-describedby': 'query-mode-limits' })}
 										isDisabled={
 											!mode.supported || !canRunAction('query', 'simulate')
+										}
+										aria-pressed={
+											activeSimulation?.familyId === selectedFamily.id &&
+											activeSimulation.mode === mode.mode
 										}
 										key={mode.mode}
 										size="sm"
@@ -325,23 +329,19 @@ export function QueryPanel() {
 								);
 							})}
 						</div>
-						{selectedFamily.modes.some((mode) => !mode.supported) ? (
-							<div className="mt-3 flex flex-col gap-1.5">
-								{selectedFamily.modes
-									.filter((mode) => !mode.supported)
-									.map((mode) => (
-										<div
-											className="flex items-start gap-2 text-xs leading-5 text-(--text-3)"
-											id={`query-sim-${selectedFamily.id}-${mode.mode}`}
-											key={mode.mode}
-										>
-											<Badge tone="warning">
-												{SIMULATION_LABELS[mode.mode]} unavailable
-											</Badge>
-											<span className="min-w-0">{mode.reason}</span>
-										</div>
-									))}
-							</div>
+						{unsupported.length > 0 ? (
+							<p
+								className="mt-2 text-xs leading-5 text-(--text-3)"
+								id="query-mode-limits"
+							>
+								{unsupported
+									.map((mode) => SIMULATION_LABELS[mode.mode])
+									.join(', ')}{' '}
+								unavailable.{' '}
+								{Array.from(
+									new Set(unsupported.map((mode) => mode.reason))
+								).join(' ')}
+							</p>
 						) : null}
 					</SectionCard>
 				</div>

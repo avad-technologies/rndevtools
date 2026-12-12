@@ -22,12 +22,14 @@ import {
 	memo,
 	Suspense,
 	useEffect,
+	useRef,
 	useState,
 } from 'react';
 import { PanelErrorBoundary } from '@/components/error-boundary';
 import { GetStartedCard, useGetStarted } from '@/components/get-started';
 import { SetupFlow } from '@/components/setup-flow';
 import { ActionNotice, StatusPill } from '@/components/status-ui';
+import { UpdateButton } from '@/components/update-button';
 import {
 	type ActionNoticeRuntime,
 	type ActionNoticeSource,
@@ -84,10 +86,6 @@ function sidebarShortcut(platform: string | undefined): string {
 /** `booted` as `Booted`, for status words shown at the start of a line. */
 function sentenceCase(text: string): string {
 	return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
-function countLabel(count: number, noun: string): string {
-	return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
 function workspaceShortcut(
@@ -602,9 +600,17 @@ function Titlebar({
 								>
 									<span
 										aria-hidden="true"
-										className={`connection-dot ${desktop.state?.broker.status === 'listening' ? 'is-online' : ''}`}
+										className={`connection-dot ${connected > 0 ? 'is-online' : ''}`}
 									/>
-									<strong>{connected}</strong> live
+									{connected ? (
+										<>
+											<strong>{connected}</strong> live
+										</>
+									) : desktop.selectedDevice?.status === 'simulated' ? (
+										'Demo'
+									) : (
+										'No live apps'
+									)}
 								</button>
 								<Tooltip.Content>
 									{connected} live{' '}
@@ -651,7 +657,7 @@ function Titlebar({
 									) : null}
 									{simulator.state.devices.map((device) => (
 										<NativeSelect.Option key={device.udid} value={device.udid}>
-											{device.name} · {device.state}
+											{device.name} · {device.udid.slice(0, 8)}
 										</NativeSelect.Option>
 									))}
 									<NativeSelect.Indicator>
@@ -683,7 +689,8 @@ function Titlebar({
 											key={device.info.id}
 											value={device.info.id}
 										>
-											{device.info.name} · {device.status}
+											{device.info.name} ·{' '}
+											{device.info.simulatorUdid?.slice(0, 8) ?? device.status}
 										</NativeSelect.Option>
 									))}
 									<NativeSelect.Indicator>
@@ -761,6 +768,16 @@ function AppearanceToggle() {
 	);
 }
 
+function useActiveTool(activeTool: string) {
+	const nav = useRef<HTMLElement>(null);
+	useEffect(() => {
+		nav.current
+			?.querySelector(`[data-tool="${activeTool}"]`)
+			?.scrollIntoView({ block: 'nearest' });
+	}, [activeTool]);
+	return nav;
+}
+
 function SimulatorSidebar({
 	activeTool,
 	setActiveTool,
@@ -771,8 +788,10 @@ function SimulatorSidebar({
 	const { state, selectedDevice } = useSimulatorRuntime();
 	const { bootstrap } = useDesktopRuntime();
 	const recipe = useRecipeRuntime();
+	const laneCount = useLaneRuntime().state.lanes.length;
 	const supabase = useSupabaseSidebarBadge();
 	const navigationModifier = bootstrap?.platform === 'darwin' ? '⌘' : 'Ctrl+';
+	const navigation = useActiveTool(activeTool);
 	return (
 		<aside
 			className="desktop-sidebar simulator-sidebar"
@@ -785,12 +804,12 @@ function SimulatorSidebar({
 					<Smartphone className="h-4 w-4" />
 				</div>
 				<div className="min-w-0 flex-1">
-					<p className="device-name">
+					<p className="device-name" title={selectedDevice?.name}>
 						{selectedDevice?.name ?? 'Simulator workspace'}
 					</p>
 					<p className="device-meta">
 						{selectedDevice
-							? `${sentenceCase(selectedDevice.state)} · ${countLabel(state.runtimes.length, 'runtime')}`
+							? `${sentenceCase(selectedDevice.state)} · ${selectedDevice.udid.slice(0, 8)}`
 							: 'No mobile connection required'}
 					</p>
 				</div>
@@ -799,7 +818,11 @@ function SimulatorSidebar({
 					className={`device-status ${state.capability.status === 'available' ? 'is-online' : 'is-empty'}`}
 				/>
 			</header>
-			<nav className="desktop-sidebar-content" aria-label="Simulator tools">
+			<nav
+				ref={navigation}
+				className="desktop-sidebar-content"
+				aria-label="Simulator tools"
+			>
 				{SIMULATOR_TOOL_SECTIONS.map((section) => (
 					<section className="tool-group" key={section.id}>
 						<h2 className="tool-group-label">{section.label}</h2>
@@ -809,6 +832,7 @@ function SimulatorSidebar({
 								const badge = simulatorBadge(tool.id, {
 									state,
 									recipeCount: recipe.state.recipes.length,
+									laneCount,
 									supabase,
 								});
 								return (
@@ -818,6 +842,7 @@ function SimulatorSidebar({
 											: {})}
 										{...(badge?.label ? { 'aria-label': badge.label } : {})}
 										className={`tool-nav-item ${activeTool === tool.id ? 'is-current' : ''}`}
+										data-tool={tool.id}
 										key={tool.id}
 										variant="ghost"
 										onPress={() => setActiveTool(tool.id)}
@@ -853,6 +878,7 @@ function SimulatorSidebar({
 			</nav>
 			<footer className="desktop-sidebar-footer">
 				<GetStartedCard />
+				<UpdateButton />
 				<button
 					aria-label={`Simulator capability ${state.capability.status}${state.capability.xcodeVersion ? ` · Xcode ${state.capability.xcodeVersion}` : ''} · open Settings`}
 					className="broker-summary simulator-capability-summary"
@@ -908,6 +934,7 @@ function simulatorBadge(
 	context: {
 		state: ReturnType<typeof useSimulatorRuntime>['state'];
 		recipeCount: number;
+		laneCount: number;
 		supabase: SupabaseSidebarBadge | undefined;
 	}
 ): SimulatorBadge | undefined {
@@ -925,6 +952,8 @@ function simulatorBadge(
 					.length,
 				tone: 'default',
 			};
+		case 'lanes':
+			return { value: context.laneCount, tone: 'default' };
 		case 'supabase':
 			return context.supabase;
 		case 'settings':
@@ -949,9 +978,10 @@ function DesktopSidebar({
 	setActiveTool: (tool: ToolId) => void;
 }) {
 	const { bootstrap, selectedDevice, state } = useDesktopRuntime();
+	const navigation = useActiveTool(activeTool);
 	return (
 		<aside
-			className="desktop-sidebar"
+			className="desktop-sidebar connected-sidebar"
 			aria-label="Connected app developer tools"
 		>
 			<header className="device-summary">
@@ -980,6 +1010,7 @@ function DesktopSidebar({
 			<nav
 				className="desktop-sidebar-content"
 				aria-label="Connected app tool panels"
+				ref={navigation}
 			>
 				{toolGroups.map((group) => (
 					<section className="tool-group" key={group.label}>
@@ -994,6 +1025,7 @@ function DesktopSidebar({
 											? { 'aria-current': 'page' as const }
 											: {})}
 										className={`tool-nav-item ${activeTool === tool.id ? 'is-current' : ''}`}
+										data-tool={tool.id}
 										key={tool.id}
 										variant="ghost"
 										onPress={() => setActiveTool(tool.id)}
@@ -1009,6 +1041,7 @@ function DesktopSidebar({
 				))}
 			</nav>
 			<footer className="desktop-sidebar-footer">
+				<UpdateButton />
 				<button
 					aria-label={`Broker ${state?.broker.status ?? 'starting'} on ${state ? `${state.broker.host}:${state.broker.port}` : '127.0.0.1'} · open Diagnostics`}
 					className="broker-summary"

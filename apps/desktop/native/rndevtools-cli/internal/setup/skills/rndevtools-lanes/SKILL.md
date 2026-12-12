@@ -12,7 +12,7 @@ description: >
   "tap X on the device", "start the app for my worktree", "restart the app",
   "pick a free simulator", or "fix a Metro port collision". Never drive a
   Simulator with xcrun simctl boot/shutdown/openurl/install/launch/terminate/io,
-  idb, axe, or another Simulator MCP server (XcodeBuildMCP, ios-simulator).
+  idb or axe. Pair an embedded viewer with the exact UDID from lane status.
 ---
 
 # RN Devtools lanes
@@ -39,10 +39,19 @@ a private local socket.
 ## Prerequisites
 
 - RN Devtools is running on this Mac (`rndevtools doctor` succeeds).
-- Pass the absolute **app directory** containing `app.json`, inside a git
-  checkout (the checkout root for a single-app repository). Install its
-  dependencies and declare `expo.scheme` in `app.json`. Lanes read
-  the scheme to deep-link the dev client; they never evaluate `app.config.js`.
+- Pass the absolute **app directory** inside the git worktree, such as
+  `apps/mobile` in a monorepo. Install its dependencies. For dynamic Expo
+  configuration, run `rndevtools native --operation plan --worktree "$PWD"`
+  from that directory first. This runs project code in a child process.
+  Check `suggestedLaneConfig` against the project's development scripts and
+  installed client. If the static identity is different, use `lane.ios`
+  (`scheme` and `bundleIdentifier`) in `.rndevtools.json` beside the app config.
+  Set `lane.envNames` to the required non-secret variable names. Their values
+  come from this app's ignored `.env.local`. Never copy credentials or settings
+  from another checkout. Preserve the project's build and backend policy.
+  Older desktops without `doctor` → `laneFeatures.worktreeConfig` may ignore
+  these settings. Use a desktop with worktree support before retrying.
+  Without an override, the lane reads its scheme from the static Expo config.
   A lane reads it when it starts and keeps what it read: one started without
   a scheme opens its dev client only through
   `rndevtools lane --operation launch --lane-id <laneId> --url <full launch URL>`
@@ -112,11 +121,18 @@ a private local socket.
   RN Devtools cannot see.
   Supported session-end hooks release at once. Run `release --all` when the
   task is finished unless the user wants the lanes left running.
-- **Only RN Devtools respects holds.** Other Simulator MCP servers
-  (XcodeBuildMCP's `boot_sim`, `build_run_sim`, or `launch_app_sim`;
-  ios-simulator's `launch_app` or `ui_tap`) drive a device directly: a hold
-  does not stop them, and the hook, which reads only shell commands, never
-  sees their calls. Do not use them on Simulators RN Devtools manages.
+- **Use a single controller for each task.** Codex, Claude Code, T3 Code
+  and other embedded viewers can share a lane if they can attach by UDID.
+  Use `rndevtools lane --operation status --worktree "$PWD"` to find the
+  exact `simulatorUdid` without relaunching or taking a hold. Keep Metro,
+  app launch, install, boot and shutdown in RN Devtools. Only the owner
+  should send input, through one controller at a time. Other clients do
+  not enforce RN Devtools holds. Give a viewer that insists on managing
+  its own device or packager a separate Simulator and port.
+  `metro: ready` only confirms the packager. `appConnection: connected`
+  means a single online broker session matches the UDID and bundle.
+  For `unconfirmed` or `ambiguous`, check `doctor` and the actual screen.
+  An app without the diagnostics integration can run without a session.
 - **You may slim the devices you hold.** `rndevtools slimming --operation
   apply|undo|restore --udids <UDID>[,...] [--profile-id <id>]` applies a SimSlim
   profile, reverts the last managed change, or restores every managed service.
@@ -154,12 +170,12 @@ rndevtools lane --operation ls                        # 2. see existing lanes an
 rndevtools lane --operation up --worktree "$PWD"      # 3. RN Devtools picks a free Simulator
 ```
 
-Leave `--udid` out unless the user named a device: the desktop picks a free
-iPhone (nobody's lane, nobody's claim), booted ones first, so you never race
-another session for it. One caveat: a booted Simulator nobody holds can still
-be one a person is using, so pass `--udid` when the user named a device or is
-using one. To choose yourself, run `rndevtools simulators`, pick a device with
-no hold, and pass `--udid <UDID>`.
+Leave `--udid` out unless the user named a device or wants to share one
+with an embedded viewer. A new lane selects a free shut-down device because
+a booted Simulator nobody holds can still be one a person is using. For
+an intended device, check `rndevtools agents` for holds, then pass the
+exact `--udid <UDID>`. A first dev-client launch can restart the app.
+Use `--backend off` when the worktree should not start a local backend.
 
 When nothing is free the result has `completed: true`, no `lane`, a
 `deviceRequest` with its `id`, its `status` and the reason (`message`), and
@@ -187,7 +203,7 @@ with the SDK 57 launch form
 (`<scheme>://expo-development-client/?url=http://127.0.0.1:<port>`). Before
 the lane's first dev-client launch it terminates any running copy of the app
 on that Simulator, so the app starts fresh with only this lane's Metro. It
-names the app by the `ios.bundleIdentifier` that `app.json` declared when the
+names the app by the bundle identifier that `lane.ios` or the static Expo config declared when the
 lane started; without one, or when the Simulator cannot terminate the app, the
 launch goes ahead, and the result's `warnings` and the lane's log say so. A
 launch held back until the lane's local backend is ready (`lane.backend`
@@ -247,9 +263,11 @@ shell build once:
 rndevtools native --operation plan --worktree "$PWD" --udid <UDID>
 ```
 
-The result carries `fingerprintHash`, `cache` (`hit` | `miss` | `no-provider`),
+The result carries `fingerprintHash`, `cache` (`hit` | `miss` | `unknown` | `no-provider`),
 `installed`, and a one-line `recommendation` that starts with the verb to act
-on. `installed` only means the bundle exists, not that its native fingerprint
+on. Fix identity mismatches before installing. An `unknown` cache is
+inconclusive. Never request or run a build just because the device is empty
+or the provider could not be checked. `installed` only means the bundle exists, not that its native fingerprint
 matches, and it is left out when the Simulator is not booted or listing its apps
 fails; the recommendation then ends by saying why. An explicit cached install
 refreshes that binary. A build opens the app as soon as it installs it, even
@@ -259,10 +277,10 @@ afterward:
 | `recommendation` starts with | Do |
 | --- | --- |
 | `install:` | `rndevtools native --operation install --worktree "$PWD" --udid <UDID>` puts the cached binary on the Simulator in seconds. |
-| `build:` | The plan quotes the build only once the lane's Metro is ready. If it asks for a lane, start one with `rndevtools lane --operation up --worktree "$PWD" --launch=false`; if it says the lane's Metro is not ready, read `rndevtools lane --operation ls` and `rndevtools lane --operation log --worktree "$PWD"`; then call `rndevtools native --operation plan --worktree "$PWD" --udid <UDID>` again. Run the quoted build once, exactly as quoted: `npx expo run:ios --device <UDID> --no-bundler`, with `--configuration Release` only when that was asked for. Add no `--port`: Expo CLI refuses `--port` with `--no-bundler`. Never add `--configuration Debug` (Debug is already the default, and naming it starts Metro even with `--no-bundler`). Finish with the launch the plan quotes after the build, exactly as quoted: `rndevtools lane --operation launch --lane-id <laneId> --restart`, which reopens the app with the lane's Metro. A lane started without an `ios.bundleIdentifier` in `app.json` cannot restart the app, so for it the plan quotes the launch without `--restart` and says how to quit the app before it: `rndevtools simulator --operation shutdown --udid <UDID>`, then `rndevtools simulator --operation boot --udid <UDID>`, which keep the lane, its Metro and the Simulator's data; or declare `ios.bundleIdentifier` in `app.json` and replace the lane with `rndevtools lane --operation down --lane-id <laneId>` and `rndevtools lane --operation up --worktree "$PWD"`, whose first dev-client launch restarts the app; or ask the user to quit the app. For a lane started without a scheme, the launch carries `--url` with the dev client's full launch URL. The build cache stores the result for every other worktree with the same fingerprint. A first native build compiles CocoaPods and React Native and commonly takes 5–15 minutes; tell the user it is running rather than waiting silently, and do not restart it. If the user asked you not to build, report the exact command instead. |
+| `build:` | The plan quotes the build only once the lane's Metro is ready. If it asks for a lane, start one with `rndevtools lane --operation up --worktree "$PWD" --launch=false`; if it says the lane's Metro is not ready, read `rndevtools lane --operation ls` and `rndevtools lane --operation log --worktree "$PWD"`; then call `rndevtools native --operation plan --worktree "$PWD" --udid <UDID>` again. Only if the project and user authorize a build, run it once as quoted: `npx expo run:ios --device <UDID> --no-bundler`, with `--configuration Release` only when that was asked for. Add no `--port`: Expo CLI refuses `--port` with `--no-bundler`. Never add `--configuration Debug` (Debug is already the default, and naming it starts Metro even with `--no-bundler`). Finish with the launch the plan quotes after the build, exactly as quoted: `rndevtools lane --operation launch --lane-id <laneId> --restart`, which reopens the app with the lane's Metro. A lane started without an `ios.bundleIdentifier` in `app.json` cannot restart the app, so for it the plan quotes the launch without `--restart` and says how to quit the app before it: `rndevtools simulator --operation shutdown --udid <UDID>`, then `rndevtools simulator --operation boot --udid <UDID>`, which keep the lane, its Metro and the Simulator's data; or declare `ios.bundleIdentifier` in `app.json` and replace the lane with `rndevtools lane --operation down --lane-id <laneId>` and `rndevtools lane --operation up --worktree "$PWD"`, whose first dev-client launch restarts the app; or ask the user to quit the app. For a lane started without a scheme, the launch carries `--url` with the dev client's full launch URL. The build cache stores the result for every other worktree with the same fingerprint. A first native build compiles CocoaPods and React Native and commonly takes 5–15 minutes; tell the user it is running rather than waiting silently, and do not restart it. If the user asked you not to build, report the exact command instead. |
 
-A JavaScript-only branch reports the same `fingerprintHash` as the branch it
-came from, so it is a cache hit, never a build. Then:
+Check the reported fingerprint and actual cache entry even for JavaScript-only
+changes. After a cached install, launch the lane.
 
 ```bash
 rndevtools lane --operation launch --worktree "$PWD"

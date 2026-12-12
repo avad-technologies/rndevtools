@@ -25,15 +25,12 @@ test('captures panel renders capture and record controls', async () => {
 
 test('capture inspector actions are gated until a capture is available', async () => {
 	await harness.openPanel('simulator/captures');
-	// Export / Show file require a readable selected capture; disabled otherwise.
-	const exportButton = harness.window.getByRole('button', { name: 'Export' });
-	if ((await exportButton.count()) > 0) {
-		await expect(exportButton).toBeDisabled();
+	await expect(harness.window.getByText('No captures yet')).toBeVisible();
+	for (const name of ['Export', 'Show file', 'Delete']) {
+		await expect(
+			harness.window.getByRole('button', { name, exact: true })
+		).toHaveCount(0);
 	}
-	// The preview pane always explains the empty/selected state.
-	await expect(
-		harness.window.getByText('Select a capture', { exact: true })
-	).toBeVisible();
 });
 
 test('storage and cleanup disclosure reveals the retention controls', async () => {

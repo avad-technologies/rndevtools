@@ -40,16 +40,16 @@ function readSupportedManifest(resolvedDirectory) {
 		manifest.protocolVersion !== 2 ||
 		manifest.compatibilityMatrixVersion !== '2026-09-03-v2' ||
 		manifest.catalog?.version !==
-			'simslim-v0.14.0-7e374b38-rndevtools.1-presets.3' ||
+			'simslim-v0.16.0-364ace33-rndevtools.1-presets.3' ||
 		manifest.catalog?.upstreamCommit !==
-			'7e374b3839d49608a681d1f8b9ca0dd83d35189e' ||
+			'364ace333750c62980e13365a8abc1c98fd2135b' ||
 		manifest.catalog?.patchSet !== 'rndevtools.1' ||
 		manifest.catalog?.upstreamSourceManifestSha256 !==
-			'cd8843eca8ac08e7b44fcab27582bc8d76ca29ee80a8334e6873c3c7dd568056' ||
+			'eaef517f10003175de281c725eabd0d83c8a6ae14b896fa4b0c5ea268bda2673' ||
 		manifest.catalog?.patchSha256 !==
-			'045c1b21248398f066d20766bf178dc307fdee3ca5ef5fcea11f889dcddc1063' ||
+			'25f6b0cd7dd7592495c5343d1dc17d73cfbbf3650cb627676533157f70b9a59f' ||
 		manifest.catalog?.vendoredSourceManifestSha256 !==
-			'f5082751ccb44251861356158fce6a88a5c736dfe52844929db77bacf99af694'
+			'cdc109bdd20840b12afb762103e5a1a3616483078307eede11410c1b46fc83fc'
 	) {
 		throw new Error('Native resource manifest has an unsupported format.');
 	}

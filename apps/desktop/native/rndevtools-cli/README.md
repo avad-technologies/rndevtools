@@ -78,7 +78,7 @@ Devtools, only on Simulators the calling session holds or that nobody holds
 verified or the user approved once in the app. `lane --operation up --slim
 <profile>` applies a profile in the lane's own boot→slim→Metro→launch sequence
 under the same gates. `lane --operation up` needs only `--worktree`: without
-`--udid` the desktop picks a free iPhone, and when none is free it returns a
+`--udid` the desktop picks an available, shut-down iPhone, and when none is free it returns a
 `deviceRequest` that the user settles in the Lanes panel (use an existing
 Simulator, clone one, or dismiss) while the agent polls `lane --operation ls`. `act` is limited to the desktop service's explicit
 unattended-action allowlist.
@@ -151,14 +151,13 @@ so the model can look at the device. Read-only resources:
 `rndevtools://screen/{udid}` (a fresh JPEG). The `supabase` tool is listed
 right after `lane`; its description says when a worktree's local Supabase
 applies, what `up` returns, and the self-start fallback, and the `initialize`
-instructions repeat the rules against hand-run stack commands. Attribution comes
-from the session variables the MCP server inherits. Claude Code passes
-`CLAUDE_CODE_SESSION_ID` to the servers it spawns. Codex does not pass
-`CODEX_THREAD_ID`, so Codex calls over MCP fall back to an identity built from
-the MCP client's name (`mcp-<client>`), which every Codex session shares. The
-desktop treats that identity as synthetic: such a session's lanes and claims
-are matched by its working directory instead, and its session-end hook sends
-that directory (`release.sessionCwd`) so they are released at once.
+instructions repeat the rules against hand-run stack commands. Claude Code passes
+`CLAUDE_CODE_SESSION_ID` to the servers it spawns. Codex can share an MCP
+process across chats. RN Devtools reads the Codex client's `_meta.threadId`
+on each request so the chat's CLI and MCP calls use the same owner. Clients
+that supply no session or thread ID fall back to a shared identity derived
+from the client's name (`mcp-<client>`). Use the CLI from the agent's shell
+when a shared identity would mix sessions.
 
 ## Setup for coding agents
 
@@ -481,6 +480,7 @@ so several branches and coding agents can work in parallel:
 rndevtools lane --operation up --worktree "$PWD"                 # pick a free Simulator, boot, lease a port, start Metro, launch
 rndevtools lane --operation up --worktree "$PWD" --udid <UDID>   # or name the Simulator yourself
 rndevtools lane --operation ls                                   # lanes, environments, discovered worktrees
+rndevtools lane --operation status --worktree "$PWD"             # device ID, Metro and app connection, read-only
 rndevtools lane --operation launch --worktree "$PWD" --restart   # start the app fresh on this lane's Metro
 rndevtools lane --operation launch --worktree "$PWD" --url checkout
 rndevtools lane --operation log --lane-id <lane-id>
@@ -489,18 +489,22 @@ rndevtools lane --operation down --worktree "$PWD"
 
 An operation is always the `--operation` flag; the CLI rejects one written as
 a positional word. `up` requires `--worktree`, and takes no `--url`: a lane
-reads the worktree's scheme (`expo.scheme`) and bundle identifier from its
-static `app.json` when it starts, and one started without a scheme opens its
+reads the scheme and bundle identifier from `lane.ios` in `.rndevtools.json`
+or the static Expo config when it starts. See [app configuration](../../README.md#app-configuration-for-lanes)
+for dynamic apps and required environment variables. A lane started without a scheme opens its
 dev client only through `launch --url` with a full launch URL, which the
 error's `recovery` gives. Without `--udid` the desktop picks a free iPhone
-(nobody's lane, nobody's claim), booted ones first; when none is free it parks
+that is shut down, unclaimed and outside any other lane. When none is free it parks
 a device request for the user and `lane --operation ls` reports how it was
 settled. A request fulfilled with a lane whose launch then failed says so in
 its `message`, which gives the command that launches the lane again.
-Pass `--udid` when the user named a device or is using one: a booted
-Simulator nobody holds can still be in a person's hands.
+Pass `--udid` to select a specific device you control. Leave running devices
+alone unless you know they are available. To connect another viewer to an
+existing lane, read `simulatorUdid` from `status` and follow the
+[shared Simulator workflow](../../README.md#share-a-simulator-with-an-embedded-viewer).
 
-`down`, `launch`, and `log` take exactly one of `--lane-id` or `--worktree`. Lane creation fails rather than
+`status`, `down`, `launch`, and `log` take exactly one of `--lane-id` or `--worktree`.
+For multiple app lanes in one checkout, use the app directory or exact lane ID. Lane creation fails rather than
 stealing a worktree, Simulator, or port another lane owns. The CLI attaches
 `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` (or `RNDEVTOOLS_AGENT_SESSION_ID`)
 to `up` and `launch` so the desktop can show which agent holds a lane. The
@@ -517,8 +521,8 @@ opens, so the app starts fresh with only this lane's Metro, and a terminate
 that fails fails the launch. A lane does that without the flag on its first
 dev-client launch, from whichever of `up` and `launch` opens the dev client
 first (a lane started with `--launch=false` included), as far as it can: it
-names the app by the `ios.bundleIdentifier` the worktree's `app.json`
-declared when the lane started, and when there is none, or the Simulator
+names the app by the bundle identifier the lane read at startup.
+When there is none, or the Simulator
 cannot terminate the app, the launch goes ahead and the receipt's `warnings`
 say so; a launch held back until the lane's local backend is ready opens
 after `up` has returned, and only the lane's log (`lane --operation log`) says
@@ -538,8 +542,8 @@ target on whatever Metro later takes the old port.
 A `lane --operation up` or `launch` result may carry `warnings`, at most 4
 strings of at most 4 KiB, each saying what the lane's first dev-client launch
 could not do of what it does unasked: terminate a copy of the app already
-running, or name the app at all when `app.json` declares no
-`ios.bundleIdentifier`. The launch went ahead, and the lane's log says the
+running, name an app without a configured bundle identifier, or open
+the standalone Simulator window. The launch went ahead, and the lane's log says the
 same. A launch held back for the local backend, which opens after its `up`
 has returned, leaves that note in the log alone. (A Simulator job, wherever
 one is returned, may carry `warnings` of its own: at most 8 redacted
@@ -558,18 +562,25 @@ first; a `--request-timeout-ms` under 230 s ends the wait with
 `request_timeout` (exit 4) instead, and the desktop, seeing the CLI hang up,
 stops the operation as a cancel.
 
-A lane never builds the app. When `up` reports the dev client missing,
-`native --operation plan --worktree <app directory> --udid <UDID>` answers
-`install:` (`native --operation install` puts a cached build on the
-Simulator) or `build:`. For a build it gives two commands, and only once the
+A lane never builds the app. Check the selected Expo variant before launching
+with `rndevtools native --operation plan --worktree "$PWD" --udid <UDID>`.
+Compare the proposed `suggestedLaneConfig.lane.ios` with the intended app.
+Keep existing `envNames` when merging the settings. Resolve any bundle mismatch
+before installing. A verified cache `hit` can be installed with
+`rndevtools native --operation install --worktree "$PWD" --udid <UDID>`.
+An `unknown` cache needs investigation. A project with `no-provider` has
+no configured cache to check. Only `miss` identifies a missing cache entry.
+An installed matching client may be reusable for JavaScript changes.
+
+If a build is needed and allowed, the plan gives two commands only once the
 lane's Metro is ready (reserve the lane with `up --launch=false` first):
 `npx expo run:ios --device <UDID> --no-bundler`, with
 `--configuration Release` when the plan was asked for Release, and then
 `rndevtools lane --operation launch --lane-id <laneId> --restart`. The build
 names no port, because Expo CLI refuses `--port` with `--no-bundler`, and it
 opens the app it installs against port 8081; the restart reopens the app with
-the lane's Metro. A lane started without an `ios.bundleIdentifier` in
-`app.json` refuses `--restart`, so for it the plan gives the launch without
+the lane's Metro. A lane started without a configured bundle identifier
+refuses `--restart`, so for it the plan gives the launch without
 the flag and says how to quit the app before it: shut the Simulator down
 with `rndevtools simulator --operation shutdown --udid <UDID>` and boot it
 again with `--operation boot`, which keep the lane, its Metro and the
@@ -700,8 +711,8 @@ is judged only behind `sudo`, `env`, `command`, `exec`, `time`, or `nohup`
 without option values: `timeout 60 supabase stop --all` and `sudo -u me
 pkill postgres` are not.
 
-- **Always, while enabled:** `stop --all`; a stop by `--stack-id` or
-  `--project-id`, or with a `--workdir` outside the current worktree;
+- **Always, while enabled:** `stop --all`; a stop by `--stack-id`, `--project-id`, or
+  a `--stack` value that could be a global ID prefix (4–64 lowercase hex digits), or with a `--workdir` outside the current worktree;
   `stack destroy`; `pkill`/`killall` of stack processes (postgres, postgrest,
   gotrue, auth, realtime, edge-runtime, supabase, and friends), `kill` of what
   `pgrep` finds, and `pg_ctl stop`; and `status --env` (or `-o env`)
@@ -709,15 +720,16 @@ pkill postgres` are not.
 - **Managed mode**, when the file is at most 3 minutes old, the desktop
   accepts a connection on its socket within 200 ms, and the command runs
   inside a managed root whose Supabase project it would use: `start`, `stop`,
-  `dev`, `stack`/`local` `start|stop|restart|prepare`, `db start`, any
+  `dev`, `stack`/`local` `start|stop|restart|prepare|install`, `db start`, any
   `--runtime`, and downloaded or out-of-tree CLI builds are redirected to
   `rndevtools supabase` (or the root's own runner), and `db diff`, `db pull`,
   `migration squash`, and local declarative schema commands wait until the
   branch's stack is ready.
 - **Fallback mode**, otherwise, in projects that opted into the stack backend
-  (the segment's or the hook's `SUPABASE_EXPERIMENTAL_STACK`, else
-  `supabase/config.json`, else `[experimental] stack = true` in
-  `supabase/config.toml`): `start`, `stack start`, and `stack prepare` need
+  via `SUPABASE_EXPERIMENTAL_STACK_ENABLED` or `SUPABASE_EXPERIMENTAL_STACK`,
+  or the experimental stack setting in `supabase/config.json`, `config.jsonc` or
+  `config.toml` (including v3's `experimental.stack.enabled`), `start`,
+  `stack start`, `stack prepare` and `stack install` need
   `--runtime native` (the reason gives the corrected command), `db start` is
   blocked, and local declarative schema commands must follow a native start
   in the same `&&` chain.

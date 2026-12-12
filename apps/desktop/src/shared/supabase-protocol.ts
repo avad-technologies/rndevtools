@@ -1920,7 +1920,7 @@ export const supabaseOperationSchema = z.discriminatedUnion('kind', [
 		holder: supabaseHoldRefSchema,
 	}),
 	z.strictObject({ ...stackOperationBase, kind: z.literal('adopt') }),
-	/** Pre-download services: `stack prepare` then a stop. */
+	/** Pre-download services. CLI v2 prepares a stack and then stops it. */
 	z
 		.strictObject({
 			...operationBase,
@@ -3120,7 +3120,7 @@ export function supabaseAgentRecovery(
 			return 'Install dependencies in this worktree; the repository should pin supabase as an exact devDependency. Do not use npx or dlx versions.';
 		case 'stack_flag_missing':
 		case 'config_conflict':
-			return 'Ask the user to commit `[experimental] stack = true` in supabase/config.toml (and to remove supabase/config.json). Do not edit it yourself.';
+			return 'Ask the user to commit `[experimental] stack = true` in supabase/config.toml (and to consolidate any config.json or config.jsonc settings there). Do not edit it yourself.';
 		case 'ports_pinned':
 			return 'Ask the user to delete the listed port settings. Never stop the other stack.';
 		case 'container_runtime':
@@ -3775,7 +3775,7 @@ const FLAG_LABELS: Readonly<Record<SupabaseStackFlag, string>> = {
 	'studio-back-on': 'Studio back on',
 	'config-changed': 'Config changed',
 	'ports-pinned': 'Ports pinned',
-	'config-json-conflict': 'config.json conflict',
+	'config-json-conflict': 'JSON config conflict',
 	'cli-unverified': 'CLI unverified',
 	'cli-changed': 'CLI changed',
 	'cli-missing': 'CLI missing',
@@ -3962,10 +3962,10 @@ const WARNING_CONDITIONS = {
 		many: 'had their CLI changed',
 	},
 	'config-json-conflict': {
-		it: 'it has a conflicting config.json',
-		they: 'they have a conflicting config.json',
-		one: 'has a conflicting config.json',
-		many: 'have a conflicting config.json',
+		it: 'it has a conflicting JSON or JSONC config',
+		they: 'they have a conflicting JSON or JSONC config',
+		one: 'has a conflicting JSON or JSONC config',
+		many: 'have a conflicting JSON or JSONC config',
 	},
 	'env-shadowed': {
 		it: '.env files shadow its app variables',
@@ -5431,7 +5431,12 @@ export function supabaseRepositoryActionAvailability(
 	if (repository.counts.managed === 0) {
 		return refuse('mode', 'No managed worktree in this repository yet.');
 	}
-	if (context.state.disk.cacheState === 'warm') {
+	// A warm cache is global. CLI v3 resolves the project's own lockfile
+	// and installs only the artifacts that are still missing for this project.
+	if (
+		context.state.disk.cacheState === 'warm' &&
+		!repository.cli.version?.startsWith('3.')
+	) {
 		const version = repository.cli.version ?? 'this release';
 		const size =
 			context.state.disk.cacheBytes === undefined

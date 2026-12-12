@@ -8,10 +8,10 @@
     "type": "git",
     "url": "git+https://github.com/avad-technologies/rndevtools.git"
   },
-  "packageManager": "pnpm@12.4.1",
+  "packageManager": "pnpm@12.27.0",
   "engines": {
     "node": "^22.19.0 || ^24.3.0 || >=26.0.0",
-    "pnpm": ">=12.4.1 <13"
+    "pnpm": ">=12.27.0 <13"
   },
   "scripts": {
     "build": "turbo build",
@@ -23,6 +23,6 @@
     "quality": "pnpm check:public && pnpm lint:scripts && turbo lint typecheck test:run"
   },
   "devDependencies": {
-    "turbo": "2.11.7"
+    "turbo": "catalog:"
   }
 }

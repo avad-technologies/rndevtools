@@ -443,7 +443,7 @@ describe('the start form', () => {
 		expect(select.backend).toBeUndefined();
 		expect(select.starts).toBe(true);
 		expect(select.hint).toBe(
-			"Backend: starts or resumes this worktree's database (about 5 s); the app opens when it is ready."
+			"Backend: starts or resumes this worktree's database (about 5 s)."
 		);
 		const required = laneBackendSelect({
 			info: { supabase: { project: 'managed' } },

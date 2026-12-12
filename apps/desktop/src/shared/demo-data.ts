@@ -389,14 +389,12 @@ function demoTools(now: number): DeviceTools {
 						{
 							mode: 'loading',
 							supported: false,
-							reason:
-								'No presentation adapter is registered to force loading without mutating private query state.',
+							reason: 'No presentation adapter is registered for these states.',
 						},
 						{
 							mode: 'error',
 							supported: false,
-							reason:
-								'No presentation adapter is registered to force an error without mutating private query state.',
+							reason: 'No presentation adapter is registered for these states.',
 						},
 						{ mode: 'paused', supported: true },
 						{ mode: 'offline', supported: true },

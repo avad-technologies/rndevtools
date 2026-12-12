@@ -297,6 +297,59 @@ describe('AgentService', () => {
 		expect(service.getState().claims).toEqual([]);
 	});
 
+	it('keeps a headless Claude claim only while its exact session keeps calling', async () => {
+		const holder = { kind: 'claude', sessionId: 'headless' } as const;
+		service.noteSessionActivity(holder);
+		await service.runOperation({
+			kind: 'agent.claim',
+			simulatorUdid: B,
+			agent: holder,
+		});
+		await service.refresh();
+		expect(service.getState().byDevice[B]?.[0]).toMatchObject({
+			sessionId: holder.sessionId,
+			status: 'recent',
+			live: true,
+		});
+		clock += DEVICE_HOLD_GRACE_MS - 1;
+		service.noteSessionActivity(holder);
+		clock += 1;
+		await service.refresh();
+		expect(service.holds().get(B)?.holderLive).toBe(true);
+		// Neither a same-named Codex caller nor another Claude can renew it.
+		clock += DEVICE_HOLD_GRACE_MS - 1;
+		service.noteSessionActivity({ ...holder, kind: 'codex' });
+		service.noteSessionActivity({ ...holder, sessionId: 'somebody-else' });
+		await service.refresh();
+		expect(service.getState().claims).toEqual([]);
+	});
+
+	it('lets PID discovery take over a previously unlisted caller without duplicating it', async () => {
+		const holder = { kind: 'claude', sessionId: 'headless' } as const;
+		service.noteSessionActivity(holder);
+		sessions = [{ ...holder, title: 'registered', pid: 42 }];
+		await service.refresh();
+		expect(service.getState().sessions).toEqual(sessions);
+		service.noteSessionActivity(holder);
+		sessions = [];
+		await service.refresh();
+		expect(service.getState().sessions).toEqual([]);
+		expect(service.holderLiveness(holder).live).toBe(false);
+	});
+
+	it('counts from the call that acquired a claim even if the first poll is delayed', async () => {
+		const holder = { kind: 'claude', sessionId: 'headless' } as const;
+		service.noteSessionActivity(holder);
+		await service.runOperation({
+			kind: 'agent.claim',
+			simulatorUdid: B,
+			agent: holder,
+		});
+		clock += DEVICE_HOLD_GRACE_MS;
+		await service.refresh();
+		expect(service.getState().claims).toEqual([]);
+	});
+
 	it('answers who holds each device and who may touch it', async () => {
 		await service.runOperation({
 			kind: 'agent.claim',
@@ -839,6 +892,34 @@ describe('AgentService holds through the lane reconcile', () => {
 		await tick();
 		expect(laneIds()).toEqual([]);
 		expect(metro.stopped).toEqual([{ pid: 4_100, port: 8_100 }]);
+	});
+
+	it('keeps an unregistered Claude lane through repeated calls and releases it after one idle grace period', async () => {
+		const owner = { kind: 'claude', sessionId: 'headless' } as const;
+		const shared = { kind: 'claude', sessionId: 'mcp-claude-code' } as const;
+		await start([
+			lane(LANE_A, A, APP, owner),
+			lane(LANE_B, B, OTHER_APP, shared, 8_101),
+		]);
+		await tick();
+		for (let call = 0; call < 3; call++) {
+			clock += DEVICE_HOLD_GRACE_MS - 1;
+			agents.noteSessionActivity(owner);
+			agents.noteSessionActivity(shared);
+			await tick();
+			expect(agents.holds().get(A)).toMatchObject({ holderLive: true });
+			expect(agents.holds().get(A)?.releaseAt).toBeUndefined();
+			expect(agents.holderLiveness(owner)).toEqual({ live: true });
+		}
+		expect(laneIds()).toEqual([LANE_A]);
+		expect(metro.stopped).toEqual([{ pid: 4_101, port: 8_101 }]);
+		clock += DEVICE_HOLD_GRACE_MS - 1;
+		await tick();
+		expect(laneIds()).toEqual([LANE_A]);
+		clock++;
+		await tick();
+		expect(laneIds()).toEqual([]);
+		expect(metro.stopped).toContainEqual({ pid: 4_100, port: 8_100 });
 	});
 
 	it('releases an abandoned lane on its own timers while no window is visible', async () => {

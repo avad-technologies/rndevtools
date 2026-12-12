@@ -15,11 +15,11 @@ test('routes panel lists the sitemap and marks the current route', async () => {
 	await harness.openPanel('routes');
 	expect(await harness.hasErrorBoundary()).toBe(false);
 
-	// The demo current route is "Active workout"; it shows a Current pill.
-	await expect(harness.window.getByText('Current').first()).toBeVisible();
-	await expect(
-		harness.window.getByRole('button', { name: /Active workout/ })
-	).toBeVisible();
+	const current = harness.window.getByRole('button', {
+		name: 'Active project',
+	});
+	await expect(current.getByText('Current', { exact: true })).toBeVisible();
+	await expect(current.getByText('/project/active')).toBeVisible();
 	await harness.screenshot('routes-list');
 });
 
@@ -29,8 +29,12 @@ test('routes search filters the list and Navigate reflects selection', async () 
 	const search = harness.window.getByRole('searchbox', {
 		name: 'Search routes',
 	});
+	const current = harness.window.getByRole('button', {
+		name: 'Active project',
+	});
+	const settings = harness.window.getByRole('button', { name: 'Settings' });
 	await search.fill('settings');
-	const settings = harness.window.getByRole('button', { name: /Settings/ });
+	await expect(current).toHaveCount(0);
 	await expect(settings).toBeVisible();
 	await settings.click();
 
@@ -40,9 +44,10 @@ test('routes search filters the list and Navigate reflects selection', async () 
 	).toBeEnabled();
 	await harness.screenshot('routes-navigable');
 
-	// Clearing back to the current route shows the disabled "Currently visible".
-	await search.fill('active workout');
-	await harness.window.getByRole('button', { name: /Active workout/ }).click();
+	// Clearing the filter keeps Settings selected until we pick the current route.
+	await search.clear();
+	await expect(settings).toHaveAttribute('aria-pressed', 'true');
+	await current.click();
 	await expect(
 		harness.window.getByRole('button', { name: 'Currently visible' })
 	).toBeDisabled();

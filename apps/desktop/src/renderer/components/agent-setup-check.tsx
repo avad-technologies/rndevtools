@@ -11,7 +11,13 @@ import type {
 } from '../../shared/agent-setup-protocol';
 
 /** Shared by first-run setup and the persistent Agents view. */
-export function AgentSetupCheck({ refreshKey = 0 }: { refreshKey?: number }) {
+export function AgentSetupCheck({
+	refreshKey = 0,
+	embedded = false,
+}: {
+	refreshKey?: number;
+	embedded?: boolean;
+}) {
 	const { isBridgeAvailable, runOnboardingOperation } = useSimulatorRuntime();
 	const { state: lanes } = useLaneRuntime();
 	const [project, setProject] = useState('');
@@ -153,7 +159,7 @@ export function AgentSetupCheck({ refreshKey = 0 }: { refreshKey?: number }) {
 		>
 			<div className="agent-check-heading">
 				<div>
-					<h3>Agent setup check</h3>
+					{embedded ? null : <h3>Agent setup check</h3>}
 					<p>
 						Check Claude Code and Codex for overlapping tools and missing RN
 						Devtools setup.
@@ -220,7 +226,7 @@ export function AgentSetupCheck({ refreshKey = 0 }: { refreshKey?: number }) {
 										? 'Hooks installed · trust unverified'
 										: client.hooks === 'command-rules'
 											? 'Codex command rules installed'
-											: 'Steering needs setup'}
+											: 'Shell rules optional'}
 								</small>
 							</div>
 						))}

@@ -66,7 +66,10 @@ import {
 	useSupabaseNow,
 	useSupabaseState,
 } from '@/state/supabase-runtime';
-import { holdCountdownLabel } from '../../../shared/device-hold';
+import {
+	decideDeviceAccess,
+	holdCountdownLabel,
+} from '../../../shared/device-hold';
 import type {
 	Lane,
 	LaneDeviceRequest,
@@ -75,10 +78,7 @@ import type {
 	LaneView,
 	LaneWorktree,
 } from '../../../shared/lane-protocol';
-import {
-	LANE_METRO_HEALTH_TIMEOUT_MS,
-	laneDevClientLaunchUrl,
-} from '../../../shared/lane-protocol';
+import { laneDevClientLaunchUrl } from '../../../shared/lane-protocol';
 import type { SimulatorDevice } from '../../../shared/simulator-protocol';
 import type { SlimmingProfile } from '../../../shared/slimming-protocol';
 import {
@@ -108,8 +108,8 @@ export function defaultLaneWorktree(
 }
 
 /**
- * Devices are offered booted-first, then shut down; devices another lane owns
- * stay visible but disabled so the operator sees why they cannot be chosen.
+ * A running device may belong to an external viewer. Prefer shut-down devices
+ * and keep devices held by another lane visible with the reason they are disabled.
  */
 export function laneDeviceOptions(
 	devices: readonly SimulatorDevice[],
@@ -128,10 +128,22 @@ export function laneDeviceOptions(
 		})
 		.sort(
 			(left, right) =>
-				Number(right.device.state === 'booted') -
-					Number(left.device.state === 'booted') ||
+				Number(Boolean(left.disabledReason)) -
+					Number(Boolean(right.disabledReason)) ||
+				Number(right.device.state === 'shutdown') -
+					Number(left.device.state === 'shutdown') ||
 				left.device.name.localeCompare(right.device.name)
 		);
+}
+
+function deviceLabel(device: SimulatorDevice): string {
+	const state =
+		device.state === 'booted'
+			? 'Running · may be in use'
+			: device.state === 'shutdown'
+				? 'Shut down'
+				: device.state;
+	return `${device.name} · ${device.udid.slice(0, 8)} · ${state}`;
 }
 
 export function laneSummaryCounts(state: LaneState): {
@@ -155,6 +167,7 @@ export function LanesPanel() {
 	const { state: supabase } = useSupabaseState();
 	const chipsVisible = supabaseChipsVisible(supabase);
 	const [selectedLaneId, setSelectedLaneId] = useState<string>('');
+	const [startUdid, setStartUdid] = useState('');
 	const [showStart, setShowStart] = useState(false);
 	const [view, setView] = useState<'lanes' | 'agents' | 'failures'>('lanes');
 	const [focusedSessionKey, setFocusedSessionKey] = useState<string | null>(
@@ -183,6 +196,9 @@ export function LanesPanel() {
 		setView(decision.view);
 		if (decision.view === 'agents') {
 			setFocusedSessionKey(decision.sessionKey ?? null);
+		} else if (decision.startUdid) {
+			setStartUdid(decision.startUdid);
+			setShowStart(true);
 		} else if (decision.laneId !== undefined) {
 			setSelectedLaneId(decision.laneId);
 			setFocusDetail(true);
@@ -235,25 +251,27 @@ export function LanesPanel() {
 	};
 
 	return (
-		<section className="panel-root">
+		<section className="panel-root lanes-panel">
 			<PanelHeader
 				actions={
 					<>
-						<Button
-							aria-label="Refresh lanes"
-							className="sim-icon-button"
-							isDisabled={
-								!lanes.isBridgeAvailable || lanes.pendingOperation !== null
-							}
-							isIconOnly
-							size="sm"
-							variant="secondary"
-							onPress={() => void lanes.refresh()}
-						>
-							<RefreshCw
-								className={`h-3.5 w-3.5 ${lanes.pendingOperation === 'lane.refresh' ? 'animate-spin' : ''}`}
-							/>
-						</Button>
+						{view === 'lanes' ? (
+							<Button
+								aria-label="Refresh lanes"
+								className="sim-icon-button"
+								isDisabled={
+									!lanes.isBridgeAvailable || lanes.pendingOperation !== null
+								}
+								isIconOnly
+								size="sm"
+								variant="secondary"
+								onPress={() => void lanes.refresh()}
+							>
+								<RefreshCw
+									className={`h-3.5 w-3.5 ${lanes.pendingOperation === 'lane.refresh' ? 'animate-spin' : ''}`}
+								/>
+							</Button>
+						) : null}
 						<fieldset className="sim-layout-toggle">
 							<legend className="sr-only">Lanes view</legend>
 							<Button
@@ -286,19 +304,24 @@ export function LanesPanel() {
 							isDisabled={!lanes.isBridgeAvailable}
 							size="sm"
 							variant="primary"
-							aria-expanded={showStart}
+							aria-expanded={view === 'lanes' && showStart}
 							onPress={() => {
+								setStartUdid('');
 								setView('lanes');
-								setShowStart((shown) => !shown);
+								setShowStart(view !== 'lanes' || !showStart);
 							}}
 						>
 							<Waypoints className="h-4 w-4" />
-							{showStart ? 'Close' : 'Start lane'}
+							{view === 'lanes' && showStart ? 'Close' : 'Start lane'}
 						</Button>
 					</>
 				}
 				description="One worktree on one Simulator, served by one Metro on a leased port. Lanes let several branches, and the agents working on them, run side by side."
-				meta={`${counts.lanes} active`}
+				meta={
+					view === 'lanes' && counts.lanes
+						? `${counts.ready} of ${counts.lanes} ready`
+						: null
+				}
 				title="Lanes"
 			/>
 			{!lanes.isBridgeAvailable ? (
@@ -322,39 +345,44 @@ export function LanesPanel() {
 					{lanes.actionStatus.message}
 				</PanelNotice>
 			) : null}
-			<div className="sim-metric-grid">
-				<SimulatorMetric
-					detail={`${counts.ready} Metro ready`}
-					icon={<Waypoints className="h-3.5 w-3.5" />}
-					label="Lanes"
-					tone={counts.lanes > 0 ? 'success' : 'default'}
-					value={String(counts.lanes)}
-				/>
-				<SimulatorMetric
-					detail={`${counts.agents} attached to lanes`}
-					icon={<Bot className="h-3.5 w-3.5" />}
-					label="Live agents"
-					tone={liveAgentCount > 0 ? 'info' : 'default'}
-					value={String(liveAgentCount)}
-				/>
-				<SimulatorMetric
-					detail={`${lanes.state.repositories.length} repositories`}
-					icon={<FolderGit2 className="h-3.5 w-3.5" />}
-					label="Worktrees"
-					value={String(counts.worktrees)}
-				/>
-				<SimulatorMetric
-					detail={
-						hostFree ? `${hostFree.memoryPressure} pressure` : 'host sample'
-					}
-					icon={<ScrollText className="h-3.5 w-3.5" />}
-					label="Host free"
-					tone={hostFree?.memoryPressure === 'critical' ? 'warning' : 'default'}
-					value={hostFree ? `${Math.round(hostFree.freePercent)}%` : '—'}
-				/>
-			</div>
-			{showStart ? (
+			{view === 'lanes' ? (
+				<div className="sim-metric-grid">
+					<SimulatorMetric
+						detail={`${counts.ready} Metro ready`}
+						icon={<Waypoints className="h-3.5 w-3.5" />}
+						label="Lanes"
+						tone={counts.lanes > 0 ? 'success' : 'default'}
+						value={String(counts.lanes)}
+					/>
+					<SimulatorMetric
+						detail={`${counts.agents} attached to lanes`}
+						icon={<Bot className="h-3.5 w-3.5" />}
+						label="Live agents"
+						tone={liveAgentCount > 0 ? 'info' : 'default'}
+						value={String(liveAgentCount)}
+					/>
+					<SimulatorMetric
+						detail={`${lanes.state.repositories.length} repositories`}
+						icon={<FolderGit2 className="h-3.5 w-3.5" />}
+						label="Worktrees"
+						value={String(counts.worktrees)}
+					/>
+					<SimulatorMetric
+						detail={
+							hostFree ? `${hostFree.memoryPressure} pressure` : 'host sample'
+						}
+						icon={<ScrollText className="h-3.5 w-3.5" />}
+						label="Host free"
+						tone={
+							hostFree?.memoryPressure === 'critical' ? 'warning' : 'default'
+						}
+						value={hostFree ? `${Math.round(hostFree.freePercent)}%` : '—'}
+					/>
+				</div>
+			) : null}
+			{view === 'lanes' && showStart ? (
 				<StartLaneForm
+					initialUdid={startUdid}
 					devices={simulator.state.devices}
 					environments={lanes.state.environments}
 					isBusy={lanes.pendingOperation === 'lane.start'}
@@ -451,10 +479,16 @@ export function LanesPanel() {
 								<Waypoints className="h-5 w-5" />
 								<strong>No lanes yet</strong>
 								<span>
-									Start a lane to run a worktree on its own Simulator with its
-									own Metro port, or let an agent run{' '}
-									<code>rndevtools lane --operation up</code>.
+									Each lane gets a separate Simulator and Metro port. Start one
+									here or run this from your app directory.
 								</span>
+								<div className="lane-example">
+									<code>rndevtools lane --operation up --worktree "$PWD"</code>
+									<CopyButton
+										label="Copy lane command"
+										value={'rndevtools lane --operation up --worktree "$PWD"'}
+									/>
+								</div>
 							</div>
 						) : (
 							<ul className="lane-list" aria-label="Lanes">
@@ -557,6 +591,7 @@ export function LanesPanel() {
 }
 
 function StartLaneForm({
+	initialUdid,
 	worktrees,
 	devices,
 	environments,
@@ -568,6 +603,7 @@ function StartLaneForm({
 	onStart,
 	onAddRepository,
 }: {
+	initialUdid: string;
 	worktrees: readonly LaneWorktree[];
 	devices: readonly SimulatorDevice[];
 	environments: readonly LaneEnvironment[];
@@ -594,7 +630,9 @@ function StartLaneForm({
 	const [worktreePath, setWorktreePath] = useState(() =>
 		defaultLaneWorktree(worktrees)
 	);
-	const [udid, setUdid] = useState('');
+	const [udid, setUdid] = useState(initialUdid);
+	const [launch, setLaunch] = useState(true);
+	const { holdForSimulator } = useAgentRuntime();
 	const [environmentId, setEnvironmentId] = useState(
 		environments[0]?.id ?? 'development'
 	);
@@ -650,8 +688,13 @@ function StartLaneForm({
 		}
 	}, [options, udid]);
 
+	const chosen = options.find((option) => option.device.udid === udid);
+	const held = Boolean(udid && holdForSimulator(udid));
 	const canStart =
-		!isBusy && Boolean(worktreePath) && Boolean(udid) && Boolean(environment);
+		!isBusy &&
+		Boolean(worktree && !worktree.laneId) &&
+		Boolean(chosen && !chosen.disabledReason && !held) &&
+		Boolean(environment);
 
 	return (
 		<form
@@ -664,7 +707,7 @@ function StartLaneForm({
 						worktreePath,
 						simulatorUdid: udid,
 						environment: environmentId,
-						launch: true,
+						launch,
 						...(slimProfileId && !slimUnavailableReason
 							? { slimProfileId }
 							: {}),
@@ -723,12 +766,18 @@ function StartLaneForm({
 							</NativeSelect.Option>
 							{options.map(({ device, disabledReason }) => (
 								<NativeSelect.Option
-									disabled={Boolean(disabledReason)}
+									disabled={Boolean(
+										disabledReason || holdForSimulator(device.udid)
+									)}
 									key={device.udid}
 									value={device.udid}
 								>
-									{device.name} · {device.state}
-									{disabledReason ? ` · ${disabledReason}` : ''}
+									{deviceLabel(device)}
+									{disabledReason
+										? ` · ${disabledReason}`
+										: holdForSimulator(device.udid)
+											? ' · Held by another session'
+											: ''}
 								</NativeSelect.Option>
 							))}
 							<NativeSelect.Indicator>
@@ -804,6 +853,14 @@ function StartLaneForm({
 						</NativeSelect.Trigger>
 					</NativeSelect>
 				</div>
+				<label className="lane-launch-choice">
+					<input
+						type="checkbox"
+						checked={launch}
+						onChange={(event) => setLaunch(event.currentTarget.checked)}
+					/>{' '}
+					Launch app
+				</label>
 				<Button
 					isDisabled={!canStart}
 					size="sm"
@@ -811,12 +868,23 @@ function StartLaneForm({
 					variant="primary"
 				>
 					<Play className="h-3.5 w-3.5" />{' '}
-					{isBusy ? 'Starting…' : 'Start Metro'}
+					{isBusy ? 'Starting…' : launch ? 'Start and launch' : 'Start Metro'}
 				</Button>
 				<Button size="sm" variant="ghost" onPress={onAddRepository}>
 					<FolderPlus className="h-3.5 w-3.5" /> Track repository
 				</Button>
 			</div>
+			{held ? (
+				<p className="sim-inline-note is-warning" role="status">
+					Another session holds this Simulator. Choose a different device.
+				</p>
+			) : null}
+			{worktree?.laneId ? (
+				<p className="sim-inline-note" role="status">
+					This worktree already has a lane. Choose another worktree to start a
+					separate session.
+				</p>
+			) : null}
 			{backend.availability.allowed ? (
 				<p className="sim-field-help lane-backend-hint" id={backendHintId}>
 					<DatabaseZap aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
@@ -835,19 +903,17 @@ function StartLaneForm({
 							{environment.portRange[0]}–{environment.portRange[1]}
 						</code>
 						{worktree?.dirty ? ' · the worktree has uncommitted changes' : ''}
-						{' · '}the dev client is opened against the leased port once Metro
-						answers, within {LANE_METRO_HEALTH_TIMEOUT_MS / 1_000}s.
+						{launch
+							? ' · Opens the installed development client when Metro is ready.'
+							: ' · Starts Metro without launching the app.'}
 					</>
 				) : (
 					'Choose an environment to see its Metro port range.'
 				)}
 				<InfoPopover label="Starting a lane">
-					A lane boots the Simulator if needed, optionally applies a SimSlim
-					profile (you confirm it in a native dialog; the signed helper applies
-					it), starts <code>expo start --dev-client --localhost</code> from the
-					worktree on the leased port, and deep-links the installed dev client
-					to it. The dev client must already be installed on the Simulator;
-					lanes never trigger a native build.
+					RN Devtools starts the Simulator and reserves a port for Metro. Clear
+					Launch app to install a cached client first. A lane never builds your
+					app. Applying a SimSlim profile requires confirmation.
 				</InfoPopover>
 			</p>
 		</form>
@@ -857,7 +923,7 @@ function StartLaneForm({
 /**
  * An agent ran `lane up` without a Simulator and none was free. Agents cannot
  * create Simulators, so the user settles it here: start the lane on an
- * existing device (held ones are labelled, the choice is theirs), on a fresh
+ * existing device (another session's hold is respected), on a fresh
  * clone of one, or drop the request. A failed attempt leaves the card up with
  * the reason.
  */
@@ -882,9 +948,7 @@ function DeviceRequestCard({
 		() => laneDeviceOptions(devices, lanes),
 		[devices, lanes]
 	);
-	const [udid, setUdid] = useState(
-		() => options.find((option) => !option.disabledReason)?.device.udid ?? ''
-	);
+	const [udid, setUdid] = useState('');
 	useEffect(() => {
 		if (udid && !options.some((option) => option.device.udid === udid)) {
 			setUdid('');
@@ -893,6 +957,7 @@ function DeviceRequestCard({
 	const chosen = options.find((option) => option.device.udid === udid);
 	const starting = request.status === 'starting';
 	const hold = udid ? holdForSimulator(udid) : undefined;
+	const blocked = !decideDeviceAccess(hold, request.agent, Date.now()).allowed;
 	const who =
 		request.agent === undefined
 			? 'An agent'
@@ -932,10 +997,10 @@ function DeviceRequestCard({
 									disabledReason ??
 									(deviceHold
 										? `held by ${deviceHold.holder?.kind ?? 'operator'}`
-										: 'free');
+										: 'unclaimed');
 								return (
 									<NativeSelect.Option key={device.udid} value={device.udid}>
-										{device.name} · {device.state} · {note}
+										{deviceLabel(device)} · {note}
 									</NativeSelect.Option>
 								);
 							})}
@@ -946,13 +1011,15 @@ function DeviceRequestCard({
 					</NativeSelect>
 					<div className="sim-action-row">
 						<Button
-							isDisabled={isBusy || !chosen || Boolean(chosen.disabledReason)}
+							isDisabled={
+								isBusy || !chosen || blocked || Boolean(chosen.disabledReason)
+							}
 							size="sm"
 							variant="primary"
 							onPress={() => void onDecide('use', udid)}
 						>
 							<Play className="h-3.5 w-3.5" />
-							{hold ? 'Use it anyway' : 'Use this Simulator'}
+							Use this Simulator
 						</Button>
 						<Button
 							isDisabled={isBusy || !chosen}
@@ -972,10 +1039,10 @@ function DeviceRequestCard({
 							Dismiss
 						</Button>
 					</div>
-					{hold ? (
+					{blocked ? (
 						<span className="sim-inline-note is-warning">
-							Another session holds this Simulator; starting the lane here takes
-							it from them.
+							Another session holds this Simulator. Choose another device or
+							clone this one.
 						</span>
 					) : null}
 				</div>
@@ -1248,7 +1315,14 @@ function LaneDetail({
 		<div className="sim-target-detail">
 			<div className="sim-detail-heading">
 				<div>
-					<p className="sim-eyebrow">Lane</p>
+					<div className="lane-device-label">
+						{device?.name ?? 'Simulator'}{' '}
+						<code>{lane.simulatorUdid.slice(0, 8)}</code>
+						<CopyButton
+							value={lane.simulatorUdid}
+							label="Copy Simulator UDID"
+						/>
+					</div>
 					<h2 ref={headingRef} tabIndex={-1}>
 						<code>{lane.branch}</code>
 					</h2>
@@ -1257,13 +1331,6 @@ function LaneDetail({
 					</span>
 				</div>
 				<LaneChip lane={lane} compact />
-			</div>
-			<div className="sim-focus-screen">
-				<ControllableScreen
-					live={device?.state === 'booted'}
-					name={device?.name ?? lane.branch}
-					udid={lane.simulatorUdid}
-				/>
 			</div>
 			<div className="sim-action-row">
 				<Button
@@ -1297,8 +1364,9 @@ function LaneDetail({
 			</div>
 			{lane.metro === 'stopped' ? (
 				<PanelNotice title="Metro is not running." tone="warning">
-					The bundler for this lane exited. Read the log, then stop the lane and
-					start it again.
+					Check the Metro log. The owning agent can resume this lane with{' '}
+					<code>rndevtools lane --operation up</code> from the app directory
+					using the same backend policy.
 				</PanelNotice>
 			) : null}
 			<LaneCarryOverNotice lane={lane} />
@@ -1325,12 +1393,45 @@ function LaneDetail({
 				</PanelNotice>
 			) : null}
 			{!lane.scheme ? (
-				<PanelNotice title="No URL scheme in app.json." tone="info">
-					The worktree declares no <code>expo.scheme</code>, so the dev client
-					cannot be deep-linked. Agents can still pass a full URL with{' '}
-					<code>lane --operation launch --url</code>.
+				<PanelNotice title="No launch scheme" tone="warning">
+					Set <code>lane.ios</code> in <code>.rndevtools.json</code> or declare
+					the app’s static Expo scheme before creating a lane. For this lane,
+					supply a full URL with{' '}
+					<code>
+						rndevtools lane --operation launch --lane-id {lane.id} --url
+					</code>
+					.
 				</PanelNotice>
 			) : null}
+			{log !== undefined ? (
+				<section className="sim-detail-section lane-log">
+					<div className="sim-section-heading">
+						<div>
+							<h3>Metro log</h3>
+						</div>
+						<Button
+							aria-label="Close log"
+							className="sim-icon-button"
+							isIconOnly
+							size="sm"
+							variant="ghost"
+							onPress={onCloseLog}
+						>
+							<X className="h-3.5 w-3.5" />
+						</Button>
+					</div>
+					<pre className="lane-log-output">
+						{log || 'The log is empty so far.'}
+					</pre>
+				</section>
+			) : null}
+			<div className="sim-focus-screen">
+				<ControllableScreen
+					live={device?.state === 'booted'}
+					name={device?.name ?? lane.branch}
+					udid={lane.simulatorUdid}
+				/>
+			</div>
 			<section className="sim-detail-section">
 				<div className="sim-section-heading">
 					<div>
@@ -1351,7 +1452,7 @@ function LaneDetail({
 				)}
 			</section>
 			<LaneBackendSection lane={lane} laneBusy={isBusy} />
-			<Disclosure defaultOpen title="Lane details">
+			<Disclosure title="Lane details">
 				<dl>
 					<KeyValue label="Lane id" mono value={lane.id} />
 					<KeyValue label="Worktree" mono value={lane.worktreePath} />
@@ -1400,28 +1501,6 @@ function LaneDetail({
 					<KeyValue label="Log" mono value={lane.logPath} />
 				</dl>
 			</Disclosure>
-			{log !== undefined ? (
-				<section className="sim-detail-section lane-log">
-					<div className="sim-section-heading">
-						<div>
-							<h3>Metro log</h3>
-						</div>
-						<Button
-							aria-label="Close log"
-							className="sim-icon-button"
-							isIconOnly
-							size="sm"
-							variant="ghost"
-							onPress={onCloseLog}
-						>
-							<X className="h-3.5 w-3.5" />
-						</Button>
-					</div>
-					<pre className="lane-log-output">
-						{log || 'The log is empty so far.'}
-					</pre>
-				</section>
-			) : null}
 		</div>
 	);
 }
@@ -1444,9 +1523,7 @@ function WorktreesOverview({
 		<div className="sim-target-detail">
 			<div className="sim-detail-heading">
 				<div>
-					<p className="sim-eyebrow">Repositories</p>
 					<h2>Worktrees</h2>
-					<span>Every checkout of a tracked repository can become a lane.</span>
 				</div>
 				<Button size="sm" variant="secondary" onPress={onAddRepository}>
 					<FolderPlus className="h-3.5 w-3.5" /> Track repository
@@ -1454,8 +1531,8 @@ function WorktreesOverview({
 			</div>
 			{repositories.length === 0 ? (
 				<p className="sim-section-empty">
-					Track a repository to list its worktrees here. Starting a lane from
-					the CLI tracks the repository automatically.
+					Track a repository to see its worktrees. Starting a lane from the CLI
+					adds it automatically.
 				</p>
 			) : null}
 			{repositories.map((root) => {
@@ -1505,10 +1582,12 @@ function WorktreesOverview({
 					</section>
 				);
 			})}
-			<p className="sim-inline-note">
-				Keep worktrees as siblings of the main checkout, never nested inside it;
-				Metro's file watcher would otherwise see both trees.
-			</p>
+			{repositories.length ? (
+				<p className="sim-inline-note">
+					Use sibling directories for worktrees so Metro watches only the
+					selected checkout.
+				</p>
+			) : null}
 		</div>
 	);
 }

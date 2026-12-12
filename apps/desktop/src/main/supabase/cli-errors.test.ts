@@ -72,6 +72,15 @@ function resultOf(
 	);
 }
 
+it('recognizes a missing CLI v3 stack by its exact ID', () => {
+	expect(
+		classifyMessage(
+			'ExperimentalStackStatusError',
+			`No managed stack is named "${STACK_A}" in this project or has that ID.`
+		)
+	).toMatchObject({ code: 'not_found', details: { stackId: STACK_A } });
+});
+
 describe('classifySupabaseError: recorded envelopes', () => {
 	it('maps each recorded failure to a typed error', () => {
 		const expectations: [SupabaseCliFixtureName, SupabaseErrorCode][] = [

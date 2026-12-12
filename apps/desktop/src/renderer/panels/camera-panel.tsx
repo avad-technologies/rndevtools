@@ -128,9 +128,7 @@ export function CameraPanel() {
 			</PanelNotice>
 			{setFixtureReason ? (
 				<PanelNotice title="Fixture actions are unavailable." tone="warning">
-					{setFixtureReason} Fixtures can be prepared and validated here, but
-					cannot be sent until the connected device advertises the camera
-					fixture capability.
+					{setFixtureReason} You can still choose a file and edit its label.
 				</PanelNotice>
 			) : null}
 			{localError ? (
@@ -186,7 +184,7 @@ export function CameraPanel() {
 							<p>
 								{file
 									? `${file.type || 'unknown media'} · ${formatBytes(file.size)}`
-									: 'The file is validated and converted in the sandboxed renderer before a bounded payload is sent.'}
+									: 'Choose a local file to preview and validate before sending it to the app.'}
 							</p>
 							<label className="camera-file-label">
 								<Upload className="h-3.5 w-3.5" /> Choose file

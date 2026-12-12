@@ -14,6 +14,7 @@ import {
 	symlink,
 	writeFile,
 } from 'node:fs/promises';
+import { type AddressInfo, createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -62,6 +63,15 @@ describe('isLaneMetroCommand', () => {
 			)
 		).toBe(true);
 		expect(isLaneMetroCommand('node expo start --port=8100', 8_100)).toBe(true);
+		expect(
+			isLaneMetroCommand(
+				'node /Users/dev/Example App/node_modules/expo/bin/cli start --port 8100',
+				8_100
+			)
+		).toBe(true);
+		expect(isLaneMetroCommand('node metro serve --port 8100', 8_100)).toBe(
+			true
+		);
 	});
 
 	it("refuses a reused PID that is not this lane's Metro", () => {
@@ -84,7 +94,9 @@ describe('Metro launch', () => {
 	beforeEach(async () => {
 		root = await mkdtemp(path.join(os.tmpdir(), 'rndevtools-metro-'));
 		await mkdir(path.join(root, 'node_modules', '.bin'), { recursive: true });
-		await writeFile(path.join(root, 'node_modules', '.bin', 'expo'), '');
+		await writeFile(path.join(root, 'node_modules', '.bin', 'expo'), '', {
+			mode: 0o755,
+		});
 		nodeBin = path.join(root, 'tools');
 		await mkdir(nodeBin);
 		await writeFile(path.join(nodeBin, 'node'), '#!/bin/sh\n', { mode: 0o755 });
@@ -157,6 +169,8 @@ describe('Metro launch', () => {
 			PATH: nodeBin,
 			EXAMPLE_VARIANT: 'production',
 			EXPO_PUBLIC_UNDECLARED: 'inherited',
+			EXAMPLE_AUTH_TOKEN: 'inherited-upload-credential',
+			EXAMPLE_SERVICE_ROLE_KEY: 'inherited-server-credential',
 		});
 		await launch(metro, {
 			metroEnv: { EXPO_PUBLIC_FLAVOR: 'pinned' },
@@ -170,8 +184,42 @@ describe('Metro launch', () => {
 			EXPO_NO_DOTENV: '1',
 		});
 		expect(env).not.toHaveProperty('EXAMPLE_AUTH_TOKEN');
+		expect(env).not.toHaveProperty('EXAMPLE_SERVICE_ROLE_KEY');
 		expect(env).not.toHaveProperty('EXPO_PUBLIC_UNDECLARED');
 	});
+
+	it('reads a UTF-8 BOM and refuses truncated values without quoting them', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		const file = path.join(root, '.env.local');
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await writeFile(file, '\uFEFFEXAMPLE_VARIANT=development');
+		await launch(metro);
+		expect(spawned[0]?.options.env?.EXAMPLE_VARIANT).toBe('development');
+		await writeFile(file, 'EXAMPLE_VARIANT=private\0suffix');
+		await expect(metro.checkStart({ worktreePath: root })).rejects.toThrow(
+			"The app's .env.local contains a control character. Use a plain text file."
+		);
+	});
+
+	it.each([
+		'NODE_OPTIONS',
+		'PATH',
+		'RNDEVTOOLS_AGENT_SESSION_ID',
+		'OPENSSL_CONF',
+		'EXPO_PACKAGER_PROXY_URL',
+		'REACT_NATIVE_PACKAGER_HOSTNAME',
+	])(
+		'refuses the process control variable %s in declared project settings',
+		async (name) => {
+			await declareProjectEnv([name]);
+			await writeFile(path.join(root, '.env.local'), `${name}=value\n`);
+			const { metro, spawned } = supervisor({ PATH: nodeBin });
+			await expect(launch(metro)).rejects.toThrow(
+				`Lane variable ${name} cannot be loaded from .env.local`
+			);
+			expect(spawned).toHaveLength(0);
+		}
+	);
 
 	it('preflights a missing dotenv file or declared variable before spawning', async () => {
 		await declareProjectEnv(['EXAMPLE_VARIANT']);
@@ -435,6 +483,28 @@ describe('Metro launch', () => {
 	});
 
 	it.each(['inherited', 'metroEnv', 'laneEnv'] as const)(
+		'prevents %s from pointing the Expo manifest at another packager',
+		async (source) => {
+			const overrides = {
+				EXPO_PACKAGER_PROXY_URL: 'http://127.0.0.1:8081',
+				REACT_NATIVE_PACKAGER_HOSTNAME: 'example.com',
+			};
+			const { metro, spawned } = supervisor({
+				PATH: nodeBin,
+				...(source === 'inherited' ? overrides : {}),
+			});
+			await launch(
+				metro,
+				source === 'inherited' ? {} : { [source]: overrides }
+			);
+			const env = spawned[0]?.options.env;
+			expect(env).toMatchObject({ RCT_METRO_PORT: '8100' });
+			expect(env).not.toHaveProperty('EXPO_PACKAGER_PROXY_URL');
+			expect(env).not.toHaveProperty('REACT_NATIVE_PACKAGER_HOSTNAME');
+		}
+	);
+
+	it.each(['inherited', 'metroEnv', 'laneEnv'] as const)(
 		"keeps Expo's Bonjour advert off when %s turns it on",
 		async (source) => {
 			const { metro, spawned } = supervisor({
@@ -553,6 +623,53 @@ describe('Metro launch', () => {
 		expect(existsSync(path.join(root, 'lane.log'))).toBe(false);
 	});
 
+	it('does not boot with a missing or non-executable Expo CLI', async () => {
+		const binary = path.join(root, 'node_modules', '.bin', 'expo');
+		await mkdir(path.join(root, '.git'));
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await chmod(binary, 0o644);
+		await expect(metro.checkStart({ worktreePath: root })).rejects.toThrow(
+			/Expo CLI is not executable/
+		);
+		await rm(binary);
+		await expect(metro.checkStart({ worktreePath: root })).rejects.toThrow(
+			/Expo CLI was not found.*Install dependencies/
+		);
+		await expect(launch(metro)).rejects.toThrow(/Expo CLI was not found/);
+		expect(spawned).toEqual([]);
+		expect(existsSync(path.join(root, 'lane.log'))).toBe(false);
+	});
+
+	it('uses hoisted tools only within the current checkout', async () => {
+		const checkout = path.join(root, '.claude', 'worktrees', 'branch');
+		const app = path.join(checkout, 'apps', 'mobile');
+		await mkdir(app, { recursive: true });
+		await writeFile(path.join(checkout, '.git'), 'gitdir: /example/path');
+		await writeFile(path.join(root, 'node_modules', '.bin', 'node'), '', {
+			mode: 0o755,
+		});
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		const input = {
+			worktreePath: app,
+			port: 8_100,
+			logPath: path.join(root, 'lane.log'),
+		};
+		await expect(metro.checkStart(input)).rejects.toThrow(
+			/Expo CLI was not found/
+		);
+		await expect(metro.start(input)).rejects.toThrow(/Expo CLI was not found/);
+		expect(spawned).toEqual([]);
+
+		const bin = path.join(checkout, 'node_modules', '.bin');
+		await mkdir(bin, { recursive: true });
+		const expo = path.join(bin, 'expo');
+		await writeFile(expo, '', { mode: 0o755 });
+		await metro.checkStart(input);
+		await metro.start(input);
+		expect(spawned[0]?.command).toBe(expo);
+		expect(spawned[0]?.options.env?.PATH).toBe(nodeBin);
+	});
+
 	it('finds a Node pinned by the workspace without asking the login shell', async () => {
 		const workspaceBin = path.join(root, 'node_modules', '.bin');
 		await writeFile(path.join(workspaceBin, 'node'), '#!/bin/sh\n', {
@@ -579,14 +696,18 @@ describe('Metro launch', () => {
 	});
 
 	it('fails a start whose Expo CLI cannot run with the cause, leaving nothing uncaught', async () => {
-		// The fixture's .bin/expo has no execute bit, so the real spawn reports
-		// EACCES on the child's 'error' event after spawn() returned.
+		// The file is executable but its interpreter is missing. The real spawn
+		// reports ENOENT on the child's 'error' event after spawn() returned.
+		await writeFile(
+			path.join(root, 'node_modules', '.bin', 'expo'),
+			'#!/missing/interpreter\n'
+		);
 		const metro = createMetroSupervisor({
 			environment: { PATH: nodeBin },
 			toolPath: inheritedToolPath,
 		});
 		await expect(launch(metro)).rejects.toThrow(
-			/^Metro could not start: .*EACCES/
+			/^Metro could not start: .*ENOENT/
 		);
 	});
 });
@@ -682,6 +803,26 @@ describe('Metro stop', () => {
 		expect(holder.signalCode).toBeNull();
 	});
 
+	it.each([
+		'node /app/expo-demo/server.js --port 8100',
+		'node /app/scripts/metro-inspector.js --port 8100',
+		'node /app/node_modules/.bin/expo export --port 8100',
+	])(
+		'does not signal a different command in the same checkout: %s',
+		async (command) => {
+			const { metro, pid, asked } = supervisor(
+				command,
+				realpathSync(root),
+				lsofIdentity(root)
+			);
+			await expect(metro.stop(pid, 8_100, root)).rejects.toBeInstanceOf(
+				NotLaneMetroError
+			);
+			expect(asked).toEqual(['/bin/ps']);
+			expect(metro.isProcessRunning(pid)).toBe(true);
+		}
+	);
+
 	/**
 	 * The refusal to stop a Metro serving from another directory, whose cwd
 	 * lsof prints as `printed` under the real root, for a lane whose app
@@ -763,7 +904,7 @@ describe('Metro stop', () => {
 		// -w keeps the warning -b prints for every mount out of the output cap.
 		expect(calls).toEqual([
 			[
-				`/usr/sbin/lsof -b -w -a -p ${pid} -iTCP:8100 -sTCP:LISTEN -n -P -Fp`,
+				`/usr/sbin/lsof -b -w -a -p ${pid} -iTCP@127.0.0.1:8100 -sTCP:LISTEN -n -P -Fp`,
 				bounds,
 			],
 			[
@@ -1668,6 +1809,40 @@ describe('laneEnvProblem', () => {
 });
 
 describe('Metro health', () => {
+	it.each(['127.0.0.1', '::1'])(
+		'respects a port already held on %s',
+		async (host) => {
+			const server = createServer();
+			server.listen(0, host);
+			try {
+				await once(server, 'listening');
+				const { port } = server.address() as AddressInfo;
+				const metro = createMetroSupervisor();
+				expect(await metro.isPortFree(port)).toBe(false);
+			} finally {
+				server.close();
+			}
+		}
+	);
+
+	it('checks only the exact launch address, without redirects or fallback listeners', async () => {
+		const urls: string[] = [];
+		const metro = createMetroSupervisor({
+			probe: async (url, { redirect }) => {
+				urls.push(`${redirect} ${url}`);
+				if (url.includes('127.0.0.1')) throw new Error('no listener');
+				return ANSWERS();
+			},
+			runCommand: async () => ({
+				stdout: 'p4242\nf23\n',
+				stderr: '',
+				exitCode: 0,
+			}),
+		});
+		expect(await metro.isHealthy(8_100, 4_242)).toBe(false);
+		expect(urls).toEqual(['error http://127.0.0.1:8100/status']);
+	});
+
 	const ANSWERS = async () => ({
 		ok: true,
 		text: async () => 'packager-status:running',
@@ -1704,7 +1879,7 @@ describe('Metro health', () => {
 					'-a',
 					'-p',
 					'4242',
-					'-iTCP:8100',
+					'-iTCP@127.0.0.1:8100',
 					'-sTCP:LISTEN',
 					'-n',
 					'-P',

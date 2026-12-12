@@ -2,6 +2,22 @@
 
 An isolated Electron app for inspecting a running React Native development build. The renderer uses React, HeroUI, HeroUI Pro, Tailwind CSS, and a restrained Vercel-inspired visual system. Electron owns the local device broker and exposes only a narrow, typed preload API to the renderer.
 
+## Desktop updates
+
+On Apple silicon, the installed app checks the public AVAD Technologies
+GitHub releases on startup and every six hours. The check includes desktop
+previews and sends no workspace or device data. An offline check retries in
+an hour. Set `RNDEVTOOLS_DISABLE_UPDATE_CHECK=true` in the app's launch
+environment to disable these checks.
+
+When a newer version is available, click **Update available** at the bottom
+of either sidebar. **Update and Restart** downloads the selected macOS disk
+image and checks its size, SHA-256, version, publisher and Gatekeeper status.
+The installer replaces the running copy, attempts to restore active lanes
+on their previous devices and ports, and leaves agent configuration alone.
+Finish recordings and other tasks before restarting. If the new app fails
+to start, the installer attempts to reopen the previous version.
+
 ## Tools
 
 Connected app diagnostics:
@@ -88,7 +104,7 @@ Local iOS Simulator tooling on macOS:
   it names, and no login shell is asked; a restart fails before it stops the
   lane's running Metro.
 - A signed `rndevtools` local-agent CLI over a current-user `0600` Unix socket,
-  including `lane --operation up|down|ls|launch|log` and agent skills
+  including `lane --operation up|down|ls|status|launch|log` and agent skills
 - Local Supabase per worktree (alpha): the Supabase tab (⌘8) tracks every native
   local Supabase stack on this Mac. For each one it shows the agent session, lane,
   Simulator and worktree/branch it belongs to. It starts, stops, resets, migrates,
@@ -103,8 +119,10 @@ The app starts in a connection-ready state and shows real development devices as
 
 ### App configuration for lanes
 
-Add `.rndevtools.json` next to `app.json` to declare worktree-specific
-Metro inputs and select the iOS development client.
+Add `.rndevtools.json` next to `app.json` to declare the inputs used by
+Metro and native planning and select the iOS development client. Lanes
+start Expo directly. If a package script sets a required build selector,
+declare its name here and put its value in this worktree's `.env.local`.
 
 ```json
 {
@@ -119,16 +137,66 @@ Metro inputs and select the iOS development client.
 ```
 
 Each worktree populates the app directory's ignored `.env.local` using its
-normal setup. RN Devtools reads the listed names for each Metro start and
-reports missing values before booting a Simulator. Use literal values and
-list build selectors and client-visible settings. Keep upload credentials
-and server keys out of the list. Expo's dotenv loading stays disabled.
-Explicit lane environment settings and injected backend values take
-precedence over file values.
+normal setup. RN Devtools checks the listed names before booting a
+Simulator and when planning or installing a native build. Use literal
+values and list build selectors and client-visible settings. Keep upload
+credentials, server keys and shell settings out of the list. Declaring
+`envNames` disables Expo's automatic dotenv loading for native planning.
+Metro disables automatic dotenv loading for the process it starts. Its
+explicit environment settings and injected backend values take precedence
+in that process. The Expo development bundle can still inline
+`EXPO_PUBLIC_*` values from the app's dotenv files. Avoid defining a name
+in both places and check the app's actual destination when diagnosing a
+connection.
 
 The optional `ios` entry sets the dev-client launch target for newly created
 lanes. Create a new lane after changing the identity or local settings. For
 a hosted backend selected by the app, start the lane with `--backend off`.
+
+Before building, run `rndevtools native --operation plan --worktree "$PWD"`
+from the Expo app directory. If Expo evaluates to a different iOS bundle,
+check the selected variant and merge `suggestedLaneConfig.lane.ios` into
+the app's settings when it matches the intended development client. Keep
+the existing `envNames`. Retry the plan after correcting the configuration.
+
+The plan checks the RN Devtools cache and supports an explicit, local
+`expo-build-disk-cache` directory under the app. It checks the exact
+fingerprint and verifies the iOS bundle identifier and Simulator platform
+for that disk cache. A result of `unknown` means the cache could not be
+verified. Check the provider and artifact before requesting a build.
+Planning never invokes a provider's download or cleanup hook.
+
+### Share a Simulator with an embedded viewer
+
+Use the CLI bundled with the running desktop. In `rndevtools doctor`, check
+`result.laneFeatures.status` and `result.laneFeatures.worktreeConfig`. The
+0.2.1 preview predates these features. Changing the CLI alone cannot upgrade
+the running desktop.
+
+1. Run `rndevtools agents` and `rndevtools lane --operation ls`. To observe an
+   existing lane, skip straight to step 3. Only the owner should start an app,
+   install a client or send input.
+2. For a new lane, run `rndevtools lane --operation up --worktree "$PWD" --backend off --launch=false`
+   from the app directory if you want no managed local backend. Automatic
+   selection skips booted and transitioning devices. To use a specific
+   Simulator you control, add `--udid` with its exact ID. Check the native
+   build plan for that device, then use `rndevtools lane --operation launch --lane-id LANE_ID`
+   when ready. The first dev-client launch can restart the app.
+3. Run `rndevtools lane --operation status --worktree "$PWD"` or pass
+   `--lane-id LANE_ID` instead of the path. This reads the existing lane
+   without starting Metro, claiming a device, or relaunching the app.
+4. In Codex, Claude Code, T3 Code or another client that supports attaching to
+   an existing Simulator, select the exact `simulatorUdid`. Leave automatic
+   build, boot, app launch and Metro startup off in that viewer. Use one
+   input controller at a time. External tools can bypass RN Devtools holds.
+   If the viewer manages its own device or Metro, use a separate Simulator
+   and port.
+
+`metro: ready` describes the packager. `appConnection: connected` means one
+online app session matches both the booted Simulator and the lane's bundle
+identifier. Verify the intended screen separately. For `unconfirmed` or
+`ambiguous`, compare the sessions in `doctor` before targeting app commands.
+Apps without the RN Devtools integration can run without a broker session.
 
 ## Run locally
 
@@ -162,7 +230,7 @@ into `node_modules/electron/dist`; every later run reuses it. `package` and
 `make` never use that copy: electron-builder downloads the same zip through its
 own `@electron/get`, reuses one already in Electron's cache
 (`~/Library/Caches/electron` on macOS), and still fetches `SHASUMS256.txt` on
-every run. Packaging offline therefore needs a seeded `SHASUMS256.txt-44.7.0`
+every run. Packaging offline therefore needs a seeded `SHASUMS256.txt-45.6.1`
 (named for the pinned version) in that cache root, or electron-builder's
 `electronDist` option. On an offline machine or behind a proxy, set
 `ELECTRON_MIRROR` before the first run; it applies to both downloads.
@@ -246,11 +314,20 @@ as-built notes are in [`experiments/supabase-backends/`](experiments/supabase-ba
 - **Turn it on:** Supabase › Turn on local Supabase. It is off by default, and
   nothing is probed or spawned while it is off.
 - **The repository:**
-  - commits `[experimental] stack = true` in `supabase/config.toml`, pins no ports,
-    and preferably disables Studio and analytics in config
+  - opts in with `stack = true` under `[experimental]` in `supabase/config.toml`.
+    CLI v3 also supports `enabled = true` under `[experimental.stack]`. RN Devtools
+    leaves projects with `config.json` or `config.jsonc` in observation mode.
+    Let the CLI assign ports and disable Studio and analytics until needed
     (see [`examples/expo-demo/supabase`](../../examples/expo-demo/supabase/config.toml));
   - pins `supabase` exactly as a devDependency. RN Devtools runs the worktree's own
-    CLI and never a global one, and it verifies CLI 2.121.0.
+    CLI. Verified releases are 3.6.0, 3.5.0 and 2.121.0.
+
+On CLI v3, **Pre-download services** uses `stack install --runtime native` to
+cache missing artifacts without starting or stopping any stack. This operation
+and a first start can create or update `supabase/supabase.lock` in the project.
+Review changes to this file alongside the project's Supabase configuration.
+See [Supabase's runtime guide](https://supabase.com/docs/guides/local-development/docker-and-native-runtimes)
+and [CLI v3 migration guide](https://supabase.com/docs/guides/local-development/cli/migrating-to-v3).
 
 ### What it does
 

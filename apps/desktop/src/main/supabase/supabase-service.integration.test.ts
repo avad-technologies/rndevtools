@@ -67,22 +67,25 @@ const OPERATOR: SupabaseOperationContext = {
 };
 const CONFIRMED: SupabaseOperationContext = { ...OPERATOR, confirmed: true };
 const AGENT = { kind: 'claude', sessionId: 'integration-session' } as const;
-const CONFIG = [
-	'project_id = "example-app"',
-	'',
-	'[experimental]',
-	'stack = true',
-	'',
-	'[studio]',
-	'enabled = false',
-	'',
-	'[analytics]',
-	'enabled = false',
-	'',
-	'[auth.email]',
-	'enable_confirmations = false',
-	'',
-].join('\n');
+function configFor(version: string) {
+	return [
+		'project_id = "example-app"',
+		'',
+		...(version.startsWith('3.')
+			? ['[experimental.stack]', 'enabled = true']
+			: ['[experimental]', 'stack = true']),
+		'',
+		'[studio]',
+		'enabled = false',
+		'',
+		'[analytics]',
+		'enabled = false',
+		'',
+		'[auth.email]',
+		'enable_confirmations = false',
+		'',
+	].join('\n');
+}
 
 async function git(cwd: string, args: readonly string[]) {
 	await execFileAsync(
@@ -221,7 +224,14 @@ describe.skipIf(!enabled)('Supabase service against a real CLI', () => {
 		await mkdir(path.join(repository, 'supabase', 'migrations'), {
 			recursive: true,
 		});
-		await writeFile(path.join(repository, 'supabase', 'config.toml'), CONFIG);
+		const { stdout } = await execFileAsync(await realpath(BINARY), [
+			'--version',
+		]);
+		const version = stdout.trim();
+		await writeFile(
+			path.join(repository, 'supabase', 'config.toml'),
+			configFor(version)
+		);
 		await writeFile(
 			path.join(
 				repository,
@@ -243,10 +253,6 @@ describe.skipIf(!enabled)('Supabase service against a real CLI', () => {
 		await git(repository, ['add', '-A']);
 		await git(repository, ['commit', '-q', '-m', 'Add an example project']);
 		await git(repository, ['worktree', 'add', '-q', '-b', 'feature', worktree]);
-		const { stdout } = await execFileAsync(await realpath(BINARY), [
-			'--version',
-		]);
-		const version = stdout.trim();
 		await installCli(repository, version);
 		await installCli(worktree, version);
 		worktrees.push(
@@ -385,6 +391,21 @@ describe.skipIf(!enabled)('Supabase service against a real CLI', () => {
 	);
 
 	it(
+		'pre-downloads services on the managed project without running any stack',
+		async () => {
+			const repositoryId = service().getState().repositories[0]?.id;
+			const receipt = await run({ kind: 'prepare', repositoryId });
+			expect(receipt.jobId).toBeDefined();
+			expect(
+				service()
+					.getState()
+					.stacks.some((stack) => stack.state === 'running')
+			).toBe(false);
+		},
+		START_TIMEOUT_MS
+	);
+
+	it(
 		'starts the main stack natively, listening on loopback only',
 		async () => {
 			const stackId = await stackIdOf(repository);
@@ -402,6 +423,21 @@ describe.skipIf(!enabled)('Supabase service against a real CLI', () => {
 			expect(JSON.stringify(service().getState())).not.toMatch(SECRET_SHAPED);
 		},
 		START_TIMEOUT_MS
+	);
+
+	it(
+		'restarts and resumes the same worktree stack',
+		async () => {
+			const stackId = await stackIdOf(repository);
+			await run({ kind: 'restart', stackId });
+			await run({ kind: 'stop-and-start', stackId, purpose: 'apply-config' });
+			expect(stackOf(stackId)).toMatchObject({
+				state: 'running',
+				runtime: 'native',
+				exposure: { verdict: 'loopback' },
+			});
+		},
+		STEP_TIMEOUT_MS
 	);
 
 	it(

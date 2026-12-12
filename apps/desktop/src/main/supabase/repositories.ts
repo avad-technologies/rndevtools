@@ -120,16 +120,16 @@ export function supabaseWorktreeMode(
 			reasonText: 'native Supabase needs Apple silicon and macOS 14 or later',
 		};
 	}
+	if (detection.configConflict) {
+		return {
+			value: 'observed',
+			reasonText: `supabase/${detection.conflictFile ?? 'config.json'} conflicts with config.toml`,
+		};
+	}
 	if (!detection.stackFlag.optedIn) {
 		return {
 			value: 'observed',
 			reasonText: STACK_FLAG_REASONS[detection.stackFlag.reason],
-		};
-	}
-	if (detection.configConflict) {
-		return {
-			value: 'observed',
-			reasonText: 'supabase/config.json conflicts with config.toml',
 		};
 	}
 	const cli = input.cli;
@@ -769,17 +769,17 @@ function configJsonCheck(
 		return {
 			id: 'config-json',
 			status: 'ready',
-			summary: 'None (no conflicting supabase/config.json)',
+			summary: 'No conflicting JSON or JSONC config',
 		};
 	}
 	return {
 		id: 'config-json',
 		status: 'needs-fix',
 		summary: text(
-			`supabase/config.json exists in ${names(conflicting.map((worktree) => worktree.branch))}; the CLI would read it instead of config.toml.`
+			`A JSON or JSONC config takes precedence over config.toml in ${names(conflicting.map((worktree) => worktree.branch))}.`
 		),
 		fix: {
-			text: 'Remove supabase/config.json and keep the settings in supabase/config.toml.',
+			text: 'Consolidate the settings from config.json or config.jsonc into supabase/config.toml before enabling management.',
 		},
 	};
 }

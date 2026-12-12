@@ -46,6 +46,33 @@ function text(value: unknown): string {
 	return typeof value === 'string' ? value : '';
 }
 
+/**
+ * Moving a report to Retired can change its mtime without a new incident.
+ * Use the same bounded fields when loading older history and scanning files.
+ * IPS already supplied captureTime. Text reports retain Date/Time in detail.
+ */
+export function identifyDiagnosticReport(
+	record: Omit<FailureRecord, 'id'>
+): FailureRecord {
+	const { source, process, simulatorUdid } = record;
+	let at = record.at;
+	if (source.endsWith('.diag') || source.endsWith('.crash')) {
+		const date =
+			/^Date\/Time: (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d{1,9})? [+-]\d{4})$/m.exec(
+				record.detail
+			)?.[1];
+		const captured = date ? Date.parse(date) : Number.NaN;
+		if (Number.isFinite(captured) && captured >= 0) at = captured;
+	}
+	return {
+		...record,
+		at,
+		id: failureId(
+			`report:${JSON.stringify([source, process, simulatorUdid, at])}`
+		),
+	};
+}
+
 /** Project only allowlisted crash metadata and symbol names, never raw report memory. */
 export function parseDiagnosticReport(
 	raw: string,
@@ -164,8 +191,7 @@ export function parseDiagnosticReport(
 		appleSimulatorProcess ||
 		HOST_PROCESS.test(process) ||
 		['SpringBoard', 'launchd_sim', 'backboardd'].includes(process);
-	return {
-		id: failureId(`report:${filename}:${mtime}`),
+	return identifyDiagnosticReport({
 		at,
 		kind: diagnostic
 			? 'simulator-diagnostic'
@@ -189,7 +215,7 @@ export function parseDiagnosticReport(
 		source: failureText(filename, 256),
 		process: failureText(process, 256),
 		...(udid ? { simulatorUdid: udid } : {}),
-	};
+	});
 }
 
 /** What a scan made of one report, valid while its size and mtime hold. */

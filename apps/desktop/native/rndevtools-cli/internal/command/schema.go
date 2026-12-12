@@ -470,8 +470,8 @@ func validateLane(
 	maxCharacters *int,
 	agent *map[string]string,
 ) error {
-	if !oneOf(operation, "up", "down", "ls", "launch", "log") {
-		return errors.New("lane operation must be up, down, ls, launch, or log")
+	if !oneOf(operation, "up", "down", "ls", "status", "launch", "log") {
+		return errors.New("lane operation must be up, down, ls, status, launch, or log")
 	}
 	if worktreePath != nil && !validAbsolutePath(*worktreePath) {
 		return errors.New("worktreePath must be an absolute path")
@@ -527,9 +527,9 @@ func validateLane(
 			launch != nil || slimProfileID != nil || laneID != nil || url != nil || maxCharacters != nil || agent != nil {
 			return errors.New("the ls operation does not accept other fields")
 		}
-	case "down":
+	case "down", "status":
 		if !targetsLane || udid != nil || environment != nil || preferredPort != nil || launch != nil || slimProfileID != nil || url != nil || maxCharacters != nil || agent != nil {
-			return errors.New("the down operation takes exactly one of laneId or worktreePath")
+			return fmt.Errorf("the %s operation takes exactly one of laneId or worktreePath", operation)
 		}
 	case "launch":
 		if !targetsLane || udid != nil || environment != nil || preferredPort != nil || launch != nil || slimProfileID != nil || maxCharacters != nil {

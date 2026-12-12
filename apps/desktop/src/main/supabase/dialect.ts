@@ -43,7 +43,7 @@ const MAX_DESTROY_STACKS = 32;
  * What a verified CLI release can do.
  */
 type SupabaseDialectFeatures = Readonly<{
-	/** `stack destroy` accepts several `--stack-id` flags in one call. */
+	/** `stack destroy` accepts several stack IDs in one call. */
 	multiDestroy: boolean;
 	/** `stack start` reports `endpoint_changes` when ports moved. */
 	endpointChanges: boolean;
@@ -52,6 +52,8 @@ type SupabaseDialectFeatures = Readonly<{
 	logs: boolean;
 	restart: boolean;
 	prepare: boolean;
+	/** v3 downloads artifacts without registering a stack. */
+	install: boolean;
 	migrations: boolean;
 	inspect: boolean;
 	dump: boolean;
@@ -71,6 +73,7 @@ export type SupabaseDialect =
 			verifiedVersion: string;
 			/** The command group that holds the stack lifecycle commands. */
 			group: 'stack';
+			selector: '--stack' | '--stack-id';
 			/** Name of the recorded fixture set that pins this dialect's shapes. */
 			fixtures: string;
 			features: SupabaseDialectFeatures;
@@ -95,31 +98,45 @@ type VerifiedDialectRow = Readonly<{
 	minor: number;
 	patch: number;
 	group: 'stack';
+	selector: '--stack' | '--stack-id';
 	fixtures: string;
 	features: SupabaseDialectFeatures;
 }>;
 
-const VERIFIED_DIALECTS: readonly VerifiedDialectRow[] = Object.freeze([
-	Object.freeze({
-		version: '2.121.0',
-		major: 2,
-		minor: 121,
-		patch: 0,
+function verifiedRow(
+	major: number,
+	minor: number,
+	patch: number
+): VerifiedDialectRow {
+	const version = `${major}.${minor}.${patch}`;
+	const legacy = major === 2;
+	return Object.freeze({
+		version,
+		major,
+		minor,
+		patch,
 		group: 'stack',
-		fixtures: 'supabase-2.121.0',
+		selector: legacy ? '--stack-id' : '--stack',
+		fixtures: legacy ? `supabase-${version}` : 'supabase-3',
 		features: Object.freeze({
 			multiDestroy: true,
 			endpointChanges: true,
-			// Only Supabase's develop branch registers native backend ports.
-			nativeBackendPortClaims: false,
+			nativeBackendPortClaims: !legacy,
 			logs: true,
 			restart: true,
-			prepare: true,
+			prepare: legacy,
+			install: !legacy,
 			migrations: true,
 			inspect: true,
 			dump: true,
 		}),
-	}),
+	});
+}
+
+const VERIFIED_DIALECTS: readonly VerifiedDialectRow[] = Object.freeze([
+	verifiedRow(2, 121, 0),
+	verifiedRow(3, 5, 0),
+	verifiedRow(3, 6, 0),
 ]);
 
 function displayVersion(value: string): string {
@@ -165,6 +182,7 @@ export function resolveSupabaseDialect(
 			version: reported,
 			verifiedVersion: exact.version,
 			group: exact.group,
+			selector: exact.selector,
 			fixtures: exact.fixtures,
 			features: exact.features,
 			manageable: true,
@@ -179,6 +197,7 @@ export function resolveSupabaseDialect(
 			version: reported,
 			verifiedVersion: base.version,
 			group: base.group,
+			selector: base.selector,
 			fixtures: base.fixtures,
 			features: base.features,
 			manageable: options.allowUnverifiedPatch === true,
@@ -252,6 +271,7 @@ type SupabaseDatabaseTarget = 'local' | Readonly<{ dbUrl: string }>;
 export type SupabaseCliOperation =
 	| Readonly<{ kind: 'version' }>
 	| Readonly<{ kind: 'stack.list' }>
+	| Readonly<{ kind: 'stack.install'; workdir: string }>
 	| Readonly<{ kind: 'stack.status'; stackId: string }>
 	| Readonly<{
 			kind: 'stack.start';
@@ -363,6 +383,7 @@ const FEATURE_FOR_KIND: Partial<
 	'stack.logs': 'logs',
 	'stack.restart': 'restart',
 	'stack.prepare': 'prepare',
+	'stack.install': 'install',
 	'migration.list': 'migrations',
 	'migration.up': 'migrations',
 	inspect: 'inspect',
@@ -394,16 +415,18 @@ export function buildSupabaseArgv(
 			'A Supabase CLI dialect is required for this operation.'
 		);
 	}
-	const group = groupFor(dialect, operation);
-	const argv = argvFor(group, operation);
+	const verified = dialectFor(dialect, operation);
+	const argv = argvFor(verified, operation);
 	identifySupabaseArgv(argv);
 	return Object.freeze(argv);
 }
 
-function groupFor(
+type SupportedDialect = Exclude<SupabaseDialect, { gate: 'unsupported' }>;
+
+function dialectFor(
 	dialect: SupabaseDialect,
 	operation: GroupOperation
-): 'stack' {
+): SupportedDialect {
 	if (dialect.gate === 'unsupported') {
 		throw new SupabaseArgvError(
 			'gate',
@@ -434,12 +457,16 @@ function groupFor(
 			`Supabase CLI ${dialect.version} destroys one stack per call.`
 		);
 	}
-	return dialect.group;
+	return dialect;
 }
 
 const JSON_OUTPUT = ['--output-format', 'json'] as const;
 
-function argvFor(group: 'stack', operation: GroupOperation): string[] {
+function argvFor(
+	dialect: SupportedDialect,
+	operation: GroupOperation
+): string[] {
+	const { group, selector } = dialect;
 	switch (operation.kind) {
 		case 'stack.list':
 			return [group, 'list', ...JSON_OUTPUT];
@@ -447,11 +474,19 @@ function argvFor(group: 'stack', operation: GroupOperation): string[] {
 			return [
 				group,
 				'status',
-				'--stack-id',
+				selector,
 				stackIdOf(operation.stackId),
 				...JSON_OUTPUT,
 			];
 		case 'stack.start':
+			// v3 treats an unknown --stack value as a name to create in the
+			// current directory. Only start from the rechecked project root.
+			if (selector === '--stack' && operation.stackId !== undefined) {
+				throw new SupabaseArgvError(
+					'invalid-input',
+					'CLI v3 starts require a project workdir.'
+				);
+			}
 			return [
 				group,
 				'start',
@@ -466,7 +501,7 @@ function argvFor(group: 'stack', operation: GroupOperation): string[] {
 			return [
 				group,
 				'stop',
-				'--stack-id',
+				selector,
 				stackIdOf(operation.stackId),
 				...JSON_OUTPUT,
 			];
@@ -474,7 +509,7 @@ function argvFor(group: 'stack', operation: GroupOperation): string[] {
 			return [
 				group,
 				'restart',
-				'--stack-id',
+				selector,
 				stackIdOf(operation.stackId),
 				...JSON_OUTPUT,
 			];
@@ -482,7 +517,7 @@ function argvFor(group: 'stack', operation: GroupOperation): string[] {
 			return [
 				group,
 				'destroy',
-				...destroyTargets(operation.stackIds),
+				...destroyTargets(operation.stackIds, selector),
 				...(operation.confirmed === true ? ['--yes'] : []),
 				...JSON_OUTPUT,
 			];
@@ -490,7 +525,7 @@ function argvFor(group: 'stack', operation: GroupOperation): string[] {
 			return [
 				group,
 				'logs',
-				'--stack-id',
+				selector,
 				stackIdOf(operation.stackId),
 				...logServiceFlags(operation.services),
 				'--tail',
@@ -498,6 +533,16 @@ function argvFor(group: 'stack', operation: GroupOperation): string[] {
 				...(operation.since === undefined
 					? []
 					: ['--since', logSinceOf(operation.since)]),
+				...JSON_OUTPUT,
+			];
+		case 'stack.install':
+			return [
+				group,
+				'install',
+				'--workdir',
+				absolutePathOf(operation.workdir, 'workdir'),
+				'--runtime',
+				'native',
 				...JSON_OUTPUT,
 			];
 		case 'stack.prepare':
@@ -684,7 +729,10 @@ function capabilityFlags(values: unknown): string[] {
 	).flatMap((capability) => ['--capability', capability]);
 }
 
-function destroyTargets(values: unknown): string[] {
+function destroyTargets(
+	values: unknown,
+	selector: '--stack' | '--stack-id'
+): string[] {
 	if (
 		!Array.isArray(values) ||
 		values.length === 0 ||
@@ -702,7 +750,7 @@ function destroyTargets(values: unknown): string[] {
 			'A stack may be named only once per destroy.'
 		);
 	}
-	return ids.flatMap((id) => ['--stack-id', id]);
+	return ids.flatMap((id) => [selector, id]);
 }
 
 function isLogService(value: string): boolean {
@@ -911,6 +959,12 @@ function distinct(name: string, max: number) {
 }
 
 const STACK_COMMANDS: readonly CommandSpec[] = [
+	{
+		kind: 'stack.install',
+		words: ['stack', 'install'],
+		flags: { '--workdir': PATH, '--runtime': NATIVE_RUNTIME },
+		check: requireFlags('--workdir', '--runtime'),
+	},
 	{ kind: 'stack.list', words: ['stack', 'list'], flags: {} },
 	{
 		kind: 'stack.status',
@@ -1076,7 +1130,7 @@ function argvViolation(message: string): SupabaseArgvError {
 /**
  * Identifies which operation an argv performs and proves it uses only allowed
  * flags with valid values. Anything unknown is rejected, which is what keeps
- * `--all`, `--stack`, `--env`, `--debug`, `--dry-run`, `--linked`, `--follow`,
+ * `--all`, named selectors, `--env`, `--debug`, `--dry-run`, `--linked`, `--follow`,
  * non-native runtimes and `--yes` outside destroy out of every argv.
  */
 function identifySupabaseArgv(
@@ -1101,9 +1155,21 @@ function identifySupabaseArgv(
 		candidate.words.every((word, index) => argv[index] === word)
 	);
 	if (!spec) throw argvViolation('unknown command');
+	// The v3 spelling permits names and short IDs in the CLI. Reuse the
+	// full-ID rule only for operations that cannot create a missing target.
+	const modern = argv.includes('--stack');
+	if (
+		modern &&
+		(argv.includes('--stack-id') ||
+			spec.kind === 'stack.start' ||
+			spec.kind === 'stack.prepare')
+	) {
+		throw argvViolation('invalid stack selector');
+	}
 	const flags = new Map<string, string[]>();
 	for (let index = spec.words.length; index < argv.length; index += 1) {
-		const token = argv[index] ?? '';
+		const token =
+			argv[index] === '--stack' ? '--stack-id' : (argv[index] ?? '');
 		const rule =
 			token === '--output-format'
 				? OUTPUT_FORMAT
@@ -1250,6 +1316,7 @@ export function supabaseOperationBudget(
 						)
 				)
 			);
+		case 'stack.install':
 		case 'stack.prepare':
 			return lifecycleBudget(30 * 60_000);
 		case 'db.reset':

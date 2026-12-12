@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { inspect } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
@@ -12,6 +13,7 @@ import {
 	parseSupabaseReleaseMismatch,
 	parseSupabaseSeedBuckets,
 	parseSupabaseStackDestroy,
+	parseSupabaseStackInstall,
 	parseSupabaseStackList,
 	parseSupabaseStackLogs,
 	parseSupabaseStackPrepare,
@@ -88,6 +90,44 @@ const SUCCESS_PROJECTIONS: Partial<
 	'inspect-table-stats': parseSupabaseInspectTableStats,
 	'seed-buckets': parseSupabaseSeedBuckets,
 };
+
+describe('CLI v3 native stack response differences', () => {
+	const fixture = JSON.parse(
+		readFileSync(
+			new URL('./__fixtures__/supabase-3/native.json', import.meta.url),
+			'utf8'
+		)
+	) as { install: unknown; reset: unknown };
+	it('projects native artifact counts without exposing lock or artifact records', () => {
+		expect(parseSupabaseStackInstall(fixture.install)).toEqual({
+			runtime: 'native',
+			cached: 2,
+			downloaded: 1,
+		});
+		expect(() =>
+			parseSupabaseStackInstall({ runtime: 'docker', cached: 2, downloaded: 1 })
+		).toThrow(SupabaseContractError);
+	});
+	it('only recognizes loopback local structured reset targets', () => {
+		expect(parseSupabaseDbReset(fixture.reset)).toEqual({
+			target: 'local',
+			version: '',
+		});
+		for (const target of [
+			{ kind: 'linked' },
+			{ kind: 'db-url', host: '127.0.0.1', port: 54322 },
+			{ kind: 'local', host: 'example.com', port: 54322 },
+			undefined,
+		])
+			expect(() =>
+				parseSupabaseDbReset({
+					target,
+					version: '',
+					message: 'Reset local database.',
+				})
+			).toThrow(SupabaseContractError);
+	});
+});
 
 describe('recorded fixtures', () => {
 	it('cover every surface and are marked recorded or synthesized', () => {

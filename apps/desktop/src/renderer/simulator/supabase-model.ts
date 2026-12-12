@@ -293,7 +293,7 @@ export function supabaseMetrics(
 			: footprint.mode === 'measured'
 				? footprint.measuredAt === undefined
 					? 'RSS'
-					: `RSS · measured ${formatAgo(footprint.measuredAt, now)}`
+					: `RSS · ${formatAgo(footprint.measuredAt, now)}`
 				: 'estimate',
 		tone: capacity.memoryPressure === 'critical' ? 'warning' : 'default',
 	};
@@ -319,9 +319,9 @@ export function supabaseMetrics(
 				diskTotal === undefined
 					? 'not measured'
 					: disk.cacheBytes !== undefined
-						? `${formatSize(disk.cacheBytes)} is shared cache`
+						? `${formatSize(disk.cacheBytes)} cached`
 						: disk.cacheState === 'cold'
-							? 'services not downloaded yet'
+							? 'cache empty'
 							: '',
 			tone: 'default',
 		},
@@ -1487,7 +1487,7 @@ export const SUPABASE_CHECK_LABELS: Readonly<
 	platform: 'Platform',
 	project: 'Supabase project',
 	'stack-flag': 'Stack flag',
-	'config-json': 'config.json',
+	'config-json': 'JSON / JSONC',
 	'pinned-ports': 'Pinned ports',
 	cli: 'Supabase CLI',
 	'app-env-files': 'App env files',

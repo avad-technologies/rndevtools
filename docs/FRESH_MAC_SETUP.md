@@ -102,6 +102,12 @@ and sign in to Codex CLI with ChatGPT or Claude Code with Claude.ai to use the
 
 ## Prove two independent lanes
 
+The 0.2.1 preview predates worktree settings and read-only lane status.
+Use a matching newer desktop and CLI for the workflow below. Confirm
+`result.laneFeatures` in `rndevtools doctor`. See the
+[lane setup guide](../apps/desktop/README.md#app-configuration-for-lanes)
+for dynamic Expo projects and sharing a Simulator with an embedded viewer.
+
 Create two git worktrees on different branches before starting either backend.
 Install dependencies in each. Pass each app directory (the directory containing
 `app.json`), including its workspace subdirectory in a monorepo.
@@ -113,7 +119,8 @@ rndevtools lane --operation ls
 rndevtools supabase --operation ls
 ```
 
-Without `--udid`, RN Devtools chooses a free device. If none is available, settle
+Without `--udid`, a new lane chooses a free, shut-down Simulator, preferring
+iPhones. If none is available, settle
 the returned device request in the desktop and poll `rndevtools lane --operation ls`. If a result
 contains a `jobId`, wait for that job; a timeout is an observation deadline, not
 proof that the background work stopped. A first Supabase start downloads and
@@ -126,8 +133,10 @@ plan for its assigned device:
 rndevtools native --operation plan --worktree /absolute/lane-a/app --udid DEVICE_UDID
 ```
 
-Follow `recommendation`: install a cache hit with `native --operation install`,
-or, for a cache miss, start the requested lane with `launch=false` and run the
+Resolve any bundle mismatch first. An `unknown` cache result calls for checking
+the provider settings. Install a verified hit with `native --operation install`.
+For a confirmed miss requiring an authorized build, reserve the requested
+lane with `--launch=false` and run the
 two commands the plan gives once the lane's Metro is ready, exactly as it
 quotes them. The build, `npx expo run:ios --device DEVICE_UDID --no-bundler`,
 runs once and names no port: Expo CLI refuses `--port` with `--no-bundler`,

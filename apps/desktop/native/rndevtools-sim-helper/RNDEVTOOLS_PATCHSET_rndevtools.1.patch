@@ -1,8 +1,8 @@
 diff --git a/clone.go b/clone.go
-index 9c5bcea..6d025a0 100644
+index c44bd8b..1d015ce 100644
 --- a/clone.go
 +++ b/clone.go
-@@ -757,11 +757,17 @@ func verifyRunningCloneDoesNotOpenSource(ctx context.Context, paths cloneFilesys
+@@ -776,11 +776,17 @@ func verifyRunningCloneDoesNotOpenSource(ctx context.Context, paths cloneFilesys
  // auditRunningCloneOpenFilesOnce reports complete=false only when process churn
  // prevented a meaningful snapshot. The caller retries those transient cases.
  func auditRunningCloneOpenFilesOnce(ctx context.Context, paths cloneFilesystem) (complete bool, err error) {
@@ -23,7 +23,7 @@ index 9c5bcea..6d025a0 100644
  	if len(pids) == 0 {
  		return false, fmt.Errorf("could not identify any running processes for cloned simulator %s", paths.cloneUDID)
  	}
-@@ -805,29 +811,23 @@ func evaluateCloneLsofAudit(output string, commandErr error, paths cloneFilesyst
+@@ -824,29 +830,23 @@ func evaluateCloneLsofAudit(output string, commandErr error, paths cloneFilesyst
  	return false, fmt.Errorf("audit cloned simulator open files returned no process or path records")
  }
  
@@ -65,7 +65,7 @@ index 9c5bcea..6d025a0 100644
  	references, _ := parseCloneLsofOutput(output, paths)
  	return references
 diff --git a/disk_cleanup.go b/disk_cleanup.go
-index a88c812..a57af4e 100644
+index 03607e2..651dca8 100644
 --- a/disk_cleanup.go
 +++ b/disk_cleanup.go
 @@ -173,7 +173,7 @@ func diskCleanupPlanAt(udid, dataDirectory string) (DiskCleanupPlan, error) {

@@ -488,10 +488,9 @@ export function supabaseActionCopy(
 		}
 		case 'prepare':
 			return {
-				pending: 'Downloading services… one time, up to about 360 MB',
-				success: () =>
-					'Services downloaded. New stacks now start in about 5 s.',
-				cancelled: 'Download cancelled. Nothing else changed.',
+				pending: 'Downloading native services…',
+				success: () => 'Native services are ready.',
+				cancelled: 'Download cancelled. Cached files are kept.',
 				failure: 'Download failed',
 			};
 		case 'apply-migrations': {

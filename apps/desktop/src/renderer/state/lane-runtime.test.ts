@@ -35,6 +35,16 @@ describe('laneFocusRequest', () => {
 describe('resolveLaneFocus', () => {
 	const lanes = [{ id: OTHER }, { id: LANE }];
 
+	it('passes the exact device from Fleet into a new lane without selecting another lane', () => {
+		const startUdid = 'AAAAAAAA-0000-4000-8000-000000000001';
+		expect(
+			resolveLaneFocus(
+				laneFocusRequest({ view: 'lanes', startUdid }, 3),
+				lanes,
+				false
+			)
+		).toEqual({ kind: 'apply', view: 'lanes', startUdid });
+	});
 	it('selects a listed lane, not the first one', () => {
 		expect(resolveLaneFocus(laneFocusRequest(LANE, 1), lanes, false)).toEqual({
 			kind: 'apply',

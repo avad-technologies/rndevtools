@@ -70,7 +70,12 @@ test('query simulation exposes reset and explains unsupported modes', async () =
 	await expect(window.getByRole('button', { name: 'Reset' })).toBeVisible();
 
 	// Loading/Error modes are unsupported and their reason is visible.
-	await expect(window.getByText('Loading unavailable')).toBeVisible();
+	await expect(window.getByText(/Loading, Error unavailable/)).toBeVisible();
+	for (const name of ['Loading', 'Error']) {
+		await expect(
+			window.getByRole('button', { name, exact: true })
+		).toBeDisabled();
+	}
 	await expect(
 		window.getByText(/No presentation adapter is registered/).first()
 	).toBeVisible();

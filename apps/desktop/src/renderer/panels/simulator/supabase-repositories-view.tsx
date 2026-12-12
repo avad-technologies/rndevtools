@@ -187,12 +187,16 @@ function RepositoryRow({ row }: { row: SupabaseRepositoryRow }) {
 			</span>
 			<div className="supabase-row">
 				<div className="supabase-row-top">
-					<strong className="supabase-row-title">{row.title}</strong>
+					<strong title={row.title} className="supabase-row-title">
+						{row.title}
+					</strong>
 					<Badge className="supabase-row-holder" tone={row.readiness.tone}>
 						{row.readiness.label}
 					</Badge>
 				</div>
-				<span className="supabase-row-line">{row.line2}</span>
+				<span className="supabase-row-line" title={row.line2}>
+					{row.line2}
+				</span>
 			</div>
 		</>
 	);
@@ -314,7 +318,9 @@ function RepositoryDetail({
 					</Button>
 					{prepare.allowed ? (
 						<span className="supabase-action-note">
-							One time, up to about 360 MB; new stacks then start in about 5 s.
+							{repository.cli.version?.startsWith('3.')
+								? 'Downloads missing services and may update supabase/supabase.lock.'
+								: 'Cache native services for faster starts.'}
 						</span>
 					) : (
 						<DisabledReason id={prepareReasonId}>

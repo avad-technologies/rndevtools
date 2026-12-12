@@ -16,12 +16,14 @@ import {
 	attributeAgents,
 } from '../shared/agent-protocol';
 import {
+	DEVICE_HOLD_GRACE_MS,
 	type DeviceHold,
 	type DeviceHolder,
 	decideDeviceAccess,
 	type HolderLiveness,
 	type HolderLivenessInputs,
 	holderClockKey,
+	isSyntheticHolder,
 	resolveDeviceHolds,
 	resolveHolderLiveness,
 } from '../shared/device-hold';
@@ -167,6 +169,11 @@ export class AgentService {
 	readonly #pollIntervalMs: number;
 	readonly #listeners = new Set<AgentListener>();
 	readonly #touches = new Map<string, AgentTouch>();
+	/** Headless Claude Code processes can call us without a session file. */
+	readonly #recentClaude = new Map<
+		string,
+		AgentSession & { updatedAt: number }
+	>();
 	/**
 	 * Abandonment clocks by `holderClockKey`: when each holder that a lane, a
 	 * claim, or another resource names was first noticed missing. In memory
@@ -290,8 +297,9 @@ export class AgentService {
 
 	getState = (): AgentState => {
 		const now = this.#now();
+		const sessions = this.#activeSessions(now);
 		const byDevice = attributeAgents({
-			sessions: this.#sessions,
+			sessions,
 			claims: this.#store.claims(),
 			touches: [...this.#touches.values()],
 			lanes: this.#lanes(),
@@ -300,7 +308,7 @@ export class AgentService {
 		return agentStateSchema.parse({
 			revision: this.#revision,
 			updatedAt: this.#updatedAt,
-			sessions: this.#sessions,
+			sessions: sessions.slice(0, 200),
 			byDevice,
 			claims: this.#store.claims(),
 			holds: Object.fromEntries(this.holds()),
@@ -315,6 +323,44 @@ export class AgentService {
 			});
 		}
 		return this.#refreshPromise;
+	}
+
+	/**
+	 * A request from an exact Claude session is evidence even when the CLI
+	 * never registered a PID. Renew only that session's clock. Operator
+	 * claims, device touches and shared MCP names cannot renew it.
+	 */
+	noteSessionActivity(agent: DeviceHolder): void {
+		if (agent.kind !== 'claude' || isSyntheticHolder(agent)) return;
+		const key = agentSessionKey(agent);
+		if (this.#sessions.some((session) => agentSessionKey(session) === key))
+			return;
+		const now = this.#now();
+		if (this.#missingSince.has(key)) this.#missingSince.set(key, now);
+		if (this.#pausedClocks.has(key)) this.#pausedClocks.set(key, 0);
+		this.#recentClaude.delete(key);
+		this.#recentClaude.set(key, {
+			kind: agent.kind,
+			sessionId: agent.sessionId,
+			title: `claude ${agent.sessionId.slice(0, 8)}`,
+			status: 'recent',
+			updatedAt: now,
+		});
+		if (this.#recentClaude.size > MAX_TOUCHES) {
+			const oldest = this.#recentClaude.keys().next().value;
+			if (oldest) this.#recentClaude.delete(oldest);
+		}
+		this.#touch();
+	}
+
+	#activeSessions(now: number): AgentSession[] {
+		if (!this.#recentClaude.size) return this.#sessions;
+		const sessions = [...this.#sessions];
+		for (const session of this.#recentClaude.values()) {
+			if (now - session.updatedAt < DEVICE_HOLD_GRACE_MS)
+				sessions.push(session);
+		}
+		return sessions;
 	}
 
 	/**
@@ -418,6 +464,11 @@ export class AgentService {
 		}
 		try {
 			this.#sessions = result.sessions.slice(0, 200);
+			// A registered, live PID takes over. Its eventual exit must still
+			// start the normal grace period, even after a very recent call.
+			for (const session of this.#sessions) {
+				this.#recentClaude.delete(agentSessionKey(session));
+			}
 			this.#discovery = {
 				claude: result.claude,
 				codex: result.codex,
@@ -433,7 +484,10 @@ export class AgentService {
 		return this.getState();
 	}
 
-	#livenessInputs(now = this.#now()): HolderLivenessInputs {
+	#livenessInputs(
+		now = this.#now(),
+		sessions = this.#activeSessions(now)
+	): HolderLivenessInputs {
 		let clocks: ReadonlyMap<string, number> = this.#missingSince;
 		if (this.#pausedClocks.size > 0) {
 			// A paused clock reads as having run exactly as long as it had when it
@@ -445,7 +499,7 @@ export class AgentService {
 			clocks = effective;
 		}
 		return {
-			liveSessionKeys: new Set(this.#sessions.map(agentSessionKey)),
+			liveSessionKeys: new Set(sessions.map(agentSessionKey)),
 			liveSessions: this.#sessions,
 			missingSince: clocks,
 			now,
@@ -507,7 +561,9 @@ export class AgentService {
 	 */
 	#runHolderClocks(unseen: ReadonlySet<AgentKind>): void {
 		const now = this.#now();
-		const inputs = this.#livenessInputs(now);
+		// Only discovery clears clocks. Recent calls count as live while
+		// their clock runs, so silence costs one grace period, not two.
+		const inputs = this.#livenessInputs(now, this.#sessions);
 		const named = new Set<string>();
 		for (const { holder, directory } of this.#namedHolders()) {
 			const key = holderClockKey(holder, directory);
@@ -531,7 +587,12 @@ export class AgentService {
 				this.#missingSince.set(key, now - elapsed);
 				this.#pausedClocks.delete(key);
 			} else if (since === undefined) {
-				this.#missingSince.set(key, now);
+				// A lane or claim can be acquired between polls. Count from
+				// the owner's call even when this is the first poll to see it.
+				this.#missingSince.set(
+					key,
+					this.#recentClaude.get(key)?.updatedAt ?? now
+				);
 			}
 		}
 		for (const clocks of [this.#missingSince, this.#pausedClocks]) {
@@ -563,6 +624,10 @@ export class AgentService {
 
 	#pruneTouches(): void {
 		const now = this.#now();
+		for (const [key, session] of this.#recentClaude) {
+			if (now - session.updatedAt >= DEVICE_HOLD_GRACE_MS)
+				this.#recentClaude.delete(key);
+		}
 		for (const [key, touch] of this.#touches) {
 			if (now - touch.lastSeenAt > AGENT_TOUCH_TTL_MS)
 				this.#touches.delete(key);

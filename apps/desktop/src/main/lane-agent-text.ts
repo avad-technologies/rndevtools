@@ -45,13 +45,17 @@ export function shellWord(value: string): string {
  * environment.
  */
 export function laneUpCommand(
-	lane: Pick<Lane, 'worktreePath' | 'appPath' | 'environment'>
+	lane: Pick<Lane, 'worktreePath' | 'appPath' | 'environment' | 'backendPolicy'>
 ): string {
 	const environment =
 		lane.environment === 'development'
 			? ''
 			: ` --environment ${lane.environment}`;
-	return `rndevtools lane --operation up --worktree ${shellWord(laneAppDirectory(lane))}${environment}`;
+	const backend =
+		lane.backendPolicy && lane.backendPolicy !== 'auto'
+			? ` --backend ${lane.backendPolicy}`
+			: '';
+	return `rndevtools lane --operation up --worktree ${shellWord(laneAppDirectory(lane))}${environment}${backend}`;
 }
 
 /**

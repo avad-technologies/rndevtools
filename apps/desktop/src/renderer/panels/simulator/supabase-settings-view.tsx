@@ -239,7 +239,7 @@ export function supabasePolicyFormState(
 	};
 }
 
-/** `2 verified, 1 not` across tracked repositories that have a CLI. */
+/** `2 verified, 1 needs review` across tracked repositories that have a CLI. */
 export function supabaseCliReadiness(
 	state: Pick<SupabaseState, 'repositories'>
 ): Readonly<{
@@ -252,7 +252,7 @@ export function supabaseCliReadiness(
 	const verified = withCli.filter(
 		(repository) => repository.cli.gate === 'verified'
 	).length;
-	const not = withCli.length - verified;
+	const unverified = withCli.length - verified;
 	if (withCli.length === 0) {
 		return {
 			text: 'No tracked repository has a Supabase CLI yet.',
@@ -261,8 +261,10 @@ export function supabaseCliReadiness(
 	}
 	return {
 		text:
-			not === 0 ? `${verified} verified` : `${verified} verified, ${not} not`,
-		status: not === 0 ? 'ready' : 'needs-fix',
+			unverified === 0
+				? `${verified} verified`
+				: `${verified} verified · ${unverified} unverified`,
+		status: unverified === 0 ? 'ready' : 'needs-fix',
 	};
 }
 
@@ -774,17 +776,25 @@ function NumberField({
 	onChange: (value: string) => void;
 }) {
 	const errorId = useId();
-	const describedBy = [lockedProps['aria-describedby'], error ? errorId : '']
+	const hintId = useId();
+	const inputId = useId();
+	const describedBy = [
+		lockedProps['aria-describedby'],
+		hintId,
+		error ? errorId : '',
+	]
 		.filter(Boolean)
 		.join(' ');
 	return (
 		<div className="supabase-field">
-			<span className="supabase-field-label">{label}</span>
+			<label htmlFor={inputId} className="supabase-field-label">
+				{label}
+			</label>
 			<span className="supabase-field-input">
 				<Input
 					{...(describedBy ? { 'aria-describedby': describedBy } : {})}
 					aria-invalid={error ? true : undefined}
-					aria-label={label}
+					id={inputId}
 					disabled={disabled}
 					inputMode="numeric"
 					value={value}
@@ -795,7 +805,9 @@ function NumberField({
 					<span className="supabase-field-was">was {was}</span>
 				) : null}
 			</span>
-			<small className="supabase-field-help">{hint}</small>
+			<small id={hintId} className="supabase-field-help">
+				{hint}
+			</small>
 			{error ? (
 				<p className="sim-field-error" id={errorId}>
 					{error}
@@ -1178,7 +1190,7 @@ function SettingsFooter({
 		<div className="supabase-settings-footer">
 			<span className="supabase-settings-changes" id={statusId} role="status">
 				{changes === 0
-					? 'No unsaved changes. Change a value to apply.'
+					? 'No pending changes'
 					: `${changes} unsaved ${changes === 1 ? 'change' : 'changes'}`}
 			</span>
 			{applyReason && changes > 0 ? (

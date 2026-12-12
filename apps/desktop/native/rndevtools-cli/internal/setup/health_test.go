@@ -94,6 +94,31 @@ func TestAgentHealthFreshAndPostSetup(t *testing.T) {
 	}
 }
 
+func TestAgentHealthTreatsShellSteeringAsOptional(t *testing.T) {
+	options := healthFixture(t)
+	if _, err := Apply(Options{
+		Home: options.Home, Executable: options.Executable,
+		Agents: []Agent{AgentClaude, AgentCodex}, SkipLink: true, SkipHook: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := CheckAgents(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, client := range report.Clients {
+		if client.Configuration != "checked" || client.Connection != "configured" || client.Hooks != "not-verified" {
+			t.Fatalf("shell rules should be optional: %+v, %+v", client, report.Findings)
+		}
+	}
+	for client, rule := range map[string]string{"codex": "codex-rules", "claude": "hooks"} {
+		finding := healthFinding(t, options, client, rule)
+		if finding.Severity != "review" || !strings.Contains(finding.Title, "Optional") || finding.FixLabel == "" {
+			t.Fatalf("expected an optional shell control: %+v", finding)
+		}
+	}
+}
+
 func TestAgentHealthRepairsCodexRulesAndPreservesCustomFile(t *testing.T) {
 	options := healthFixture(t)
 	file := codexRulesPath(options.Home)
@@ -366,6 +391,9 @@ func TestAgentHealthScopeAndDisabledIntegrations(t *testing.T) {
 	_ = os.MkdirAll(options.Project, 0o700)
 	healthPut(t, filepath.Join(options.Home, ".claude.json"), `{"mcpServers":{"alias":{"command":"npx","args":["ios-simulator-mcp"]},"supabase":{"url":"https://example.com/mcp"}},"projects":{}}`)
 	f := healthFinding(t, options, "claude", "controller-"+healthHash([]byte("alias"))[:8])
+	if f.Severity != "info" || !strings.Contains(f.Detail, "exact UDID") {
+		t.Fatalf("An installed controller alone does not prove a conflict: %+v", f)
+	}
 	if f.Scope != "Selected project (Claude Code)" {
 		t.Fatal(f.Scope)
 	}

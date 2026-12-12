@@ -29,6 +29,7 @@ import {
 	Badge,
 	ConfirmAction,
 	Disclosure,
+	EmptyPanel,
 	InfoPopover,
 	KeyValue,
 	PanelHeader,
@@ -96,7 +97,9 @@ export function CapturesPanel() {
 		state.captures[0]?.id ?? ''
 	);
 	const accessRequestRef = useRef(0);
-	const [access, setAccess] = useState<CaptureAccessState>({ kind: 'idle' });
+	const [loadedAccess, setAccess] = useState<CaptureAccessState>({
+		kind: 'idle',
+	});
 	const [retention, setRetention] = useState<RetentionState>({ kind: 'idle' });
 	const retentionRequestRef = useRef(0);
 	const [retentionForm, setRetentionForm] = useState<CaptureRetentionForm>({
@@ -138,9 +141,15 @@ export function CapturesPanel() {
 		[state.captures]
 	);
 	const selectedCapture =
-		state.captures.find((capture) => capture.id === selectedCaptureId) ??
-		state.captures[0] ??
+		captures.find((capture) => capture.id === selectedCaptureId) ??
+		captures[0] ??
 		null;
+	// A filter can change the target between a render and the access effect.
+	const access: CaptureAccessState =
+		loadedAccess.kind !== 'idle' &&
+		loadedAccess.captureId === selectedCapture?.id
+			? loadedAccess
+			: { kind: 'idle' };
 	const recordingJob = runningRecordingJobForDevice(
 		state.jobs,
 		selectedDevice?.udid
@@ -310,6 +319,7 @@ export function CapturesPanel() {
 	useEffect(() => {
 		if (!compositionJob || isRenderingComposition) return;
 		if (compositionJob.status === 'complete' && compositionJob.captureId) {
+			setQuery('');
 			setSelectedCaptureId(compositionJob.captureId);
 			setCompositionFields((current) => ({ ...current, enabled: false }));
 			setOperationFeedback({
@@ -382,8 +392,8 @@ export function CapturesPanel() {
 				}
 				setOperationFeedback({
 					tone: 'info',
-					title: 'Capture operation complete',
-					message: messages.success,
+					title: messages.success,
+					message: '',
 				});
 				if (receipt.retention) {
 					const { policy } = receipt.retention;
@@ -416,12 +426,16 @@ export function CapturesPanel() {
 		<section className="panel-root">
 			<PanelHeader
 				actions={<SimulatorTargetSelect />}
-				description="Capture screenshots and recordings from booted targets, preview them through a private desktop protocol, and explicitly export or reveal local originals. No filesystem path crosses into the renderer."
+				description="Capture screenshots and recordings from a running Simulator. Originals stay on this Mac until you export them."
 				meta={`${state.captures.length} capture${state.captures.length === 1 ? '' : 's'}`}
 				title="Captures"
 			/>
 			<BridgeUnavailableNotice />
-			{operationFeedback ? (
+			{operationFeedback && !operationFeedback.message ? (
+				<div className="panel-info-note" role="status">
+					{operationFeedback.title}
+				</div>
+			) : operationFeedback ? (
 				<PanelNotice
 					title={operationFeedback.title}
 					tone={operationFeedback.tone}
@@ -493,139 +507,195 @@ export function CapturesPanel() {
 						<Film className="h-3.5 w-3.5" /> Record
 					</Button>
 				)}
-				<div className="sim-toolbar-separator" />
-				<SearchControl
-					ariaLabel="Search captures"
-					placeholder="Search captures"
-					value={query}
-					onChange={setQuery}
-				/>
-				<span className="sim-toolbar-meta">{captures.length} matching</span>
+				{captureInventoryCount > 0 || query ? (
+					<>
+						<div className="sim-toolbar-separator" />
+						<SearchControl
+							ariaLabel="Search captures"
+							placeholder="Search captures"
+							value={query}
+							onChange={setQuery}
+						/>
+						<span className="sim-toolbar-meta">{captures.length} matching</span>
+					</>
+				) : null}
 			</Toolbar>
-			<div className="sim-captures-layout">
-				<section className="sim-list-pane">
-					<DenseVirtualList
-						ariaLabel="Capture gallery"
-						emptyDescription="Boot a target and take a screenshot or start a recording."
-						emptyTitle="No captures yet"
-						items={captures}
-						getId={(capture) => capture.id}
-						rowHeight={62}
-						selectedId={selectedCapture?.id}
-						textValue={(capture) =>
-							`${captureDisplayName(capture)} ${capture.status}`
-						}
-						onSelect={(capture) => setSelectedCaptureId(capture.id)}
-						renderItem={(capture) => <CaptureRow capture={capture} />}
-					/>
-				</section>
-				<section className="sim-capture-preview panel-scroll">
-					<CapturePreview
-						access={access}
-						capture={selectedCapture}
-						compositionFields={compositionFields}
-						isBridgeAvailable={isBridgeAvailable}
-						key={
-							access.kind === 'available'
-								? access.url
-								: `${selectedCapture?.id ?? 'none'}-${access.kind}`
-						}
-						onRetry={() =>
-							selectedCapture
-								? void loadCaptureAccess(selectedCapture.id)
-								: undefined
-						}
-						{...(secondaryAccess.kind === 'available'
-							? { secondaryUrl: secondaryAccess.url }
-							: {})}
-					/>
-				</section>
-				<aside className="sim-capture-inspector panel-scroll">
-					<header>
-						<h2>Selected capture</h2>
-					</header>
-					<div className="sim-inspector-actions sim-capture-primary-actions">
-						<Button
-							isDisabled={!canReadSelectedCapture}
-							size="sm"
-							variant="primary"
-							onPress={() =>
-								selectedCapture
-									? void executeOperation(
-											{
-												kind: 'capture.export',
-												captureId: selectedCapture.id,
-											},
-											{
-												pending: 'Waiting for an export destination…',
-												success: 'The original capture was exported.',
-											}
-										)
-									: undefined
+			<div
+				className={
+					selectedCapture
+						? 'sim-captures-layout'
+						: 'flex min-h-0 flex-1 flex-col overflow-auto'
+				}
+			>
+				{selectedCapture ? (
+					<>
+						<section className="sim-list-pane">
+							<DenseVirtualList
+								ariaLabel="Capture gallery"
+								emptyDescription="Boot a target and take a screenshot or start a recording."
+								emptyTitle="No matching captures"
+								items={captures}
+								getId={(capture) => capture.id}
+								rowHeight={62}
+								selectedId={selectedCapture?.id}
+								textValue={(capture) =>
+									`${captureDisplayName(capture)} ${capture.status}`
+								}
+								onSelect={(capture) => setSelectedCaptureId(capture.id)}
+								renderItem={(capture) => <CaptureRow capture={capture} />}
+							/>
+						</section>
+						<section className="sim-capture-preview panel-scroll">
+							<CapturePreview
+								access={access}
+								capture={selectedCapture}
+								compositionFields={compositionFields}
+								isBridgeAvailable={isBridgeAvailable}
+								key={
+									access.kind === 'available'
+										? access.url
+										: `${selectedCapture?.id ?? 'none'}-${access.kind}`
+								}
+								onRetry={() =>
+									selectedCapture
+										? void loadCaptureAccess(selectedCapture.id)
+										: undefined
+								}
+								{...(secondaryAccess.kind === 'available'
+									? { secondaryUrl: secondaryAccess.url }
+									: {})}
+							/>
+						</section>
+					</>
+				) : (
+					<div className="flex flex-1 items-center">
+						<EmptyPanel
+							icon={<Camera />}
+							title={
+								captureInventoryCount
+									? 'No matching captures'
+									: recordingJob
+										? 'Recording in progress'
+										: 'No captures yet'
 							}
-						>
-							<Download className="h-3.5 w-3.5" />
-							{pendingOperation === 'capture.export' ? 'Exporting…' : 'Export'}
-						</Button>
-						<Button
-							isDisabled={!canReadSelectedCapture}
-							size="sm"
-							variant="secondary"
-							onPress={() =>
-								selectedCapture
-									? void executeOperation(
-											{
-												kind: 'capture.reveal',
-												captureId: selectedCapture.id,
-											},
-											{
-												pending: 'Revealing the capture in Finder…',
-												success: 'The capture was revealed in Finder.',
-											}
-										)
-									: undefined
+							description={
+								captureInventoryCount
+									? 'Try another name or clear your search to see the whole gallery.'
+									: recordingJob
+										? 'Stop the recording to review it here.'
+										: canCapture
+											? 'Take a screenshot or record a video using the controls above. Captures stay on this Mac until you export them.'
+											: 'Choose a running Simulator to take a screenshot or record a video.'
 							}
-						>
-							<FolderOpen className="h-3.5 w-3.5" /> Show file
-						</Button>
-						<ConfirmAction
-							confirmLabel="Delete capture"
-							description={`Permanently delete ${selectedCapture?.name ?? 'this capture'} from the desktop capture store. This cannot be undone.`}
-							isDisabled={!selectedCapture || pendingOperation !== null}
-							title="Delete local capture?"
-							triggerIcon={<Trash2 className="h-3.5 w-3.5" />}
-							triggerLabel="Delete"
-							triggerVariant="ghost"
-							tone="danger"
-							onConfirm={() =>
-								selectedCapture
-									? void executeOperation(
-											{
-												kind: 'capture.delete',
-												captureId: selectedCapture.id,
-											},
-											{
-												pending: 'Deleting the local capture…',
-												success: 'The local capture was deleted.',
-											}
-										)
-									: undefined
+							action={
+								captureInventoryCount ? (
+									<Button
+										variant="secondary"
+										size="sm"
+										onPress={() => setQuery('')}
+									>
+										Clear search
+									</Button>
+								) : undefined
 							}
 						/>
 					</div>
+				)}
+				<aside
+					className={
+						selectedCapture ? 'sim-capture-inspector panel-scroll' : 'px-5 pb-2'
+					}
+				>
+					{selectedCapture ? (
+						<>
+							<header>
+								<h2>Selected capture</h2>
+							</header>
+							<div className="sim-inspector-actions sim-capture-primary-actions">
+								<Button
+									isDisabled={!canReadSelectedCapture}
+									size="sm"
+									variant="primary"
+									onPress={() =>
+										selectedCapture
+											? void executeOperation(
+													{
+														kind: 'capture.export',
+														captureId: selectedCapture.id,
+													},
+													{
+														pending: 'Waiting for an export destination…',
+														success: 'The original capture was exported.',
+													}
+												)
+											: undefined
+									}
+								>
+									<Download className="h-3.5 w-3.5" />
+									{pendingOperation === 'capture.export'
+										? 'Exporting…'
+										: 'Export'}
+								</Button>
+								<Button
+									isDisabled={!canReadSelectedCapture}
+									size="sm"
+									variant="secondary"
+									onPress={() =>
+										selectedCapture
+											? void executeOperation(
+													{
+														kind: 'capture.reveal',
+														captureId: selectedCapture.id,
+													},
+													{
+														pending: 'Revealing the capture in Finder…',
+														success: 'The capture was revealed in Finder.',
+													}
+												)
+											: undefined
+									}
+								>
+									<FolderOpen className="h-3.5 w-3.5" /> Show file
+								</Button>
+								<ConfirmAction
+									confirmLabel="Delete capture"
+									description={`Permanently delete ${selectedCapture?.name ?? 'this capture'} from the desktop capture store. This cannot be undone.`}
+									isDisabled={!selectedCapture || pendingOperation !== null}
+									title="Delete local capture?"
+									triggerIcon={<Trash2 className="h-3.5 w-3.5" />}
+									triggerLabel="Delete"
+									triggerVariant="ghost"
+									tone="danger"
+									onConfirm={() =>
+										selectedCapture
+											? void executeOperation(
+													{
+														kind: 'capture.delete',
+														captureId: selectedCapture.id,
+													},
+													{
+														pending: 'Deleting the local capture…',
+														success: 'The local capture was deleted.',
+													}
+												)
+											: undefined
+									}
+								/>
+							</div>
 
-					{selectedCapture?.kind === 'screenshot' ? (
-						<CaptureCompositionEditor
-							fields={compositionFields}
-							isRendering={isRenderingComposition}
-							nativeAvailable={state.native.imageComposition === true}
-							primaryCapture={selectedCapture}
-							screenshots={screenshotCaptures}
-							onChange={setCompositionFields}
-							onRender={() => void renderComposition()}
-						/>
+							{selectedCapture?.kind === 'screenshot' ? (
+								<CaptureCompositionEditor
+									fields={compositionFields}
+									isRendering={isRenderingComposition}
+									nativeAvailable={state.native.imageComposition === true}
+									primaryCapture={selectedCapture}
+									screenshots={screenshotCaptures}
+									onChange={setCompositionFields}
+									onRender={() => void renderComposition()}
+								/>
+							) : null}
+						</>
 					) : null}
-
 					<Disclosure title="Storage & cleanup">
 						<CaptureRetentionControls
 							fields={retentionFields}
@@ -697,7 +767,7 @@ function CapturePreview({
 	onRetry,
 	secondaryUrl,
 }: {
-	capture: SimulatorCapture | null;
+	capture: SimulatorCapture;
 	access: CaptureAccessState;
 	compositionFields: CaptureCompositionFields;
 	isBridgeAvailable: boolean;
@@ -710,15 +780,6 @@ function CapturePreview({
 	const isDesignPreview = Boolean(
 		compositionFields.enabled && capture?.kind === 'screenshot'
 	);
-	if (!capture) {
-		return (
-			<div className="sim-empty-preview">
-				<Camera className="h-5 w-5" />
-				<strong>Select a capture</strong>
-				<span>Captured media stays local until you explicitly export it.</span>
-			</div>
-		);
-	}
 
 	return (
 		<div className="sim-preview-stage">
