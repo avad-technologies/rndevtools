@@ -1,9 +1,12 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { createSupabaseDemoState } from '../../../shared/supabase-demo-data';
 import {
 	capabilityGuidance,
 	capabilityOnboardingAction,
 	capabilityReadiness,
+	IdleSimulatorShutdownSurface,
 	localSupabaseReadiness,
 	persistentCaptureProviderStatus,
 } from './settings-panel';
@@ -146,5 +149,22 @@ describe('global Local Supabase row', () => {
 				true
 			)
 		).toMatchObject({ status: 'check', label: 'Off' });
+	});
+});
+
+describe('Idle simulator shutdown Settings surface', () => {
+	it('renders the auto-shutdown controls with the 30-minute default and presets', () => {
+		const html = renderToStaticMarkup(
+			createElement(IdleSimulatorShutdownSurface)
+		);
+		expect(html).toContain('Idle simulator shutdown');
+		expect(html).toContain('On · 30 min');
+		expect(html).toContain('Auto-shutdown inactive simulators');
+		expect(html).toContain('Inactivity timeout');
+		expect(html).toContain('15m');
+		expect(html).toContain('30m');
+		expect(html).toContain('60m');
+		expect(html).toContain('120m');
+		expect(html).toContain('Custom inactivity timeout in minutes');
 	});
 });

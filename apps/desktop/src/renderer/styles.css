@@ -9322,3 +9322,26 @@ button.supabase-prune-row:hover {
 .failure-agent label { display: grid; grid-template-columns: 42px minmax(0, 1fr); }
 .failure-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 @media (max-width: 900px) { .failure-layout { grid-template-columns: minmax(0, 1fr); } .failure-list { max-height: 260px; } .failure-detail { border-top: 1px solid var(--border); border-left: 0; } }
+
+.sim-idle-timeout-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 8px;
+}
+
+.sim-idle-custom-minutes {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.sim-idle-minutes-input {
+	width: 72px;
+}
+
+.sim-idle-minutes-unit {
+	font-size: var(--font-size-caption);
+	color: var(--text-4);
+}

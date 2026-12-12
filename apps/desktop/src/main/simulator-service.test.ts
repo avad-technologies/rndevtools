@@ -1680,4 +1680,65 @@ describe('simulator service', () => {
 			service.getState().jobs.every((job) => job.status === 'cancelled')
 		).toBe(true);
 	});
+
+	it('uses custom main-owned jobMessages for automated shutdown jobs and aborts cleanly on ownership guard', async () => {
+		const provider = new FakeProvider();
+		const { service } = await createService(provider);
+
+		const aborted = service.runAction(
+			parsedAction({
+				actionId: 'auto-shutdown-cancelled',
+				kind: 'device.shutdown',
+				udid: UDID,
+			}),
+			{
+				assertLifecycleOwnership: () => {
+					throw new SimulatorCommandError(
+						'Automatic idle shutdown cancelled because the Simulator became active.',
+						{ kind: 'aborted' }
+					);
+				},
+				jobMessages: {
+					queued: 'Queued automatic shutdown…',
+					running: 'Shutting down automatically…',
+					complete: 'Shut down automatically after 30 min of inactivity.',
+					cancelled: 'Automatic idle shutdown cancelled.',
+				},
+			}
+		);
+		expect(aborted.accepted).toBe(true);
+		const cancelledJob = await waitForJob(
+			service,
+			aborted.jobId as string,
+			'cancelled'
+		);
+		expect(cancelledJob.message).toBe(
+			'Automatic idle shutdown cancelled because the Simulator became active.'
+		);
+		expect(provider.deviceState).toBe('booted');
+
+		const completed = service.runAction(
+			parsedAction({
+				actionId: 'auto-shutdown-complete',
+				kind: 'device.shutdown',
+				udid: UDID,
+			}),
+			{
+				jobMessages: {
+					complete: 'Shut down automatically after 30 min of inactivity.',
+				},
+			}
+		);
+		expect(completed.accepted).toBe(true);
+		const doneJob = await waitForJob(
+			service,
+			completed.jobId as string,
+			'complete'
+		);
+		expect(doneJob.message).toBe(
+			'Shut down automatically after 30 min of inactivity.'
+		);
+		expect(provider.deviceState).toBe('shutdown');
+		await service.stop();
+	});
 });

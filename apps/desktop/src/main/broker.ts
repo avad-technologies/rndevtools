@@ -441,6 +441,16 @@ export class DesktopBroker {
 		return this.#actionRouter.dispatch(action);
 	}
 
+	/** Records an internal desktop diagnostic event for the Diagnostics panel. */
+	recordDiagnostic(
+		level: DiagnosticEntry['level'],
+		scope: string,
+		message: string
+	): void {
+		this.#record(level, scope, message);
+		this.#scheduleEmit();
+	}
+
 	async #listen(port: number): Promise<void> {
 		const webSocketServer = new WebSocketServer({
 			noServer: true,

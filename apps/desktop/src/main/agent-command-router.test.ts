@@ -6259,4 +6259,97 @@ describe('agent command router', () => {
 			});
 		});
 	});
+
+	it('reports device-targeted CLI activity except shutdown and lane down', async () => {
+		const { dependencies, setSimulator } = fixture();
+		const activity: string[] = [];
+		const owner = { kind: 'claude' as const, sessionId: 'activity-owner' };
+		const hold: DeviceHold = {
+			simulatorUdid: UDID,
+			via: 'claim',
+			holder: owner,
+			holderLive: true,
+		};
+		const handler = createAgentCommandRouter({
+			...dependencies,
+			simulator: {
+				...dependencies.simulator,
+				runAction: (action) => {
+					const jobId = `job-${action.actionId}`;
+					setSimulator(
+						simulatorStateSchema.parse({
+							...simulatorState(),
+							jobs: [
+								{
+									id: jobId,
+									actionId: action.actionId,
+									kind: action.kind,
+									deviceUdid: UDID,
+									status: 'complete',
+									progressSequence: 1,
+									phase: 'complete',
+									createdAt: now,
+									startedAt: now,
+									finishedAt: now + 1,
+									message: 'Done.',
+								},
+							],
+						})
+					);
+					return { actionId: action.actionId, accepted: true, jobId };
+				},
+			},
+			agents: {
+				getState: () => ({
+					revision: 1,
+					updatedAt: now,
+					sessions: [],
+					byDevice: {},
+					claims: [],
+					holds: { [UDID]: hold },
+					discovery: { claude: 'ok', codex: 'ok' },
+				}),
+				refresh: async () => ({
+					revision: 1,
+					updatedAt: now,
+					sessions: [],
+					byDevice: {},
+					claims: [],
+					holds: { [UDID]: hold },
+					discovery: { claude: 'ok', codex: 'ok' },
+				}),
+				runOperation: async () => ({
+					revision: 1,
+					updatedAt: now,
+					sessions: [],
+					byDevice: {},
+					claims: [],
+					holds: { [UDID]: hold },
+					discovery: { claude: 'ok', codex: 'ok' },
+				}),
+				touch: () => undefined,
+				access: (udid, requester) =>
+					decideDeviceAccess(
+						udid.toUpperCase() === UDID ? hold : undefined,
+						requester,
+						now
+					),
+			},
+			onSimulatorActivity: (udid) => activity.push(udid),
+		});
+
+		await handler(
+			{ kind: 'screen', target: { udid: UDID } },
+			{ requestId: 'activity-1', signal: new AbortController().signal }
+		);
+		await handler(
+			{ kind: 'simulator', operation: 'shutdown', udid: UDID },
+			{
+				requestId: 'activity-2',
+				signal: new AbortController().signal,
+				agent: owner,
+			}
+		);
+		expect(activity).toEqual([UDID]);
+	});
 });

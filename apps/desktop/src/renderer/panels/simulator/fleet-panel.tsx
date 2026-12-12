@@ -52,6 +52,10 @@ import {
 	StatusPill,
 	Toolbar,
 } from '@/components/ui';
+import {
+	idleShutdownDeviceSummary,
+	useIdleSimulatorShutdown,
+} from '@/lib/idle-simulator-shutdown';
 import { useOnboarding } from '@/lib/onboarding';
 import {
 	defaultDiskCleanupCategoryIds,
@@ -206,6 +210,7 @@ export function FleetPanel() {
 	const slimming = useSlimmingRuntime();
 	const lanes = useLaneRuntime();
 	const agents = useAgentRuntime();
+	const idleShutdown = useIdleSimulatorShutdown();
 	const { state: supabase } = useSupabaseState();
 	const { openInSupabase } = useSupabaseNavigation();
 	const backendsShown = supabaseChipsVisible(supabase);
@@ -693,6 +698,12 @@ export function FleetPanel() {
 								}
 								apps={state.appsByDevice[selectedDevice.udid] ?? []}
 								disk={state.diskByDevice[selectedDevice.udid]}
+								idleShutdownSummary={idleShutdownDeviceSummary(
+									idleShutdown.state.settings,
+									idleShutdown.state.byDevice[selectedDevice.udid],
+									selectedDevice.state === 'booted',
+									Math.max(idleShutdown.state.updatedAt, state.updatedAt)
+								)}
 								metrics={state.metrics.byDevice[selectedDevice.udid]}
 								onRunAction={(action, successMessage) =>
 									void runAction(action, { successMessage })
@@ -1119,6 +1130,7 @@ function TargetDetail({
 	deviceTypeName,
 	apps,
 	disk,
+	idleShutdownSummary,
 	metrics,
 	connectedSessions,
 	isBridgeAvailable,
@@ -1139,6 +1151,7 @@ function TargetDetail({
 	deviceTypeName: string | undefined;
 	apps: SimulatorApp[];
 	disk: SimulatorDiskInventory | undefined;
+	idleShutdownSummary: string;
 	metrics: SimulatorDeviceMetrics | undefined;
 	connectedSessions: DeviceSession[];
 	isBridgeAvailable: boolean;
@@ -1461,6 +1474,7 @@ function TargetDetail({
 										: 'Simulator is shut down'
 							}
 						/>
+						<KeyValue label="Idle auto-shutdown" value={idleShutdownSummary} />
 						<KeyValue
 							label="Resource sample"
 							value={

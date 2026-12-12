@@ -274,6 +274,8 @@ export type AgentCommandRouterDependencies = {
 	simulatorInput?: SimulatorInputPort;
 	/** Absent in tests that skip it, and in builds without local Supabase. */
 	supabase?: AgentSupabasePort;
+	/** Called whenever a device-targeted CLI/MCP command succeeds (excluding shutdown/down). */
+	onSimulatorActivity?: (udid: string) => void;
 };
 
 function unavailable(message: string, recovery?: string): never {
@@ -1838,13 +1840,19 @@ export function createAgentCommandRouter(
 			dependencies.agents?.noteSessionActivity?.(context.agent);
 		}
 		const result = await route(command, context);
+		const touched = touchedSimulators(command, dependencies.broker, result);
 		if (context.agent && dependencies.agents) {
-			for (const udid of touchedSimulators(
-				command,
-				dependencies.broker,
-				result
-			)) {
+			for (const udid of touched) {
 				dependencies.agents.touch(context.agent, udid);
+			}
+		}
+		if (
+			dependencies.onSimulatorActivity &&
+			!(command.kind === 'simulator' && command.operation === 'shutdown') &&
+			!(command.kind === 'lane' && command.operation === 'down')
+		) {
+			for (const udid of touched) {
+				dependencies.onSimulatorActivity(udid);
 			}
 		}
 		return result;
