@@ -6,6 +6,7 @@ import {
 	ChevronDown,
 	Cpu,
 	DatabaseZap,
+	MonitorSmartphone,
 	Moon,
 	PanelLeftClose,
 	PanelLeftOpen,
@@ -172,6 +173,11 @@ const FleetPanel = lazy(() =>
 		default: module.FleetPanel,
 	}))
 );
+const AndroidPanel = lazy(() =>
+	import('@/panels/simulator/android-panel').then((module) => ({
+		default: module.AndroidPanel,
+	}))
+);
 const AppActionsPanel = lazy(() =>
 	import('@/panels/simulator/app-actions-panel').then((module) => ({
 		default: module.AppActionsPanel,
@@ -235,6 +241,7 @@ const SIMULATOR_PANELS: Record<
 	LazyExoticComponent<ComponentType>
 > = {
 	fleet: FleetPanel,
+	android: AndroidPanel,
 	actions: AppActionsPanel,
 	slimming: SlimmingPanel,
 	captures: CapturesPanel,
@@ -254,11 +261,14 @@ const CONNECTED_TOOL_LABELS = new Map(
 		.map((tool) => [tool.id, tool.label])
 );
 const SIMULATOR_SHORTCUT_RANGE = formatShortcutRange(
-	simulatorTools.map((tool) => tool.shortcut)
+	simulatorTools
+		.map((tool) => tool.shortcut)
+		.filter((key) => typeof key === 'number')
 );
 const SIMULATOR_TOOL_SECTIONS = simulatorToolSections();
 /** Tools that work without Xcode, so the setup banner stays off them. */
 const TOOLS_WITHOUT_SETUP_BANNER: ReadonlySet<SimulatorToolId> = new Set([
+	'android',
 	'settings',
 	'supabase',
 ]);
@@ -384,8 +394,10 @@ export function App() {
 				});
 				return;
 			}
-			if (route.workspace !== 'simulator' || event.shiftKey) return;
-			const shortcut = Number(event.key);
+			if (route.workspace !== 'simulator') return;
+			const shortcut = event.shiftKey
+				? event.key.toUpperCase()
+				: Number(event.key);
 			const tool = simulatorTools.find(
 				(candidate) => candidate.shortcut === shortcut
 			);
@@ -433,6 +445,9 @@ export function App() {
 	return (
 		<div className="desktop-provider" data-workspace={route.workspace}>
 			<Titlebar
+				android={
+					route.workspace === 'simulator' && route.simulatorTool === 'android'
+				}
 				connectedTool={route.connectedTool}
 				sidebarOpen={sidebarOpen}
 				workspace={route.workspace}
@@ -480,6 +495,7 @@ export function App() {
 }
 
 function Titlebar({
+	android,
 	workspace,
 	connectedTool,
 	sidebarOpen,
@@ -488,6 +504,7 @@ function Titlebar({
 	setSidebarOpen,
 }: {
 	workspace: WorkspaceId;
+	android: boolean;
 	connectedTool: ToolId;
 	sidebarOpen: boolean;
 	setWorkspace: (workspace: WorkspaceId) => void;
@@ -504,6 +521,11 @@ function Titlebar({
 	const connected =
 		desktop.state?.devices.filter((device) => device.status === 'online')
 			.length ?? 0;
+	const androidConnections =
+		desktop.state?.devices.filter(
+			(device) =>
+				device.status === 'online' && device.info.platform === 'android'
+		).length ?? 0;
 	const booted = simulator.state.devices.filter(
 		(device) => device.state === 'booted'
 	).length;
@@ -561,7 +583,15 @@ function Titlebar({
 					/>
 				</div>
 				<div className="titlebar-trail">
-					{workspace === 'simulator' ? (
+					{android ? (
+						<span className="titlebar-readout">
+							{androidConnections ? (
+								<span className="connection-dot is-online" aria-hidden="true" />
+							) : null}
+							<strong>{androidConnections}</strong> Android{' '}
+							{androidConnections === 1 ? 'app' : 'apps'} connected
+						</span>
+					) : workspace === 'simulator' ? (
 						<div className="titlebar-readouts">
 							<span className="titlebar-readout">
 								{booted > 0 ? (
@@ -636,7 +666,7 @@ function Titlebar({
 						</div>
 					)}
 					<div className="titlebar-controls no-drag">
-						{workspace === 'simulator' ? (
+						{android ? null : workspace === 'simulator' ? (
 							<NativeSelect
 								className="device-select"
 								fullWidth={false}
@@ -797,27 +827,39 @@ function SimulatorSidebar({
 			className="desktop-sidebar simulator-sidebar"
 			aria-label="Simulator workspace"
 		>
-			<header className="device-summary">
-				<div
-					className={`device-icon ${selectedDevice?.state === 'booted' ? 'is-live' : ''}`}
-				>
-					<Smartphone className="h-4 w-4" />
-				</div>
-				<div className="min-w-0 flex-1">
-					<p className="device-name" title={selectedDevice?.name}>
-						{selectedDevice?.name ?? 'Simulator workspace'}
-					</p>
-					<p className="device-meta">
-						{selectedDevice
-							? `${sentenceCase(selectedDevice.state)} · ${selectedDevice.udid.slice(0, 8)}`
-							: 'No mobile connection required'}
-					</p>
-				</div>
-				<output
-					aria-label={`Simulator capability ${state.capability.status}`}
-					className={`device-status ${state.capability.status === 'available' ? 'is-online' : 'is-empty'}`}
-				/>
-			</header>
+			{activeTool === 'android' ? (
+				<header className="device-summary">
+					<div className="device-icon">
+						<MonitorSmartphone className="h-4 w-4" />
+					</div>
+					<div className="min-w-0 flex-1">
+						<p className="device-name">Android Emulator</p>
+						<p className="device-meta">Local virtual devices</p>
+					</div>
+				</header>
+			) : (
+				<header className="device-summary">
+					<div
+						className={`device-icon ${selectedDevice?.state === 'booted' ? 'is-live' : ''}`}
+					>
+						<Smartphone className="h-4 w-4" />
+					</div>
+					<div className="min-w-0 flex-1">
+						<p className="device-name" title={selectedDevice?.name}>
+							{selectedDevice?.name ?? 'Simulator workspace'}
+						</p>
+						<p className="device-meta">
+							{selectedDevice
+								? `${sentenceCase(selectedDevice.state)} · ${selectedDevice.udid.slice(0, 8)}`
+								: 'No mobile connection required'}
+						</p>
+					</div>
+					<output
+						aria-label={`Simulator capability ${state.capability.status}`}
+						className={`device-status ${state.capability.status === 'available' ? 'is-online' : 'is-empty'}`}
+					/>
+				</header>
+			)}
 			<nav
 				ref={navigation}
 				className="desktop-sidebar-content"
@@ -866,7 +908,11 @@ function SimulatorSidebar({
 											</span>
 										) : null}
 										<kbd className="tool-shortcut">
-											{navigationModifier}
+											{typeof tool.shortcut === 'string'
+												? bootstrap?.platform === 'darwin'
+													? '⇧⌘'
+													: 'Ctrl+Shift+'
+												: navigationModifier}
 											{tool.shortcut}
 										</kbd>
 									</Button>
@@ -877,27 +923,29 @@ function SimulatorSidebar({
 				))}
 			</nav>
 			<footer className="desktop-sidebar-footer">
-				<GetStartedCard />
+				{activeTool !== 'android' ? <GetStartedCard /> : null}
 				<UpdateButton />
-				<button
-					aria-label={`Simulator capability ${state.capability.status}${state.capability.xcodeVersion ? ` · Xcode ${state.capability.xcodeVersion}` : ''} · open Settings`}
-					className="broker-summary simulator-capability-summary"
-					type="button"
-					onClick={() => setActiveTool('settings')}
-				>
-					<Cpu className="h-3.5 w-3.5" />
-					<div className="min-w-0 flex-1 text-left">
-						<p>{CAPABILITY_STATUS_LABELS[state.capability.status]}</p>
-						<code>
-							{state.capability.xcodeVersion
-								? `Xcode ${state.capability.xcodeVersion}`
-								: 'Check setup'}
-						</code>
-					</div>
-					<span
-						className={`connection-dot ${state.capability.status === 'available' ? 'is-online' : ''}`}
-					/>
-				</button>
+				{activeTool !== 'android' ? (
+					<button
+						aria-label={`Simulator capability ${state.capability.status}${state.capability.xcodeVersion ? ` · Xcode ${state.capability.xcodeVersion}` : ''} · open Settings`}
+						className="broker-summary simulator-capability-summary"
+						type="button"
+						onClick={() => setActiveTool('settings')}
+					>
+						<Cpu className="h-3.5 w-3.5" />
+						<div className="min-w-0 flex-1 text-left">
+							<p>{CAPABILITY_STATUS_LABELS[state.capability.status]}</p>
+							<code>
+								{state.capability.xcodeVersion
+									? `Xcode ${state.capability.xcodeVersion}`
+									: 'Check setup'}
+							</code>
+						</div>
+						<span
+							className={`connection-dot ${state.capability.status === 'available' ? 'is-online' : ''}`}
+						/>
+					</button>
+				) : null}
 				<p className="shortcut-hint">
 					{navigationModifier}
 					{SIMULATOR_SHORTCUT_RANGE} switch tools ·{' '}

@@ -165,7 +165,7 @@ func probeAgentMCP(executable string) (map[string]any, error) {
 		name, _ := m["name"].(string)
 		names[name] = true
 	}
-	for _, required := range []string{"doctor", "lane", "supabase", "input", "native"} {
+	for _, required := range []string{"doctor", "lane", "supabase", "input", "native", "android"} {
 		if !names[required] {
 			return nil, errors.New("The MCP catalog is missing a required RN Devtools tool.")
 		}

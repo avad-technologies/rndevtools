@@ -47,8 +47,8 @@ test('every panel opens its own view without an error boundary', async () => {
 test('the harness lists every tool the sidebars offer', async () => {
 	// A tool missing from the harness lists is never opened by the pass above.
 	await harness.openPanel('simulator/fleet');
-	// Nine Simulator tools: Supabase on ⌘8 and Settings on ⌘9 included.
-	expect(simulatorToolIds).toHaveLength(9);
+	// Android joins the nine tools with assigned number shortcuts.
+	expect(simulatorToolIds).toHaveLength(10);
 	await expect(
 		harness.window.locator('.simulator-sidebar .tool-nav-item')
 	).toHaveCount(simulatorToolIds.length);

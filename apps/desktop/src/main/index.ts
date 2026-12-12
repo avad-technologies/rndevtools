@@ -16,6 +16,12 @@ import {
 	shell,
 } from 'electron';
 import { agentOperationSchema } from '../shared/agent-protocol';
+import {
+	androidApkTargetSchema,
+	androidOperationSchema,
+	androidResultSchema,
+	androidStateSchema,
+} from '../shared/android-protocol';
 import { IPC_CHANNELS } from '../shared/ipc';
 import {
 	DEFAULT_BROKER_HOST,
@@ -68,6 +74,7 @@ import { runAgentCliSetup } from './agent-cli-setup';
 import { createAgentCommandRouter } from './agent-command-router';
 import { AgentService } from './agent-service';
 import { AgentSetupCheckService } from './agent-setup-check';
+import { AndroidService } from './android-service';
 import {
 	createAppearanceIpcHandlers,
 	windowChromeColors,
@@ -103,6 +110,7 @@ import {
 	PACKAGED_RENDERER_SCHEME,
 	PACKAGED_RENDERER_URL,
 	packagedRendererAssetPath,
+	safeErrorText,
 	trustedDevelopmentRendererUrl,
 	trustedLoopbackHttpUrl,
 	urlsMatchWithoutHash,
@@ -732,6 +740,7 @@ function registerIpc(
 	recipes: RecipeService,
 	buildInsights: BuildInsightsService,
 	lanes: LaneService,
+	android: AndroidService | undefined,
 	nativeHost: NativeHostClient,
 	certificates: StagedCertificateStore,
 	nativeResourceDirectory: string,
@@ -777,6 +786,97 @@ function registerIpc(
 	// Isolated fixture homes are allowed only in unpackaged demo tests.
 	const agentFixtures =
 		!app.isPackaged && process.env.RNDEVTOOLS_DEMO === 'true';
+	const androidState = async () =>
+		androidStateSchema.parse(
+			android ? await android.state() : { devices: [], lanes: [], projects: [] }
+		);
+	const confirmAndroid =
+		(event: IpcMainInvokeEvent) => async (message: string) => {
+			const result = await showMessageBox(ownerWindow(event), {
+				type: 'warning',
+				message,
+				buttons: ['Cancel', 'Continue'],
+				defaultId: 0,
+				cancelId: 0,
+			});
+			assertTrustedRenderer(event);
+			return result.response === 1;
+		};
+	ipcMain.handle(IPC_CHANNELS.androidState, (event) => {
+		assertTrustedRenderer(event);
+		return androidState();
+	});
+	ipcMain.handle(
+		IPC_CHANNELS.androidOperation,
+		async (event, input: unknown) => {
+			assertTrustedRenderer(event);
+			if (!android)
+				return {
+					state: await androidState(),
+					error: 'Android is unavailable in demo mode.',
+				};
+			const operation = androidOperationSchema.safeParse(input);
+			if (!operation.success)
+				return {
+					state: await androidState(),
+					error: 'Invalid Android operation.',
+				};
+			return androidResultSchema.parse(
+				await android.runDesktop(operation.data, confirmAndroid(event))
+			);
+		}
+	);
+	ipcMain.handle(IPC_CHANNELS.androidSelectProject, async (event) => {
+		assertTrustedRenderer(event);
+		if (!android) return androidState();
+		const pick = await showOpenDialog(ownerWindow(event), {
+			title: 'Choose an Expo app directory',
+			properties: ['openDirectory'],
+		});
+		assertTrustedRenderer(event);
+		if (!pick.canceled && pick.filePaths[0]) {
+			try {
+				await android.addProject(pick.filePaths[0]);
+			} catch (error) {
+				return {
+					...(await androidState()),
+					error: safeErrorText(error).slice(0, 1024),
+				};
+			}
+		}
+		return androidState();
+	});
+	ipcMain.handle(
+		IPC_CHANNELS.androidSelectApk,
+		async (event, input: unknown) => {
+			assertTrustedRenderer(event);
+			const target = androidApkTargetSchema.safeParse(input);
+			if (!android || !target.success || !target.data.transportId)
+				return {
+					state: await androidState(),
+					error: 'Select a running emulator.',
+				};
+			const pick = await showOpenDialog(ownerWindow(event), {
+				title: `Install APK on ${target.data.serial}`,
+				properties: ['openFile'],
+				filters: [{ name: 'Android package', extensions: ['apk'] }],
+			});
+			assertTrustedRenderer(event);
+			if (pick.canceled || !pick.filePaths[0])
+				return { state: await androidState() };
+			return androidResultSchema.parse(
+				await android.runDesktop(
+					{
+						operation: 'install',
+						serial: target.data.serial,
+						transportId: target.data.transportId,
+						apkPath: pick.filePaths[0],
+					},
+					confirmAndroid(event)
+				)
+			);
+		}
+	);
 	const agentConfigHome = agentFixtures
 		? (process.env.RNDEVTOOLS_AGENT_CHECK_HOME ?? app.getPath('home'))
 		: app.getPath('home');
@@ -1731,9 +1831,14 @@ if (!app.requestSingleInstanceLock()) {
 				),
 				encode: createNativeImageFrameEncoder(nativeImage),
 			});
+			const android =
+				!app.isPackaged && process.env.RNDEVTOOLS_DEMO === 'true'
+					? undefined
+					: new AndroidService(path.join(app.getPath('userData'), 'android'));
 			agentCliService = new AgentCliService({
 				socketPath: agentSocketPath,
 				handler: createAgentCommandRouter({
+					...(android ? { android } : {}),
 					agentSetup: () =>
 						agentSetupCheckService?.scan('', true) ??
 						Promise.reject(new Error('Agent setup checks are starting.')),
@@ -1785,6 +1890,7 @@ if (!app.requestSingleInstanceLock()) {
 				recipeService,
 				buildInsightsService,
 				laneService,
+				android,
 				nativeHostClient,
 				stagedCertificateStore,
 				nativeResourceDirectory,

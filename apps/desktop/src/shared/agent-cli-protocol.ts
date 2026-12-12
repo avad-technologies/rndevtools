@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { androidCommandSchema } from './android-protocol';
 import { laneAgentSchema, laneIdSchema } from './lane-protocol';
 import { desktopActionSchema } from './protocol';
 import { simulatorInputSchema } from './simulator-input-protocol';
@@ -148,6 +149,7 @@ const waitConditionSchema = z.discriminatedUnion('kind', [
 ]);
 
 const agentCliCommandSchema = z.discriminatedUnion('kind', [
+	androidCommandSchema,
 	z.strictObject({ kind: z.literal('doctor') }),
 	z.strictObject({
 		kind: z.literal('simulators'),

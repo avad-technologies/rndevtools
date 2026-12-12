@@ -15,7 +15,7 @@ import (
 // positionalOperation is an rndevtools operation written as a positional
 // word (`lane up`, `native plan`). The CLI rejects those with "unexpected
 // positional arguments": an operation is always the --operation flag.
-var positionalOperation = regexp.MustCompile(`\b(?:lane\s+(?:up|down|ls|launch|log)|native\s+(?:plan|install)|simulator\s+(?:boot|shutdown)|supabase\s+(?:up|down))\b`)
+var positionalOperation = regexp.MustCompile(`\b(?:lane\s+(?:up|down|ls|launch|log)|native\s+(?:plan|install)|android\s+(?:ls|boot|shutdown|up|status|launch|down|install|capture|input)|simulator\s+(?:boot|shutdown)|supabase\s+(?:up|down))\b`)
 
 // agentTexts are the texts setup and the hook hand to agents: the AGENTS.md
 // block, the routing block agent-check writes into a client's instructions,
@@ -199,6 +199,9 @@ func TestAgentsBlockGivesTheLaneCommandsAsTheCLIParsesThem(t *testing.T) {
 	for _, phrase := range []string{
 		"`rndevtools lane --operation up --worktree <app directory>`",
 		"`rndevtools lane --operation launch --worktree <app directory> --restart`",
+		"`rndevtools android --operation ls`",
+		"`rndevtools android --operation up --worktree <app directory>`",
+		"`rndevtools android --operation down --worktree <app directory>`",
 		// RN Devtools picks the device unless the user named one.
 		"Leave out `--udid` unless the user named a device",
 		// Expo CLI's default command is start.

@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -68,6 +69,9 @@ type Config struct {
 // Server is one stdio MCP session.
 type Server struct {
 	config Config
+	// Keep Android lanes private to this server if a client supplies no
+	// thread or session ID. Two copies of the same product may be running.
+	androidFallbackID string
 	// lock guards clientName: initialize sets it on the reader while calls
 	// read it on their own goroutines.
 	lock       sync.Mutex
@@ -84,7 +88,7 @@ func New(config Config) *Server {
 	if config.ReadFile == nil {
 		config.ReadFile = os.ReadFile
 	}
-	return &Server{config: config, linger: cancelLinger}
+	return &Server{config: config, androidFallbackID: "mcp-android-" + rand.Text(), linger: cancelLinger}
 }
 
 // SocketTransport sends requests over the desktop's private socket.
@@ -301,7 +305,7 @@ func (session *session) writeError() error {
 	return session.writeErr
 }
 
-// sequencer keeps the order in which calls naming the same Simulator
+// sequencer keeps the order in which calls naming the same device
 // arrived, where that order shows: a call starts only after the earlier
 // calls that may change one of its devices have finished, so a swipe's steps
 // and the screenshot after them run in the agent's order. A read-only call
@@ -362,6 +366,20 @@ func callScope(request rpcRequest) (devices []string, mutating bool) {
 		kind, err := protocol.ParseCommand(call.Name)
 		if err != nil {
 			return nil, false
+		}
+		if kind == protocol.CommandAndroid {
+			// Keep a capture behind a tap to the same serial, and a launch behind
+			// an up for the same worktree, without blocking other emulators.
+			for _, selector := range []string{"serial", "avd", "worktree"} {
+				if value, ok := call.Arguments[selector].(string); ok && value != "" {
+					if selector == "worktree" {
+						value = filepath.Clean(value)
+					}
+					devices = append(devices, "android:"+selector+":"+value)
+				}
+			}
+			op, _ := call.Arguments["operation"].(string)
+			return devices, op != "ls" && op != "status" && op != "capture"
 		}
 		return namedDevices(call.Arguments), !toolMeta[kind].readOnly
 	case "resources/read":
@@ -513,7 +531,9 @@ func (server *Server) initialize(params json.RawMessage) (any, *rpcError) {
 // instructions is what the client shows its model about this server as a
 // whole. It carries the rules a tool description cannot: when to reach for
 // these tools at all, and what never to do instead.
-const instructions = `RN Devtools controls the iOS Simulators on this Mac and, when the user has ` +
+const instructions = `For Android emulators use android with operation ls, then operation up and an absolute worktree. ` +
+	`Use its exact serial for capture and input. Use operation down to release the Android lane. Avoid direct adb commands. ` +
+	`RN Devtools also controls the iOS Simulators on this Mac and, when the user has ` +
 	`turned it on, each git worktree's local Supabase. Use these tools for anything involving a ` +
 	`Simulator: booting one for a git worktree or branch, starting Metro without colliding with ` +
 	`another agent, launching the dev client, reading or driving the running app, tapping or typing ` +
@@ -572,6 +592,18 @@ func Tools() []Tool {
 			if kind == protocol.CommandSimulator && field.Name == "operation" {
 				property["enum"] = []string{"boot", "shutdown"}
 			}
+			if kind == protocol.CommandAndroid {
+				switch field.Name {
+				case "operation":
+					property["enum"] = []string{"ls", "boot", "shutdown", "up", "status", "launch", "down", "install", "capture", "input"}
+				case "kind":
+					property["enum"] = []string{"tap", "swipe", "home", "back"}
+				case "x", "y", "from-x", "from-y", "to-x", "to-y":
+					property["minimum"], property["maximum"] = 0, 1
+				case "duration-ms":
+					property["minimum"], property["maximum"] = 50, 5000
+				}
+			}
 			properties[field.Name] = property
 		}
 		schema := map[string]any{
@@ -588,11 +620,11 @@ func Tools() []Tool {
 			Title:       meta.title,
 			Description: meta.description,
 			InputSchema: schema,
-			// Simulator shutdown interrupts running state. MCP reads an absent
+			// Simulator and emulator shutdown interrupt running state. MCP reads an absent
 			// destructiveHint as true.
 			Annotations: map[string]any{
 				"readOnlyHint":    meta.readOnly,
-				"destructiveHint": kind == protocol.CommandSimulator,
+				"destructiveHint": kind == protocol.CommandSimulator || kind == protocol.CommandAndroid,
 				"idempotentHint":  meta.readOnly,
 				"openWorldHint":   false,
 			},
@@ -650,7 +682,7 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 		// so the model sees the message and can correct the call.
 		return toolError("invalid_arguments", err.Error(), false, fmt.Sprintf("Check the %s tool's input schema.", kind)), nil
 	}
-	response, err := server.send(ctx, parsed, lookup)
+	response, err := server.send(ctx, kind, parsed, lookup)
 	if err != nil {
 		return toolError(classifyTransportError(err)), nil
 	}
@@ -658,16 +690,17 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 		remote := response.Error
 		return toolError(remote.Code, remote.Message, remote.Retryable, remote.Recovery), nil
 	}
-	return server.toolSuccess(kind, response.Result), nil
+	capture := kind == protocol.CommandCapture || (kind == protocol.CommandAndroid && call.Arguments["operation"] == "capture")
+	return server.toolSuccess(response.Result, capture), nil
 }
 
-func (server *Server) send(ctx context.Context, parsed command.Parsed, lookup func(string) string) (protocol.Response, error) {
+func (server *Server) send(ctx context.Context, kind protocol.Command, parsed command.Parsed, lookup func(string) string) (protocol.Response, error) {
 	requestID, err := protocol.NewRequestID("mcp-")
 	if err != nil {
 		return protocol.Response{}, err
 	}
 	request := protocol.Request{Protocol: protocol.Name, ID: requestID, Command: parsed.Command}
-	if agent := server.agent(lookup); agent != nil {
+	if agent := server.agent(kind, lookup); agent != nil {
 		request.Agent = agent
 	}
 	if _, err := protocol.EncodeRequest(request); err != nil {
@@ -679,25 +712,29 @@ func (server *Server) send(ctx context.Context, parsed command.Parsed, lookup fu
 // agent attributes requests to the coding-agent session that spawned this
 // server. The session variables win; failing those, the MCP client's name
 // identifies at least which agent product is calling.
-func (server *Server) agent(lookup func(string) string) map[string]any {
+func (server *Server) agent(tool protocol.Command, lookup func(string) string) map[string]any {
 	if agent := command.AgentFromEnvironment(lookup); agent != nil {
 		return agent
 	}
 	server.lock.Lock()
 	clientName := server.clientName
 	server.lock.Unlock()
-	if clientName != "" {
-		kind := "other"
-		lower := strings.ToLower(clientName)
-		switch {
-		case strings.Contains(lower, "claude"):
-			kind = "claude"
-		case strings.Contains(lower, "codex"):
-			kind = "codex"
-		}
-		return map[string]any{"kind": kind, "sessionId": "mcp-" + sanitizeSession(clientName)}
+	if clientName == "" && tool != protocol.CommandAndroid {
+		return nil
 	}
-	return nil
+	kind := "other"
+	lower := strings.ToLower(clientName)
+	switch {
+	case strings.Contains(lower, "claude"):
+		kind = "claude"
+	case strings.Contains(lower, "codex"):
+		kind = "codex"
+	}
+	sessionID := "mcp-" + sanitizeSession(clientName)
+	if tool == protocol.CommandAndroid {
+		sessionID = server.androidFallbackID
+	}
+	return map[string]any{"kind": kind, "sessionId": sessionID}
 }
 
 func sanitizeSession(value string) string {
@@ -721,9 +758,9 @@ func sanitizeSession(value string) string {
 
 // toolSuccess renders a result. Screenshots are embedded as an image content
 // block alongside the JSON so the model can look at the device directly.
-func (server *Server) toolSuccess(kind protocol.Command, result json.RawMessage) map[string]any {
+func (server *Server) toolSuccess(result json.RawMessage, capture bool) map[string]any {
 	content := []any{map[string]any{"type": "text", "text": compact(result)}}
-	if kind == protocol.CommandCapture {
+	if capture {
 		if image := server.embeddedCapture(result); image != nil {
 			content = append(content, image)
 		}

@@ -697,6 +697,15 @@ before starting. Respect the project's build policy. Never run ` + "`xcrun simct
 ` + "`install`" + `, ` + "`launch`" + `, ` + "`terminate`" + `, or ` + "`io`" + `, and never start Metro by hand
 (` + "`npx expo`" + `, ` + "`expo start`" + `, or ` + "`expo run:ios`" + ` without ` + "`--no-bundler`" + `): other
 agents share these devices and the desktop app owns their ports and claims.
+
+## Android emulators
+
+Use the ` + "`android`" + ` MCP tool or ` + "`rndevtools android --operation ls`" + ` to see
+Android Virtual Devices. Run ` + "`rndevtools android --operation up --worktree <app directory>`" + `
+to lease an emulator and Metro for the worktree. Omit ` + "`--avd`" + ` and ` + "`--serial`" + `
+to pick a stopped device. Use the lane's exact serial for input and capture.
+Use ` + "`rndevtools android --operation down --worktree <app directory>`" + ` to
+release your lane. Leave other emulators alone and avoid direct adb commands.
 `
 	if project != "" && isRegularFile(filepath.Join(project, "supabase", "config.toml")) {
 		block += `

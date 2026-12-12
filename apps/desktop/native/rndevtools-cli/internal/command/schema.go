@@ -86,6 +86,12 @@ func Validate(encoded json.RawMessage, expectedKind protocol.Command) error {
 			return errors.New("simulator operation must be boot or shutdown")
 		}
 		return validateUDID(value.UDID)
+	case protocol.CommandAndroid:
+		var value androidCommand
+		if err := decodeAndCheckKind(encoded, expectedKind, &value, valueKind(&value.Kind)); err != nil {
+			return err
+		}
+		return value.validate()
 	case protocol.CommandApps:
 		var value struct {
 			Kind string `json:"kind"`

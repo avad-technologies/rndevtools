@@ -149,6 +149,24 @@ describe('Metro launch', () => {
 		);
 	}
 
+	it('keeps the Android alias in the emulator manifest and Metro on localhost', async () => {
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await metro.start({
+			worktreePath: root,
+			port: 8402,
+			logPath: path.join(root, 'android.log'),
+			androidEmulator: true,
+		});
+		await launch(metro);
+		expect(spawned[0]?.args).toContain('--localhost');
+		expect(spawned[0]?.options.env?.EXPO_PACKAGER_PROXY_URL).toBe(
+			'http://10.0.2.2:8402'
+		);
+		expect(spawned[1]?.options.env).not.toHaveProperty(
+			'EXPO_PACKAGER_PROXY_URL'
+		);
+	});
+
 	it('loads only declared app variables and keeps backend overrides above them', async () => {
 		await declareProjectEnv([
 			'EXAMPLE_VARIANT',

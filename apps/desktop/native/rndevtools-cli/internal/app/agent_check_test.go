@@ -184,7 +184,7 @@ func toolList(names ...string) string {
 }
 
 func TestAgentCheckProbeRunsTheMCPHandshakeAndDoctor(t *testing.T) {
-	required := []string{"doctor", "lane", "supabase", "input", "native", "capture"}
+	required := []string{"doctor", "lane", "supabase", "input", "native", "capture", "android"}
 	healthy := `{"content":[{"type":"text","text":"{}"}],"isError":false}`
 	executable, requests := fakeMCP(t, toolList(required...), healthy)
 	code, stdout, failure := runAgentCheckCLI(t, "--operation", "probe", "--config-home", t.TempDir(), "--executable", executable)
@@ -220,7 +220,8 @@ func TestAgentCheckProbeRunsTheMCPHandshakeAndDoctor(t *testing.T) {
 	}
 
 	for name, row := range map[string]struct{ tools, call, message string }{
-		"a missing required tool": {toolList("doctor", "lane", "supabase", "input"), healthy, "missing a required RN Devtools tool"},
+		"an older server without Android": {toolList("doctor", "lane", "supabase", "input", "native", "capture"), healthy, "missing a required RN Devtools tool"},
+		"a missing required tool":         {toolList("doctor", "lane", "supabase", "input"), healthy, "missing a required RN Devtools tool"},
 		"a doctor error, such as an unreachable desktop": {toolList(required...),
 			`{"content":[{"type":"text","text":"{\"code\":\"desktop_unavailable\"}"}],"isError":true}`, "The MCP returned an error"},
 	} {

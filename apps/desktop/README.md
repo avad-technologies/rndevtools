@@ -117,6 +117,77 @@ fixtures. Protocol v1 diagnostics remain accepted.
 
 The app starts in a connection-ready state and shows real development devices as they connect. Set `RNDEVTOOLS_DEMO=true` when you deliberately want a simulated device for UI exploration. Multiple connected and recently disconnected devices are retained in the device picker.
 
+### Android emulators
+
+Open **Simulator → Android**. Install Android Emulator and Platform-Tools
+in Android Studio's SDK Manager, then create an Android Virtual Device (AVD)
+in Device Manager. The desktop checks `ANDROID_HOME`, `ANDROID_SDK_ROOT`
+and the usual SDK location (`~/Library/Android/sdk` on macOS). For a custom
+location, start the desktop with `RNDEVTOOLS_ANDROID_SDK` pointing to its SDK
+root. The SDK is optional. Opening the Android panel or using the Android
+tool starts discovery.
+
+Boot a stopped AVD or select a running emulator. Install a trusted development
+APK, choose the directory containing the Expo app and start a lane. The
+preview takes periodic screenshots while visible. Tap or drag in the preview,
+or use Back and Home. A viewer can watch an agent’s emulator while that
+agent retains input control. For another viewer, select the exact serial
+from the lane and use one controller at a time.
+
+The desktop reads the scheme and package from the static Expo config.
+For a dynamic app, put the development build's values in
+`.rndevtools.json` beside the Expo config. The same file can contain
+`lane.ios` and `lane.envNames`.
+
+```json
+{
+  "lane": {
+    "android": { "scheme": "example", "package": "com.example.app" }
+  }
+}
+```
+
+The CLI and the MCP tool named `android` use the same desktop service.
+Start from the app directory. A new lane chooses a stopped AVD unless you
+specify its name with `--avd` or select a running emulator with `--serial`.
+
+```sh
+rndevtools android --operation ls
+rndevtools android --operation up --worktree "$PWD"
+rndevtools android --operation status --worktree "$PWD"
+```
+
+If the APK is missing, the lane stays reserved. Use the serial returned
+above for `SERIAL` and an absolute path to your APK for `APK`.
+
+```sh
+rndevtools android --operation install --serial "$SERIAL" --apk "$APK"
+rndevtools android --operation launch --worktree "$PWD" --restart
+rndevtools android --operation capture --serial "$SERIAL"
+rndevtools android --operation input --serial "$SERIAL" --kind tap --x 0.5 --y 0.4
+rndevtools android --operation down --worktree "$PWD"
+```
+
+Each Android lane gets a separate loopback Metro port from 8400–8499.
+The emulator reaches the Mac through [10.0.2.2](https://developer.android.com/studio/run/emulator-networking-address).
+RN Devtools leaves ADB forwarding alone. If Android prompts for nearby
+device access, the development app may need it to reach local servers.
+An online emulator and a connected diagnostics client are separate states.
+For diagnostics, the app must also start the RN Devtools desktop client.
+
+`down` stops that lane's Metro and leaves the emulator available.
+Use `shutdown` with the exact serial only for an idle emulator you own.
+If a device is replaced or ADB reconnects under another transport ID,
+stop the disconnected lane and create it again. Give each agent a separate
+app directory and AVD. A client with no native session ID gets one owner
+per MCP server process. After restarting that process, use the desktop
+to release its old lane. Multiple anonymous chats in that process share
+the same owner.
+
+Android support targets local Android Studio emulators and existing Expo
+development APKs. Physical phones, automatic APK builds, the iOS build
+cache, SimSlim and per-lane backend management are outside this workflow.
+
 ### App configuration for lanes
 
 Add `.rndevtools.json` next to `app.json` to declare the inputs used by

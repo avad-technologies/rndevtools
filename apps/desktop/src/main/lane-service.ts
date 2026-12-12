@@ -60,10 +60,13 @@ import { waitForJob } from './job-wait';
 import { laneRetryRecovery, laneUpCommand, shellWord } from './lane-agent-text';
 import {
 	laneEnvProblem,
+	METRO_KILL_GRACE_MS,
 	METRO_OWNERSHIP_PROOF_TIMEOUT_MS,
+	METRO_STOP_GRACE_MS,
 	type MetroSupervisorPort,
 	metroSupervisor,
 	NotLaneMetroError,
+	stopOwnedMetro,
 } from './lane-metro';
 import type { LaneStore } from './lane-store';
 import {
@@ -101,19 +104,6 @@ const CLOCK_POLL_INTERVAL_MS = 250;
 /** How long a Metro restart waits for the old Metro to let go of the port. */
 const METRO_EXIT_TIMEOUT_MS = 10_000;
 const METRO_EXIT_POLL_INTERVAL_MS = 100;
-/**
- * How long a lane stop waits for Metro to exit after SIGTERM before it kills
- * it. Expo CLI exits as soon as SIGTERM arrives: @expo/cli 57 registers
- * `process.on('SIGTERM', () => process.exit(0))` in build/bin/cli before it
- * runs a command, and Metro 0.84 adds no handler of its own. (The 4 s forced
- * exit in build/src/utils/exit.js, ensureProcessExitsAfterDelay, runs only
- * after `expo export`.) So this is a chosen margin for a main thread that is
- * busy when the signal lands, not a delay Expo asks for; a Metro still
- * running after it is stuck and is killed.
- */
-const METRO_STOP_GRACE_MS = 5_000;
-/** How long a stop waits for a killed Metro to be gone. */
-const METRO_KILL_GRACE_MS = 2_000;
 /**
  * How long stopping the lanes, as the app quits, waits for the lane stops
  * under way, and then for a Metro spawn or the cleanup of a Metro no lane
@@ -2641,52 +2631,13 @@ export class LaneService {
 	 * keeps the lane, and so its lease, for a later stop.
 	 */
 	async #stopMetroUntilGone(lane: Lane, pid: number): Promise<boolean> {
-		for (const force of [false, true]) {
-			try {
-				await this.#metro.stop(
-					pid,
-					lane.port,
-					laneAppDirectory(lane),
-					force ? { force } : undefined
-				);
-			} catch (error) {
-				// A PID that now names some other process proves the lane's own
-				// Metro is gone, which is all a stop wants, and so does one that is
-				// not running: a Metro that exits between its proof and the signal
-				// makes the kill fail with ESRCH. A PID whose owner could not be
-				// checked keeps the lane, as does an Expo on the lane's port serving
-				// from elsewhere: it may be the lane's own Metro after its worktree
-				// moved, and dropping the lane would orphan it.
-				if (
-					error instanceof NotLaneMetroError ||
-					!this.#metro.isProcessRunning(pid)
-				)
-					return true;
-				throw error;
-			}
-			if (
-				await this.#waitForPidExit(
-					pid,
-					force ? METRO_KILL_GRACE_MS : METRO_STOP_GRACE_MS
-				)
-			) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Whether `pid` exits within `timeoutMs` on the injected clock. A stop that
-	 * started finishes even while the lanes shut down, so this never aborts.
-	 */
-	async #waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
-		const deadline = this.#now() + timeoutMs;
-		while (this.#metro.isProcessRunning(pid)) {
-			if (this.#now() >= deadline) return false;
-			await sleep(METRO_EXIT_POLL_INTERVAL_MS);
-		}
-		return true;
+		return stopOwnedMetro(
+			this.#metro,
+			pid,
+			lane.port,
+			laneAppDirectory(lane),
+			this.#now
+		);
 	}
 
 	/** Adds notes to the lane's log; a note that cannot be written changes nothing. */

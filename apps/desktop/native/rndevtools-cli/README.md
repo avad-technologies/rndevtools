@@ -45,7 +45,7 @@ or:
 
 ## Commands and input
 
-Commands are `doctor`, `simulators`, `simulator`, `apps`, `screen`, `elements`, `act`,
+Commands are `doctor`, `simulators`, `simulator`, `android`, `apps`, `screen`, `elements`, `act`,
 `wait`, `capture`, `record`, `network`, `recipe`, `jobs`, `slimming`, `lane`,
 `supabase`, `native`, `agents`, `claim`, `release`, and `input`. Run `rndevtools <command> --help` for structured flags.
 
@@ -141,8 +141,9 @@ the call still counts toward the four and stays ahead of later calls on its
 Simulator. After that the MCP server stops ordering later calls behind it, but
 the desktop still makes one change to a Simulator at a time, so a later install
 or slimming change on that Simulator waits for that job. A call that names a
-Simulator starts only after the earlier calls that change that Simulator, so a
-tap and the screenshot after it keep their order.
+Simulator starts only after the earlier calls that change that Simulator. On
+Android the same ordering applies to each explicit serial, AVD name, or worktree.
+A tap and the screenshot after it keep their order on the same serial.
 
 `capture` returns the screenshot as an image content block alongside the JSON,
 so the model can look at the device. Read-only resources:
@@ -155,9 +156,10 @@ instructions repeat the rules against hand-run stack commands. Claude Code passe
 `CLAUDE_CODE_SESSION_ID` to the servers it spawns. Codex can share an MCP
 process across chats. RN Devtools reads the Codex client's `_meta.threadId`
 on each request so the chat's CLI and MCP calls use the same owner. Clients
-that supply no session or thread ID fall back to a shared identity derived
-from the client's name (`mcp-<client>`). Use the CLI from the agent's shell
-when a shared identity would mix sessions.
+that supply no session or thread ID usually fall back to a shared identity
+derived from the client's name (`mcp-<client>`). The Android tool instead
+uses a random identity scoped to that MCP server process. Use a distinct
+session ID for each agent sharing one server.
 
 ## Setup for coding agents
 
@@ -179,7 +181,7 @@ agents".
 | Install the skills | `~/.claude/skills`, `~/.agents/skills` (Codex), `~/.kiro/skills` | Every `skills/*/SKILL.md` is embedded in the binary (`rndevtools-lanes` and `rndevtools-supabase`), so the installed copies always match the CLI. With `--project <dir>` they go into that repository's `.claude/skills` and `.agents/skills` instead. |
 | Codex command rules | `~/.codex/rules/rndevtools.rules` | Blocks direct Simulator mutations and explicit Metro starts for matching command prefixes. No hook approval is required. |
 | Agent hooks | Claude Code `~/.claude/settings.json` and optional Codex `~/.codex/hooks.json` | `PreToolUse` checks shell commands and scripts. `SessionEnd` releases the ending session's lanes, claims, and stacks. Enable the Codex hooks with `--codex-hooks`. `--no-hook` leaves hooks and command rules alone. |
-| AGENTS.md block | `<project>/AGENTS.md` with `--project` | A short "iOS Simulators" section between `<!-- rndevtools:start -->` / `<!-- rndevtools:end -->` markers, replaced in place on rerun when the file has exactly one start-marker line and, after it, one end-marker line (a marker quoted inside other text does not count); markers that do not pair up are reported as `skip` and the file is left alone. When the project has `supabase/config.toml`, a "Local Supabase" paragraph follows, worded for when RN Devtools is not managing a worktree: use the `supabase` tool or `rndevtools lane --operation up --worktree <app directory>` when it is, otherwise start the stack with the project's runner (from its lockfile) and `--runtime native`. The report also returns the block for manual installs. Claude Code reads `CLAUDE.md` rather than `AGENTS.md`, so when Claude Code is configured a project without a `CLAUDE.md` gets one that only imports the file (`@AGENTS.md`); an existing `CLAUDE.md` is left as it is when it is `AGENTS.md` through a link, has its own block kept current the same way (also beside an import of `AGENTS.md`, since Claude Code reads both), is left as it is when it imports `AGENTS.md` without a block, and is otherwise reported as `skip` with the line to add. A `CLAUDE.md` with a block whose link resolves outside the project, such as to your own `~/.claude/CLAUDE.md`, is reported as `skip`, naming that file, and left alone, as `agent-check` refuses its project repairs there: the project's block would reach every project that reads the file. |
+| AGENTS.md block | `<project>/AGENTS.md` with `--project` | Short iOS Simulator and Android emulator instructions between `<!-- rndevtools:start -->` / `<!-- rndevtools:end -->` markers, replaced in place on rerun when the file has exactly one start-marker line and, after it, one end-marker line (a marker quoted inside other text does not count); markers that do not pair up are reported as `skip` and the file is left alone. When the project has `supabase/config.toml`, a "Local Supabase" paragraph follows, worded for when RN Devtools is not managing a worktree: use the `supabase` tool or `rndevtools lane --operation up --worktree <app directory>` when it is, otherwise start the stack with the project's runner (from its lockfile) and `--runtime native`. The report also returns the block for manual installs. Claude Code reads `CLAUDE.md` rather than `AGENTS.md`, so when Claude Code is configured a project without a `CLAUDE.md` gets one that only imports the file (`@AGENTS.md`); an existing `CLAUDE.md` is left as it is when it is `AGENTS.md` through a link, has its own block kept current the same way (also beside an import of `AGENTS.md`, since Claude Code reads both), is left as it is when it imports `AGENTS.md` without a block, and is otherwise reported as `skip` with the line to add. A `CLAUDE.md` with a block whose link resolves outside the project, such as to your own `~/.claude/CLAUDE.md`, is reported as `skip`, naming that file, and left alone, as `agent-check` refuses its project repairs there: the project's block would reach every project that reads the file. |
 
 User-scope setup writes the selected clients' routing blocks to
 `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md`. Restart Codex to load its command
@@ -470,6 +472,79 @@ their own as in any `<<EOF`, and none of the rest, whatever it holds; a line
 with `(( x << y ))` or `${<<EOF … }` is declined only through a mention in a
 command it does read, and the excuse never covers that, because a line with
 `((` or `$` gets no excuse.
+
+## Android emulators
+
+The `android` tool manages Android Virtual Devices (AVDs) on this Mac. Install
+Android Emulator and Android SDK Platform-Tools in Android Studio and create an
+AVD in Device Manager. The tool targets local emulators only. Keep using
+`lane` for iOS.
+
+Run the following from an Expo app directory with an installed development
+client. The desktop can read the package and scheme from the static Expo
+`app.json` fields `expo.android.package` and `expo.scheme`. For dynamic config,
+supply the matching values in the app's `.rndevtools.json`.
+
+```json
+{"lane":{"android":{"package":"com.example.app","scheme":"exampleapp"}}}
+```
+
+```bash
+rndevtools android --operation ls
+rndevtools android --operation up --worktree "$PWD"
+rndevtools android --operation status --worktree "$PWD"
+```
+
+Without a selector, `up` picks a stopped AVD for a new lane. Pass `--avd` to
+choose by name or `--serial` for a running emulator. The desktop starts a
+separate Metro and opens the development client using the emulator's
+`10.0.2.2` alias for the host. Keep Metro and device lifecycle in RN Devtools.
+If another viewer supports Android, select the exact lane serial in that viewer
+and use one input controller at a time.
+
+Set `SERIAL` to the exact emulator serial returned for this lane. If the
+development client is missing, use `--launch=false` on `up`, set `APK` to a
+trusted local development client APK, then install and launch it. The desktop
+never builds the app.
+
+```bash
+rndevtools android --operation install --serial "$SERIAL" --apk "$APK"
+rndevtools android --operation launch --worktree "$PWD" --restart
+```
+
+For a fresh launch use `--restart` with `launch` or a launching `up`. Only the
+owning agent session can change an active agent lane. Capture returns a PNG
+path and MCP embeds the image when within its size limit. Input coordinates
+are ratios from 0 to 1 measured from the top left of the display. Swipe
+duration is 50 to 5000 ms and defaults to 300 ms.
+
+```bash
+rndevtools android --operation capture --serial "$SERIAL"
+rndevtools android --operation input --serial "$SERIAL" --kind tap --x 0.5 --y 0.4
+rndevtools android --operation input --serial "$SERIAL" --kind swipe --from-x 0.5 --from-y 0.8 --to-x 0.5 --to-y 0.2 --duration-ms 350
+rndevtools android --operation input --serial "$SERIAL" --kind back
+rndevtools android --operation input --serial "$SERIAL" --kind home
+rndevtools android --operation down --worktree "$PWD"
+```
+
+`status`, `launch`, and `down` each accept exactly one of `--worktree` or
+`--serial`. Releasing a lane stops its Metro and leaves the emulator running.
+To boot a device separately, use `rndevtools android --operation boot --avd "$AVD"`.
+Only shut down an idle device you started, using
+`rndevtools android --operation shutdown --serial "$SERIAL"`.
+
+Without a native session or thread ID, separate MCP server processes get
+separate Android owners. Chats sharing a single process without an ID still
+share its owner. Run `down` before restarting that MCP server. A restarted
+server cannot control the old lane, which can keep running for an attached
+viewer. Stop the old lane in the desktop before recreating it. To retain the
+same owner across restarts or use the CLI alongside MCP, give both processes
+the same `RNDEVTOOLS_AGENT_SESSION_ID`, unique to your session.
+
+MCP takes these same argument names without leading dashes. Use absolute paths
+in MCP and JSON input. The CLI resolves relative `--worktree` and `--apk` paths.
+For JSON on stdin, use the wire names `worktreePath`, `apkPath`, `inputKind`,
+`fromX`, `fromY`, `toX`, `toY`, and `durationMs`, with `"kind":"android"`.
 
 ## Lanes
 

@@ -45,6 +45,7 @@ export const connectedToolIds = [
  */
 export const simulatorToolIds = [
 	'fleet',
+	'android',
 	'actions',
 	'slimming',
 	'captures',
@@ -86,6 +87,7 @@ export const panelHeadings: Record<PanelId, string> = {
 	performance: 'Performance',
 	diagnostics: 'Diagnostics',
 	'simulator/fleet': 'Simulators',
+	'simulator/android': 'Android Emulators',
 	'simulator/actions': 'App Actions',
 	'simulator/slimming': 'SimSlim',
 	'simulator/captures': 'Captures',

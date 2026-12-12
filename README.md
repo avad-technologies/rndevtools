@@ -33,7 +33,8 @@ For first-run agent setup and a two-lane check on another Mac, follow the
 | Feature | Requires |
 | --- | --- |
 | Desktop app | Apple silicon Mac with macOS 14 or later |
-| Simulator management | Xcode and an installed iOS Simulator runtime |
+| iOS Simulator management | Xcode and an installed iOS Simulator runtime |
+| [Android emulators](apps/desktop/README.md#android-emulators) | Android SDK Platform-Tools, Android Emulator and a local virtual device. Expo launches require a compatible development APK. |
 | Worktree lanes | Git, Node.js, project dependencies, and a compatible Expo development build installed on each Simulator |
 | Local Supabase | The project's pinned Supabase CLI with the native runtime |
 | Connected diagnostics | An app using the [React Native host integration](packages/react-native/README.md) |

@@ -7,6 +7,13 @@ import {
 	agentStateSchema,
 } from '../shared/agent-protocol';
 import {
+	type AndroidBridge,
+	androidApkTargetSchema,
+	androidOperationSchema,
+	androidResultSchema,
+	androidStateSchema,
+} from '../shared/android-protocol';
+import {
 	type AppearanceBridge,
 	type AppearancePreference,
 	appearancePreferenceSchema,
@@ -230,6 +237,7 @@ const bridge: DesktopBridge &
 	SlimmingBridge &
 	RecipeBridge &
 	BuildInsightsBridge &
+	AndroidBridge &
 	LaneBridge &
 	AgentBridge &
 	SimulatorInputBridge &
@@ -484,6 +492,28 @@ const bridge: DesktopBridge &
 			)
 		) as BuildInsightsOperationReceipt;
 	},
+	getAndroidState: async () =>
+		androidStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.androidState)
+		),
+	runAndroidOperation: async (operation) =>
+		androidResultSchema.parse(
+			await ipcRenderer.invoke(
+				IPC_CHANNELS.androidOperation,
+				androidOperationSchema.parse(operation)
+			)
+		),
+	selectAndroidProject: async () =>
+		androidStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.androidSelectProject)
+		),
+	selectAndroidApk: async (serial, transportId) =>
+		androidResultSchema.parse(
+			await ipcRenderer.invoke(
+				IPC_CHANNELS.androidSelectApk,
+				androidApkTargetSchema.parse({ serial, transportId })
+			)
+		),
 	getLaneState: async () =>
 		laneStateSchema.parse(
 			await ipcRenderer.invoke(IPC_CHANNELS.getLaneState)

@@ -201,7 +201,7 @@ describe('agent setup checks', () => {
 			JSON.stringify({
 				ok: true,
 				checkedAt: 1,
-				toolCount: 21,
+				toolCount: 22,
 				message: 'MCP responds; loaded client trust is not verified.',
 			})
 		);

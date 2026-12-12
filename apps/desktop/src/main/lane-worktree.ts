@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { androidPackageSchema } from '../shared/android-protocol';
 import { laneSchemeSchema, METRO_ENV_NAME } from '../shared/lane-protocol';
 import {
 	runSimulatorCommand,
@@ -35,6 +36,9 @@ export const worktreeConfigSchema = z.strictObject({
 			.min(1)
 			.max(32)
 			.optional(),
+		android: z
+			.strictObject({ scheme: laneSchemeSchema, package: androidPackageSchema })
+			.optional(),
 		ios: z
 			.strictObject({
 				scheme: laneSchemeSchema,
@@ -68,7 +72,7 @@ export async function readWorktreeLaneConfig(
 		).lane;
 	} catch {
 		throw new Error(
-			`Invalid ${LANE_CONFIG_FILE}. Check lane.envNames and the lane.ios scheme and bundle identifier.`
+			`Invalid ${LANE_CONFIG_FILE}. Check lane.envNames, the lane.ios scheme and bundle identifier, and lane.android scheme and package.`
 		);
 	}
 }
@@ -229,6 +233,29 @@ export async function readExpoIdentity(
 ): Promise<WorktreeExpoIdentity> {
 	const { ios } = await readWorktreeLaneConfig(worktreePath);
 	if (ios) return ios;
+	return readStaticIdentity(worktreePath, 'ios');
+}
+
+export async function readAndroidIdentity(
+	worktreePath: string
+): Promise<{ scheme?: string; packageName?: string }> {
+	const { android } = await readWorktreeLaneConfig(worktreePath);
+	if (android) return { scheme: android.scheme, packageName: android.package };
+	const { scheme, bundleIdentifier } = await readStaticIdentity(
+		worktreePath,
+		'android'
+	);
+	const pkg = androidPackageSchema.safeParse(bundleIdentifier);
+	return {
+		...(scheme ? { scheme } : {}),
+		...(pkg.success ? { packageName: pkg.data } : {}),
+	};
+}
+
+async function readStaticIdentity(
+	worktreePath: string,
+	platform: 'ios' | 'android'
+): Promise<WorktreeExpoIdentity> {
 	// Expo prefers app.config.json when both exist. A wrapped Expo config
 	// can omit its slug and still declare a valid development identity.
 	for (const file of ['app.config.json', 'app.json']) {
@@ -245,17 +272,24 @@ export async function readExpoIdentity(
 					? parsed.expo
 					: parsed;
 			const config = expo as
-				| { scheme?: unknown; ios?: { scheme?: unknown } }
+				| {
+						scheme?: unknown;
+						ios?: { scheme?: unknown };
+						android?: { scheme?: unknown };
+				  }
 				| undefined;
 			const slug = stringAt(expo, ['slug']);
 			const resolvedScheme = [
-				...[config?.scheme, config?.ios?.scheme].flat(),
+				...[config?.scheme, config?.[platform]?.scheme].flat(),
 				slug === undefined ? undefined : devClientDefaultScheme(slug),
 			].find(
 				(candidate): candidate is string =>
 					laneSchemeSchema.safeParse(candidate).success
 			);
-			const bundleIdentifier = stringAt(expo, ['ios', 'bundleIdentifier']);
+			const bundleIdentifier = stringAt(expo, [
+				platform,
+				platform === 'ios' ? 'bundleIdentifier' : 'package',
+			]);
 			return {
 				...(resolvedScheme ? { scheme: resolvedScheme } : {}),
 				...(bundleIdentifier ? { bundleIdentifier } : {}),

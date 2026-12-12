@@ -160,9 +160,19 @@ function isValidBrokerHost(host: string): boolean {
 	}
 }
 
-function isAllowedUnauthenticatedOrigin(
-	origin: string | string[] | undefined
-): boolean {
+function isAllowedUnauthenticatedOrigin(request: IncomingMessage): boolean {
+	const { origin, host } = request.headers;
+	// React Native Android derives Origin from the WebSocket endpoint. The
+	// emulator maps this address to host loopback. Never treat the alias as
+	// loopback for binding, arbitrary web origins, or a different destination.
+	const alias = `10.0.2.2:${request.socket.localPort}`;
+	if (
+		origin === `http://${alias}` &&
+		host === alias &&
+		isLoopbackHost(request.socket.remoteAddress ?? '') &&
+		!request.headers['sec-fetch-site']
+	)
+		return true;
 	if (origin === undefined) return true;
 	if (Array.isArray(origin) || origin.length > 8 * 1024) return false;
 	try {
@@ -494,10 +504,7 @@ export class DesktopBroker {
 				closeUpgrade(socket, 404, 'Not Found');
 				return;
 			}
-			if (
-				!this.#token &&
-				!isAllowedUnauthenticatedOrigin(request.headers.origin)
-			) {
+			if (!this.#token && !isAllowedUnauthenticatedOrigin(request)) {
 				closeUpgrade(socket, 403, 'Forbidden');
 				return;
 			}

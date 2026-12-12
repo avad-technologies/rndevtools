@@ -17,6 +17,7 @@ import (
 var toolOrder = []protocol.Command{
 	protocol.CommandLane,
 	protocol.CommandSupabase,
+	protocol.CommandAndroid,
 	protocol.CommandSimulators,
 	protocol.CommandSimulator,
 	protocol.CommandCapture,
@@ -44,6 +45,7 @@ var toolOrder = []protocol.Command{
 var requiredFields = map[protocol.Command][]string{
 	protocol.CommandLane:      {"operation"},
 	protocol.CommandSupabase:  {"operation"},
+	protocol.CommandAndroid:   {"operation"},
 	protocol.CommandSimulator: {"operation", "udid"},
 	protocol.CommandApps:      {"udid"},
 	protocol.CommandCapture:   {"udid"},
@@ -127,6 +129,14 @@ var toolMeta = map[protocol.Command]meta{
 			"Devtools is not managing the worktree: start it yourself from the worktree with the project's CLI and " +
 			"start --runtime native (never without it). Never run supabase stop --all or stack destroy, and never " +
 			"kill postgres.",
+	},
+	protocol.CommandAndroid: {
+		title: "Manage Android Emulator Lanes",
+		description: "Use ls to list Android Virtual Devices and emulator serials. Use up with the absolute Expo app worktree to start a separate Metro and open its installed dev client. " +
+			"Omit avd and serial to pick a stopped AVD. To target a specific emulator, choose either avd or a running serial. If the client is missing, set launch=false, then use install with a trusted APK and launch separately. " +
+			"Use status, launch, or down with the worktree or serial. Only the owning session may change an active lane. Without a session ID, use down before restarting MCP or stop the old lane in the desktop. Down stops its Metro and leaves the emulator running. " +
+			"Boot takes an avd. Install, capture (PNG), input, and shutdown require an exact serial. For input use kind tap (x, y), swipe (from-x, from-y, to-x, to-y), back, or home. " +
+			"Coordinates are 0..1 ratios from the top left. Shut down only an idle emulator you started. This tool never builds the app or targets physical devices.",
 	},
 	protocol.CommandSimulators: {
 		title:       "List Simulators",
@@ -370,7 +380,7 @@ func (server *Server) run(ctx context.Context, meta requestMeta, kind protocol.C
 	if err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
 	}
-	response, err := server.send(ctx, parsed, lookup)
+	response, err := server.send(ctx, kind, parsed, lookup)
 	if err != nil {
 		code, message, _, recovery := classifyTransportError(err)
 		return nil, &rpcError{Code: codeInternal, Message: fmt.Sprintf("%s: %s", code, message), Data: map[string]any{"recovery": recovery}}

@@ -116,6 +116,22 @@ describe('desktop IPC and device schemas', () => {
 		});
 	});
 
+	it('accepts Android application IDs with underscores only for Android sessions', () => {
+		const hello = (platform: string, bundleIdentifier: string) =>
+			deviceHelloMessageSchema.safeParse({
+				type: 'hello',
+				protocolVersion: DESKTOP_PROTOCOL_VERSION,
+				device: {
+					id: 'device-1',
+					name: 'ExampleApp',
+					platform,
+					bundleIdentifier,
+				},
+			}).success;
+		expect(hello('android', 'com.example.my_app')).toBe(true);
+		expect(hello('ios', 'com.example.my_app')).toBe(false);
+		expect(hello('android', 'com.example.my_app/other')).toBe(false);
+	});
 	it('accepts both supported hello versions and v2 process metadata', () => {
 		expect(DESKTOP_SUPPORTED_PROTOCOL_VERSIONS).toEqual([1, 2]);
 		const legacy = deviceHelloMessageSchema.parse({

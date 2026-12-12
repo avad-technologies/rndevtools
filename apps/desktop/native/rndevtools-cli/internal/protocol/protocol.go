@@ -24,6 +24,7 @@ const (
 	CommandDoctor     Command = "doctor"
 	CommandSimulators Command = "simulators"
 	CommandSimulator  Command = "simulator"
+	CommandAndroid    Command = "android"
 	CommandApps       Command = "apps"
 	CommandScreen     Command = "screen"
 	CommandElements   Command = "elements"
@@ -73,6 +74,7 @@ func Commands() []Command {
 		CommandDoctor,
 		CommandSimulators,
 		CommandSimulator,
+		CommandAndroid,
 		CommandApps,
 		CommandScreen,
 		CommandElements,

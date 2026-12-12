@@ -21,6 +21,7 @@ func Parse(kind protocol.Command, arguments []string, stdin io.Reader, stdinAvai
 func TestValidateMatchesServerCommandUnion(t *testing.T) {
 	tests := map[protocol.Command]string{
 		protocol.CommandDoctor:     `{"kind":"doctor"}`,
+		protocol.CommandAndroid:    `{"kind":"android","operation":"ls"}`,
 		protocol.CommandSimulators: `{"kind":"simulators","includeUnavailable":true}`,
 		protocol.CommandSimulator:  `{"kind":"simulator","operation":"boot","udid":"` + testUDID + `"}`,
 		protocol.CommandApps:       `{"kind":"apps","udid":"` + testUDID + `"}`,
@@ -683,6 +684,7 @@ func TestPathFlagsResolveAgainstTheWorkingDirectory(t *testing.T) {
 		arguments []string
 	}{
 		{protocol.CommandSupabase, []string{"--operation", "up", "--worktree", "."}},
+		{protocol.CommandAndroid, []string{"--operation", "up", "--worktree", "."}},
 		{protocol.CommandLane, []string{"--operation", "up", "--worktree", "."}},
 		{protocol.CommandNative, []string{"--operation", "plan", "--worktree", "."}},
 	} {

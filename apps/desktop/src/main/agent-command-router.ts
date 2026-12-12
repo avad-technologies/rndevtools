@@ -71,6 +71,7 @@ import {
 	supabaseDoctorInfoSchema,
 } from '../shared/supabase-protocol';
 import { AgentCliError, type AgentCliHandler } from './agent-cli-service';
+import type { AndroidService } from './android-service';
 import { type JobService, TERMINAL_JOB_STATUSES, waitForJob } from './job-wait';
 import {
 	type LaneLaunchAsk,
@@ -81,7 +82,7 @@ import {
 import { worktreeConfigSchema } from './lane-worktree';
 import { NativeHostResponseError } from './native-host-client';
 import type { NativePlanResult } from './native-plan';
-import { sanitizeDialogText } from './security';
+import { safeErrorText, sanitizeDialogText } from './security';
 import type { SimulatorActionContext } from './simulator-service';
 import { sanitizeSupabaseText } from './supabase/cli-redact';
 import type {
@@ -260,6 +261,7 @@ export type AgentSupabasePort = Pick<
 >;
 
 export type AgentCommandRouterDependencies = {
+	android?: Pick<AndroidService, 'runAgent' | 'release'>;
 	agentSetup?: () => Promise<AgentSetupReport>;
 	broker: BrokerPort;
 	simulator: SimulatorPort;
@@ -840,7 +842,8 @@ async function releaseEverything(
 	lanes: LanePort | undefined,
 	supabase: AgentSupabasePort | undefined,
 	context: Parameters<AgentCliHandler>[1],
-	sessionCwd: string | undefined
+	sessionCwd: string | undefined,
+	android: AgentCommandRouterDependencies['android']
 ): Promise<AgentReleaseAllResult> {
 	const agent = context.agent;
 	if (!agent) {
@@ -856,6 +859,10 @@ async function releaseEverything(
 	// A shared MCP identity names no one session, so without the directory it
 	// worked in nothing of it is released, stack holds included.
 	const unscoped = isSyntheticHolder(agent) && sessionCwd === undefined;
+	const androidStops =
+		android && !isSyntheticHolder(agent)
+			? settleBy(android.release(agent), deadline)
+			: undefined;
 	const stacks =
 		supabase && !unscoped
 			? settleBy(
@@ -906,6 +913,19 @@ async function releaseEverything(
 	const stackOutcome = stacks
 		? stackReleaseOutcome(await stacks)
 		: { releasedStacks: [], pendingStops: [], errors: [] };
+	const androidOutcome = await androidStops;
+	if (androidStops && !androidOutcome)
+		errors.push(
+			'Android lane cleanup is still pending. Check android --operation ls.'
+		);
+	if (androidOutcome && 'error' in androidOutcome)
+		errors.push(safeErrorText(androidOutcome.error));
+	if (androidOutcome && 'value' in androidOutcome) {
+		errors.push(...androidOutcome.value.errors);
+		outcome.stopped.push(
+			...androidOutcome.value.stopped.map((serial) => `android:${serial}`)
+		);
+	}
 	return {
 		you: agent,
 		stoppedLanes: outcome.stopped,
@@ -1743,6 +1763,7 @@ export function createAgentCommandRouter(
 }
 
 function createRoutes({
+	android,
 	agentSetup,
 	broker,
 	simulator,
@@ -1757,6 +1778,17 @@ function createRoutes({
 	const recordings = recordingStarters(simulator);
 	return async (command, context) => {
 		switch (command.kind) {
+			case 'android':
+				if (!android) unavailable('Android emulator controls are unavailable.');
+				try {
+					return await android.runAgent(command, context.agent, context.signal);
+				} catch (error) {
+					throw new AgentCliError({
+						code: 'action_failed',
+						message: safeErrorText(error),
+						retryable: false,
+					});
+				}
 			case 'supabase': {
 				if (!supabase) supabaseUnavailable();
 				const mapped = supabaseAgentOperationFromCommand(command);
@@ -1883,7 +1915,8 @@ function createRoutes({
 						lanes,
 						supabase,
 						context,
-						command.sessionCwd
+						command.sessionCwd,
+						android
 					);
 				}
 				// Release only touches this session's stored claim. An external

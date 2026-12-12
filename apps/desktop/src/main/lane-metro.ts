@@ -3,6 +3,7 @@ import { closeSync, openSync } from 'node:fs';
 import { appendFile, open, realpath, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { parseEnv } from 'node:util';
 import {
 	MAX_METRO_ENV_VALUE_LENGTH,
@@ -90,6 +91,8 @@ export type MetroLaunchInput = {
 	 */
 	laneEnv?: Readonly<Record<string, string>>;
 	maxWorkers?: number;
+	/** Advertise the emulator loopback alias in Expo manifests. */
+	androidEmulator?: boolean;
 };
 
 export type MetroSupervisorPort = {
@@ -457,6 +460,8 @@ async function startMetro(
 	const expoBinary = resolveExpoBinary(input.worktreePath);
 	const env = await resolveMetroEnvironment(input, inherited, toolPath);
 	env.RCT_METRO_PORT = String(input.port);
+	if (input.androidEmulator)
+		env.EXPO_PACKAGER_PROXY_URL = `http://10.0.2.2:${input.port}`;
 	const log = openSync(input.logPath, 'a', 0o600);
 	try {
 		const child = spawnProcess(
@@ -1012,3 +1017,42 @@ export function createMetroSupervisor({
 }
 
 export const metroSupervisor: MetroSupervisorPort = createMetroSupervisor();
+
+/**
+ * How long a lane stop waits for Metro to exit after SIGTERM before it kills
+ * it. Expo CLI exits as soon as SIGTERM arrives: @expo/cli 57 registers
+ * `process.on('SIGTERM', () => process.exit(0))` in build/bin/cli before it
+ * runs a command, and Metro 0.84 adds no handler of its own. (The 4 s forced
+ * exit in build/src/utils/exit.js, ensureProcessExitsAfterDelay, runs only
+ * after `expo export`.) So this is a chosen margin for a main thread that is
+ * busy when the signal lands, not a delay Expo asks for; a Metro still
+ * running after it is stuck and is killed.
+ */
+export const METRO_STOP_GRACE_MS = 5_000;
+/** How long a stop waits for a killed Metro to be gone. */
+export const METRO_KILL_GRACE_MS = 2_000;
+
+/** Release a lease only once the original process is gone. stop proves
+ * command, port and cwd again before either signal, even after PID reuse. */
+export async function stopOwnedMetro(
+	metro: MetroSupervisorPort,
+	pid: number,
+	port: number,
+	worktree: string,
+	now: () => number = Date.now
+) {
+	for (const force of [false, true]) {
+		try {
+			await metro.stop(pid, port, worktree, force ? { force } : undefined);
+		} catch (error) {
+			if (error instanceof NotLaneMetroError || !metro.isProcessRunning(pid))
+				return true;
+			throw error;
+		}
+		const deadline =
+			now() + (force ? METRO_KILL_GRACE_MS : METRO_STOP_GRACE_MS);
+		while (metro.isProcessRunning(pid) && now() < deadline) await wait(100);
+		if (!metro.isProcessRunning(pid)) return true;
+	}
+	return false;
+}

@@ -1,12 +1,12 @@
 ---
 name: rndevtools-lanes
 description: >
-  Use RN Devtools for anything involving an iOS Simulator on this Mac: running
-  a React Native worktree or branch on its own Simulator (lanes with a leased
-  Metro port, so agents never collide on 8081 or a shared device), taking a
-  screenshot of a Simulator, tapping, swiping, or typing on it, pressing its
-  home or lock button, checking which Simulators exist and which other agents
-  hold them, launching or deep-linking the dev client, finding out whether the
+  Use RN Devtools for Android emulators and iOS Simulators on this Mac. Use the
+  android tool for AVDs, APK installation, Expo launches and gestures. Use iOS
+  lanes for running a React Native branch on its own Simulator and Metro port,
+  taking screenshots, tapping, swiping, typing, pressing home or lock,
+  checking which Simulators exist and which agents hold them, launching or
+  deep-linking the dev client, finding out whether the
   native build is installed or cached, and cleaning up. Trigger on requests
   like "run this branch", "open the simulator", "screenshot the simulator",
   "tap X on the device", "start the app for my worktree", "restart the app",
@@ -17,7 +17,7 @@ description: >
 
 # RN Devtools lanes
 
-> If an `rndevtools` MCP server is connected, its tools (`lane`, `simulators`,
+> If an `rndevtools` MCP server is connected, its tools (`android`, `lane`, `simulators`,
 > `capture`, `input`, …) are the same commands as the CLI below with the same
 > arguments; prefer them, and read this skill for the workflow. The CLI remains
 > the fallback when no MCP server is registered. On the command line an
@@ -30,13 +30,50 @@ description: >
 > `rndevtools lane`, reads a JSON command from stdin unless that is a
 > terminal: pass its flags instead.
 
+## Android emulators
+
+Use the `android` tool for Android. The `lane`, `native`, `simulator`, `input`,
+and `capture` tools below target iOS. Keep one agent session per Android lane.
+If your client provides no session ID, your MCP process owns the lane. Use
+`down` before restarting MCP. After a restart, stop the old lane in the
+desktop before recreating it. Chats without IDs that share one MCP server
+also share its Android owner.
+
+1. Run `rndevtools android --operation ls`. If no Android Virtual Device (AVD)
+   is available, check Android Studio's Device Manager and SDK tools.
+2. Check the app's Android package and scheme in
+   `.rndevtools.json` under `lane.android`. Static Expo fallback values are
+   `expo.android.package` and `expo.scheme` in `app.json`. For dynamic Expo
+   apps supply the matching development client values explicitly.
+3. Run `rndevtools android --operation up --worktree "$PWD"` from the app
+   directory. Omit both selectors to pick a stopped AVD. For a device the
+   user named, supply either `--avd` or the running emulator's exact `--serial`.
+   Use `rndevtools android --operation status --worktree "$PWD"` to recover
+   the serial without relaunching. Attach an external viewer only to that
+   serial and use one input controller at a time. Set `SERIAL` to that serial.
+4. If a dev client is missing, start with `--launch=false` and install a
+   trusted APK with `rndevtools android --operation install --serial "$SERIAL" --apk "$APK"`.
+   Then run `rndevtools android --operation launch --worktree "$PWD"`.
+   Respect the project's build policy. This tool never builds an APK.
+5. Use
+   `rndevtools android --operation capture --serial "$SERIAL"` to check the
+   screen, then `rndevtools android --operation input --serial "$SERIAL" --kind tap --x 0.5 --y 0.4`
+   or choose `swipe`, `home`, or `back`. Tap and swipe use 0..1 ratios from
+   the top left. Send `kind` and other flags without leading dashes to MCP.
+6. Release your lane with `rndevtools android --operation down --worktree "$PWD"`.
+   This stops its Metro and leaves the emulator running. Only shut down an
+   idle emulator you started, using the exact serial. Avoid direct adb commands,
+   port changes, or starting Metro yourself.
+
+## iOS Simulators
+
 A **lane** is one git worktree running on one Simulator, served by one Metro on
 a port the desktop leased for it. Lanes are how several branches, and the agents
 working on them, run side by side without fighting over port 8081 or a shared
 Simulator. The RN Devtools desktop app owns every lane; this CLI talks to it over
 a private local socket.
 
-## Prerequisites
+## iOS prerequisites
 
 - RN Devtools is running on this Mac (`rndevtools doctor` succeeds).
 - Pass the absolute **app directory** inside the git worktree, such as

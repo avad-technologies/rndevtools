@@ -626,20 +626,17 @@ button:disabled {
 	font-variant-numeric: tabular-nums;
 }
 
-/* Keep Settings in reach when both setup and an update are visible. */
+/* Keep Settings in reach with ten tools, the checklist and an update. */
 @media (max-height: 780px) {
-	.simulator-sidebar:has(.desktop-update) .tool-group + .tool-group {
-		margin-top: 5px;
-	}
-
-	.simulator-sidebar:has(.desktop-update) .tool-group-label {
-		padding-block: 2px 3px;
-	}
-
+	.simulator-sidebar .tool-group + .tool-group { margin-top: 4px; }
+	.simulator-sidebar .tool-group-label { padding-block: 2px 3px; }
+	.simulator-sidebar .tool-nav-item { height: 28px; min-height: 28px; }
+	.simulator-sidebar .desktop-sidebar-content { padding-block: 4px; }
 	.simulator-sidebar:has(.desktop-update) .tool-nav-item {
-		height: 28px;
-		min-height: 28px;
+		height: 26px;
+		min-height: 26px;
 	}
+	.simulator-sidebar:has(.desktop-update) .desktop-sidebar-footer { gap: 4px; }
 }
 
 .broker-summary {

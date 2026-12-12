@@ -802,7 +802,7 @@ func TestOnlyToolsThatOnlyObserveAreReadOnly(t *testing.T) {
 		readOnly[tool.Name] = tool.Annotations["readOnlyHint"] == true
 	}
 	// jobs can cancel another session's job; slimming applies profiles.
-	for _, name := range []string{"simulator", "jobs", "slimming", "lane", "input", "act", "claim", "release", "record", "network", "recipe", "native", "supabase"} {
+	for _, name := range []string{"simulator", "android", "jobs", "slimming", "lane", "input", "act", "claim", "release", "record", "network", "recipe", "native", "supabase"} {
 		if readOnly[name] {
 			t.Errorf("%s changes state but is marked read-only", name)
 		}

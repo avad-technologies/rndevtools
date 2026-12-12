@@ -1,4 +1,5 @@
 import type { AgentBridge } from '../shared/agent-protocol';
+import type { AndroidBridge } from '../shared/android-protocol';
 import type { AppearanceBridge } from '../shared/appearance-protocol';
 import type { BuildInsightsBridge } from '../shared/build-insights-protocol';
 import type { FailureBridge } from '../shared/failure-protocol';
@@ -15,6 +16,7 @@ import type { UpdateBridge } from '../shared/update-protocol';
 declare global {
 	interface Window {
 		rnDevtools?: DesktopBridge &
+			AndroidBridge &
 			FailureBridge &
 			AppearanceBridge &
 			UpdateBridge &
