@@ -1,5 +1,25 @@
 # Changelog
 
+## Desktop 0.3.0 preview
+
+- Run Android emulators alongside iOS Simulators. The desktop, CLI and MCP
+  can lease a stopped virtual device, install an APK, launch an Expo development
+  client, send input, capture the screen and release the worktree.
+- Keep Metro, devices and ownership separate across agent sessions. Inspect a
+  lane with read-only status and attach an embedded viewer to the same device.
+  Use one input controller at a time.
+- Check worktree-specific Expo settings and the native cache before building.
+  Reject conflicting environment settings and preserve the requested backend
+  in recovery commands.
+- Resume onboarding, navigate setup by keyboard, and retry failed checks.
+  Inspect diagnostics at the minimum window size in either appearance.
+- Install updates from the bottom of the sidebar. The app verifies the disk
+  image, signature and Gatekeeper status before replacing the current copy.
+  The original 0.2.1 preview needs a manual upgrade.
+- Support native Supabase CLI 3.6.0, 3.5.0 and 2.121.0 without Docker. The
+  integration remains opt-in. Use a TOML project for managed stacks.
+- Update SimSlim to 0.16.0, Electron to 45.6.1 and the Expo example to SDK 58.
+
 ## 0.2.0 (unreleased)
 
 ### `@rndevtools/core`, `@rndevtools/react-native`

@@ -31,14 +31,26 @@ the tools.
 The download includes the desktop and native helpers. It needs no local
 signing certificate, Go, Swift build tools, or HeroUI Pro token. The script
 uses the selected user's normal macOS session and agent permission settings.
-RN Devtools 0.2.1 sets up both agents' MCP and skills and installs Codex command
+The default installer sets up both agents' MCP and skills and installs Codex command
 rules. To build or run changes to RN Devtools itself, see
 [local desktop development](../apps/desktop/README.md#run-locally).
 
+To keep existing shell rules, hooks and simulator viewers, install the DMG
+manually and run the bundled CLI with the following options. Adjust the path
+if you installed it in your home directory.
+
+```sh
+"/Applications/RN Devtools.app/Contents/Resources/native/rndevtools" setup --agents codex,claude --no-hook
+```
+
 ## Prerequisites
 
-- Full Xcode, an accepted Xcode license, and an available iOS Simulator runtime.
+- For iOS, full Xcode, an accepted Xcode license, and an available iOS Simulator runtime.
   Use **Get started → Check your Mac** to select Xcode and check its runtime.
+- For Android in 0.3.0 and later, install Android SDK Platform-Tools and
+  Android Emulator and create an Android Virtual Device. Under **Simulator →
+  Android**, choose a stopped device and install your development APK.
+  See [Android emulators](../apps/desktop/README.md#android-emulators).
 - The consuming project's Node version, package manager, and installed
   dependencies. Confirm `node --version` in a new Terminal. RN Devtools checks
   for an executable Node in the workspace or on PATH before starting a lane.
@@ -62,7 +74,7 @@ Use **Get started → Choose extras → Coding agents → Set up**, or run:
 
 Restart the coding agent after registration to load the MCP configuration and
 Codex command rules. If using the short command in Terminal, put
-`~/.local/bin` on the shell PATH. RN Devtools 0.2.1's default Codex setup needs
+`~/.local/bin` on the shell PATH. The default Codex setup in 0.2.1 and later needs
 no hook review. With 0.2.0, use the install script above for hook-free setup.
 Use `rndevtools setup --agents codex --remove-codex-hooks` to switch an older
 installation to command rules alone. Run
@@ -103,7 +115,7 @@ and sign in to Codex CLI with ChatGPT or Claude Code with Claude.ai to use the
 ## Prove two independent lanes
 
 The 0.2.1 preview predates worktree settings and read-only lane status.
-Use a matching newer desktop and CLI for the workflow below. Confirm
+Use the 0.3.0 desktop and its bundled CLI for the workflow below. Confirm
 `result.laneFeatures` in `rndevtools doctor`. See the
 [lane setup guide](../apps/desktop/README.md#app-configuration-for-lanes)
 for dynamic Expo projects and sharing a Simulator with an embedded viewer.

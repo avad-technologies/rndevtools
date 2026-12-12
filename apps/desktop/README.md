@@ -298,9 +298,9 @@ Planning never invokes a provider's download or cleanup hook.
 ### Share a Simulator with an embedded viewer
 
 Use the CLI bundled with the running desktop. In `rndevtools doctor`, check
-`result.laneFeatures.status` and `result.laneFeatures.worktreeConfig`. The
-0.2.1 preview predates these features. Changing the CLI alone cannot upgrade
-the running desktop.
+`result.laneFeatures.status` and `result.laneFeatures.worktreeConfig`. Use the
+0.3.0 desktop and its bundled CLI. The original 0.2.1 preview needs a manual
+DMG upgrade before the desktop can offer updates.
 
 1. Run `rndevtools agents` and `rndevtools lane --operation ls`. To observe an
    existing lane, skip straight to step 3. Only the owner should start an app,
