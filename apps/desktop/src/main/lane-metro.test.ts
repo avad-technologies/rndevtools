@@ -1,5 +1,6 @@
 import {
 	type ChildProcess,
+	execFileSync,
 	type SpawnOptions,
 	spawn,
 } from 'node:child_process';
@@ -167,18 +168,13 @@ describe('Metro launch', () => {
 		);
 	});
 
-	it('loads only declared app variables and keeps backend overrides above them', async () => {
-		await declareProjectEnv([
-			'EXAMPLE_VARIANT',
-			'EXPO_PUBLIC_API_URL',
-			'EXPO_PUBLIC_FLAVOR',
-		]);
+	it('loads only declared app variables, beside the names the environment and the backend own', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT', 'EXPO_PUBLIC_API_URL']);
 		await writeFile(
 			path.join(root, '.env.local'),
 			[
 				'EXAMPLE_VARIANT=development',
 				'EXPO_PUBLIC_API_URL=https://preview.example.com',
-				'EXPO_PUBLIC_FLAVOR=worktree',
 				'EXAMPLE_AUTH_TOKEN=upload-credential',
 				'EXPO_PUBLIC_UNDECLARED=ignored',
 			].join('\n')
@@ -192,13 +188,16 @@ describe('Metro launch', () => {
 		});
 		await launch(metro, {
 			metroEnv: { EXPO_PUBLIC_FLAVOR: 'pinned' },
-			laneEnv: { EXPO_PUBLIC_API_URL: 'http://127.0.0.1:54321' },
+			laneEnv: { EXPO_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321' },
 		});
 		const env = spawned[0]?.options.env;
+		// The worktree's own file wins over what the desktop inherited; a name
+		// is the app's, the environment's or the backend's, never two of them.
 		expect(env).toMatchObject({
 			EXAMPLE_VARIANT: 'development',
+			EXPO_PUBLIC_API_URL: 'https://preview.example.com',
 			EXPO_PUBLIC_FLAVOR: 'pinned',
-			EXPO_PUBLIC_API_URL: 'http://127.0.0.1:54321',
+			EXPO_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321',
 			EXPO_NO_DOTENV: '1',
 		});
 		expect(env).not.toHaveProperty('EXAMPLE_AUTH_TOKEN');
@@ -233,24 +232,312 @@ describe('Metro launch', () => {
 			await writeFile(path.join(root, '.env.local'), `${name}=value\n`);
 			const { metro, spawned } = supervisor({ PATH: nodeBin });
 			await expect(launch(metro)).rejects.toThrow(
-				`Lane variable ${name} cannot be loaded from .env.local`
+				`.rndevtools.json lane.envNames lists ${name}, which`
 			);
 			expect(spawned).toHaveLength(0);
 		}
 	);
 
+	it("refuses a declared name the lane's environment sets in metroEnv", async () => {
+		await declareProjectEnv(['EXPO_PUBLIC_FLAVOR']);
+		await writeFile(
+			path.join(root, '.env.local'),
+			'EXPO_PUBLIC_FLAVOR=worktree\n'
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		const metroEnv = { EXPO_PUBLIC_FLAVOR: 'pinned' };
+		const refusal =
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_FLAVOR, which the lane's environment sets in metroEnv. Remove it from lane.envNames.";
+		await expect(
+			metro.checkStart({ worktreePath: root, metroEnv })
+		).rejects.toThrow(refusal);
+		await expect(launch(metro, { metroEnv })).rejects.toThrow(refusal);
+		expect(spawned).toEqual([]);
+	});
+
+	it('refuses a declared name the local backend sets, named before boot or given at the spawn', async () => {
+		await declareProjectEnv([
+			'EXPO_PUBLIC_SUPABASE_URL',
+			'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+		]);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		const refusal =
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.";
+		// Before boot, with no .env.local yet: the backend owns the name, so
+		// the file is not asked for it.
+		await expect(
+			metro.checkStart({
+				worktreePath: root,
+				backendEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+			})
+		).rejects.toThrow(refusal);
+		// Every name the backend sets, in one refusal.
+		await expect(
+			metro.checkStart({
+				worktreePath: root,
+				backendEnvNames: [
+					'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+					'EXPO_PUBLIC_SUPABASE_URL',
+				],
+			})
+		).rejects.toThrow(
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, which the local backend sets when it serves a lane. To use the local backend, remove them from lane.envNames and from the app's .env files; to keep the app's values, start the lane with backend auto or off."
+		);
+		await writeFile(
+			path.join(root, '.env.local'),
+			[
+				'EXPO_PUBLIC_SUPABASE_URL=https://example.supabase.co',
+				'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_hosted_example',
+			].join('\n')
+		);
+		// At the spawn, the values the backend gave this Metro say so.
+		await expect(
+			launch(metro, {
+				laneEnv: { EXPO_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321' },
+			})
+		).rejects.toThrow(refusal);
+		expect(spawned).toEqual([]);
+		// Without the backend, the app's own values load.
+		await launch(metro);
+		expect(spawned[0]?.options.env).toMatchObject({
+			EXPO_PUBLIC_SUPABASE_URL: 'https://example.supabase.co',
+			EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_hosted_example',
+		});
+	});
+
+	it('reads a name lane.envNames lists twice as one name', async () => {
+		await declareProjectEnv([
+			'EXPO_PUBLIC_SUPABASE_URL',
+			'EXAMPLE_VARIANT',
+			'EXPO_PUBLIC_SUPABASE_URL',
+		]);
+		const { metro } = supervisor({ PATH: nodeBin });
+		await expect(
+			metro.checkStart({
+				worktreePath: root,
+				backendEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+			})
+		).rejects.toThrow(
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off."
+		);
+	});
+
+	it('refuses a name no lane may list before the names the local backend sets', async () => {
+		// The backend's refusal offers backend auto or off, which would only
+		// meet this one.
+		await declareProjectEnv(['EXPO_PUBLIC_SUPABASE_URL', 'EXAMPLE_AUTH_TOKEN']);
+		const { metro } = supervisor({ PATH: nodeBin });
+		await expect(
+			metro.checkStart({
+				worktreePath: root,
+				backendEnvNames: ['EXPO_PUBLIC_SUPABASE_URL'],
+			})
+		).rejects.toThrow(
+			'.rndevtools.json lane.envNames lists EXAMPLE_AUTH_TOKEN, which names a credential, and credentials never reach Metro. Remove it from lane.envNames.'
+		);
+	});
+
 	it('preflights a missing dotenv file or declared variable before spawning', async () => {
 		await declareProjectEnv(['EXAMPLE_VARIANT']);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
-		const input = { worktreePath: root };
-		await expect(metro.checkStart(input)).rejects.toThrow(
-			'Populate the app worktree’s .env.local'
+		const refusal = () =>
+			metro.checkStart({ worktreePath: root }).then(
+				() => undefined,
+				(caught: unknown) => (caught as Error).message
+			);
+		expect(await refusal()).toBe(
+			'Populate the app worktree’s .env.local with its declared lane variables: EXAMPLE_VARIANT. RN Devtools requires a regular file of at most 256 KiB.'
 		);
 		await writeFile(path.join(root, '.env.local'), 'EXAMPLE_VARIANT=\n');
-		await expect(metro.checkStart(input)).rejects.toThrow(
-			'App .env.local is missing lane variables: EXAMPLE_VARIANT'
+		expect(await refusal()).toBe(
+			'App .env.local is missing lane variables: EXAMPLE_VARIANT. Set them there, or remove them from lane.envNames in .rndevtools.json.'
 		);
 		expect(spawned).toHaveLength(0);
+	});
+
+	it('tells a .env.local it may not read apart from a missing one', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		const elsewhere = path.join(root, 'shared.env');
+		await writeFile(elsewhere, 'EXAMPLE_VARIANT=development\n');
+		await symlink(elsewhere, path.join(root, '.env.local'));
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await expect(metro.checkStart({ worktreePath: root })).rejects.toThrow(
+			"The app worktree's .env.local is a symlink. RN Devtools reads only a regular file there for the variables .rndevtools.json lists in lane.envNames."
+		);
+		expect(spawned).toHaveLength(0);
+	});
+
+	it.skipIf(process.getuid?.() === 0)(
+		'names the error code of a .env.local it cannot read',
+		async () => {
+			await declareProjectEnv(['EXAMPLE_VARIANT']);
+			const dotenv = path.join(root, '.env.local');
+			await writeFile(dotenv, 'EXAMPLE_VARIANT=development\n');
+			await chmod(dotenv, 0o000);
+			try {
+				const { metro, spawned } = supervisor({ PATH: nodeBin });
+				expect(await bothRefusals(metro)).toEqual([
+					"The app worktree's .env.local could not be read (EACCES).",
+					"The app worktree's .env.local could not be read (EACCES).",
+				]);
+				expect(spawned).toEqual([]);
+			} finally {
+				await chmod(dotenv, 0o600);
+			}
+		}
+	);
+
+	/**
+	 * Both ways a start reads .env.local: the preflight and the spawn, one
+	 * after the other, so neither rejects before it has a handler.
+	 */
+	async function bothRefusals(
+		metro: ReturnType<typeof supervisor>['metro']
+	): Promise<Array<string | undefined>> {
+		const messages: Array<string | undefined> = [];
+		for (const attempt of [
+			() => metro.checkStart({ worktreePath: root }),
+			() => launch(metro),
+		]) {
+			messages.push(
+				await attempt().then(
+					() => undefined,
+					(caught: unknown) => (caught as Error).message
+				)
+			);
+		}
+		return messages;
+	}
+
+	it.each([
+		[
+			'a symlink out of the worktree',
+			"The app worktree's .env.local is a symlink. RN Devtools reads only a regular file there for the variables .rndevtools.json lists in lane.envNames.",
+		],
+		[
+			'a FIFO',
+			"The app worktree's .env.local is not a regular file. RN Devtools reads only a regular file there for the variables .rndevtools.json lists in lane.envNames.",
+		],
+		[
+			'a directory',
+			"The app worktree's .env.local is not a regular file. RN Devtools reads only a regular file there for the variables .rndevtools.json lists in lane.envNames.",
+		],
+		[
+			'over 256 KiB',
+			"The app worktree's .env.local is larger than 256 KiB. RN Devtools reads at most 256 KiB there for the variables .rndevtools.json lists in lane.envNames.",
+		],
+	] as const)(
+		'refuses a .env.local that is %s, before spawning and without its values',
+		async (kind, message) => {
+			await declareProjectEnv(['EXAMPLE_VARIANT']);
+			const dotenv = path.join(root, '.env.local');
+			const line = 'EXAMPLE_VARIANT=outside-value-0123456789\n';
+			const outside = await mkdtemp(
+				path.join(os.tmpdir(), 'rndevtools-outside-')
+			);
+			try {
+				if (kind === 'a symlink out of the worktree') {
+					await writeFile(path.join(outside, 'secrets.env'), line);
+					await symlink(path.join(outside, 'secrets.env'), dotenv);
+				} else if (kind === 'a FIFO') {
+					execFileSync('/usr/bin/mkfifo', [dotenv]);
+				} else if (kind === 'a directory') {
+					await mkdir(dotenv);
+				} else {
+					await writeFile(dotenv, `${line}#${'x'.repeat(256 * 1024)}\n`);
+				}
+				const { metro, spawned } = supervisor({ PATH: nodeBin });
+				expect(await bothRefusals(metro)).toEqual([message, message]);
+				expect(spawned).toEqual([]);
+			} finally {
+				await rm(outside, { recursive: true, force: true });
+			}
+		}
+	);
+
+	it('reads a .env.local of exactly 256 KiB', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		const line = 'EXAMPLE_VARIANT=development\n#';
+		await writeFile(
+			path.join(root, '.env.local'),
+			`${line}${'x'.repeat(256 * 1024 - line.length)}`
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await launch(metro);
+		expect(spawned[0]?.options.env).toMatchObject({
+			EXAMPLE_VARIANT: 'development',
+		});
+	});
+
+	it.each([
+		['no line', 'EXAMPLE_OTHER=present\n'],
+		['an empty value', 'EXAMPLE_VARIANT=\n'],
+		['a quoted blank', 'EXAMPLE_VARIANT=""\n'],
+		['only whitespace', 'EXAMPLE_VARIANT="   "\n'],
+	])('counts a declared variable with %s as missing', async (_kind, text) => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		await writeFile(path.join(root, '.env.local'), text);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		expect(await bothRefusals(metro)).toEqual([
+			'App .env.local is missing lane variables: EXAMPLE_VARIANT. Set them there, or remove them from lane.envNames in .rndevtools.json.',
+			'App .env.local is missing lane variables: EXAMPLE_VARIANT. Set them there, or remove them from lane.envNames in .rndevtools.json.',
+		]);
+		expect(spawned).toEqual([]);
+	});
+
+	it.each([
+		[
+			'a Supabase secret key',
+			'sb_secret_example0123456789',
+			'Lane variable EXPO_PUBLIC_EXAMPLE holds a secret key or a URL with a password, and those never reach Metro.',
+		],
+		[
+			'a URL with a password',
+			'postgresql://postgres:example-password@127.0.0.1:54322/postgres',
+			'Lane variable EXPO_PUBLIC_EXAMPLE holds a secret key or a URL with a password, and those never reach Metro.',
+		],
+		[
+			'over 1,024 characters',
+			`example-long-value-${'x'.repeat(1_006)}`,
+			'Lane variable EXPO_PUBLIC_EXAMPLE must be a string of at most 1024 characters.',
+		],
+	])(
+		'refuses a declared value that is %s, naming only the variable',
+		async (_kind, value, message) => {
+			await declareProjectEnv(['EXPO_PUBLIC_EXAMPLE']);
+			await writeFile(
+				path.join(root, '.env.local'),
+				`EXPO_PUBLIC_EXAMPLE=${value}\n`
+			);
+			const { metro, spawned } = supervisor({ PATH: nodeBin });
+			expect(await bothRefusals(metro)).toEqual([message, message]);
+			expect(spawned).toEqual([]);
+		}
+	);
+
+	it('reads a value of exactly 1,024 characters', async () => {
+		await declareProjectEnv(['EXPO_PUBLIC_EXAMPLE']);
+		const value = 'v'.repeat(1_024);
+		await writeFile(
+			path.join(root, '.env.local'),
+			`EXPO_PUBLIC_EXAMPLE=${value}\n`
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await launch(metro);
+		expect(spawned[0]?.options.env?.EXPO_PUBLIC_EXAMPLE).toBe(value);
+	});
+
+	it('reads a .env.local an editor saved with a byte order mark', async () => {
+		await declareProjectEnv(['EXAMPLE_VARIANT']);
+		await writeFile(
+			path.join(root, '.env.local'),
+			'\uFEFFEXAMPLE_VARIANT=development\n'
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		await launch(metro);
+		expect(spawned[0]?.options.env).toMatchObject({
+			EXAMPLE_VARIANT: 'development',
+		});
 	});
 
 	it('rejects an upload credential even if the app lists it', async () => {
@@ -261,9 +548,179 @@ describe('Metro launch', () => {
 		);
 		const { metro, spawned } = supervisor({ PATH: nodeBin });
 		await expect(launch(metro)).rejects.toThrow(
-			'Lane variable EXAMPLE_AUTH_TOKEN cannot be loaded from .env.local'
+			'.rndevtools.json lane.envNames lists EXAMPLE_AUTH_TOKEN, which names a credential, and credentials never reach Metro. Remove it from lane.envNames.'
 		);
 		expect(spawned).toHaveLength(0);
+	});
+
+	/** The refusal checkStart gives for the one name `name` in lane.envNames. */
+	async function declaredRefusal(
+		name: string,
+		environment: NodeJS.ProcessEnv = { PATH: nodeBin }
+	) {
+		await declareProjectEnv([name]);
+		const { metro, spawned } = supervisor(environment);
+		const error = await metro.checkStart({ worktreePath: root }).then(
+			() => undefined,
+			(caught: unknown) => caught as Error
+		);
+		expect(spawned).toEqual([]);
+		return error?.message;
+	}
+
+	it("refuses a declared name every lane's Metro gets from RN Devtools, before reading the file", async () => {
+		// No .env.local: the name is refused before the file is read.
+		for (const name of [
+			'NODE_ENV',
+			'EXPO_NO_DOTENV',
+			'EXPO_NO_INTERACTIVE',
+			'EXPO_NO_DEV_MENU',
+			'EXPO_UNSTABLE_BONJOUR',
+			'NODE_OPTIONS',
+			'CI',
+			'RCT_METRO_PORT',
+		]) {
+			expect(await declaredRefusal(name)).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which RN Devtools sets on every lane's Metro. Remove it from lane.envNames.`
+			);
+		}
+	});
+
+	it('refuses a declared name Expo refuses to load from an .env file', async () => {
+		// One name per kind @expo/env 2.4.3 refuses on macOS.
+		for (const name of [
+			'DYLD_INSERT_LIBRARIES',
+			'DYLD_EXAMPLE_PATH',
+			'LD_PRELOAD',
+			'SSLKEYLOGFILE',
+			'NODE_TLS_REJECT_UNAUTHORIZED',
+			'NODE_EXTRA_CA_CERTS',
+			'BUN_RUNTIME_TRANSPILER_CACHE_PATH',
+			'BASH_ENV',
+			'GIT_SSH_COMMAND',
+			'PERL5OPT',
+			'PYTHONPATH',
+			'RUBYOPT',
+			'JAVA_TOOL_OPTIONS',
+			'PATH',
+			'HOME',
+			'TMPDIR',
+			'SHELL',
+			'EDITOR',
+			'XDG_CONFIG_HOME',
+			'DIRENV_FILE',
+			'NPM_CONFIG_REGISTRY',
+			'EXPO_UNSAFE_DOTENV_KEYS',
+		]) {
+			expect(await declaredRefusal(name)).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which Expo refuses to load from .env files. Remove it from lane.envNames.`
+			);
+		}
+	});
+
+	it('refuses a declared name Expo CLI or Node reads only as it starts', async () => {
+		// Expo CLI 57 reads these only from the environment it started with,
+		// and Node reads OPENSSL_CONF as it starts: a lane would hand them over.
+		for (const name of [
+			'EXPO_OVERRIDE_METRO_CONFIG',
+			'EXPO_PACKAGER_PROXY_URL',
+			'EXPO_UNSTABLE_MCP_SERVER',
+			'EXPO_UNIVERSE_DIR',
+			'OPENSSL_CONF',
+		]) {
+			expect(await declaredRefusal(name)).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which Expo CLI or Node reads only as it starts, never from an .env file. Remove it from lane.envNames.`
+			);
+		}
+	});
+
+	it('refuses a declared credential or agent session name before reading the file', async () => {
+		for (const name of [
+			'EXAMPLE_SECRET',
+			'EXAMPLE_DATABASE_URL',
+			'EXAMPLE_ACCESS_TOKEN',
+			'EXAMPLE_AUTH_TOKEN_V2',
+		]) {
+			expect(await declaredRefusal(name)).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which names a credential, and credentials never reach Metro. Remove it from lane.envNames.`
+			);
+		}
+		for (const name of ['CLAUDE_CODE_SESSION_ID', 'EXAMPLE_AGENT_TOKEN']) {
+			expect(
+				await declaredRefusal(name, {
+					PATH: nodeBin,
+					RNDEVTOOLS_CHILD_ENV_STRIP: 'EXAMPLE_AGENT_*',
+				})
+			).toBe(
+				`.rndevtools.json lane.envNames lists ${name}, which RN Devtools keeps out of every lane's Metro. Remove it from lane.envNames.`
+			);
+		}
+	});
+
+	it('refuses a NUL before spawning without quoting any values', async () => {
+		await declareProjectEnv(['EXPO_PUBLIC_EXAMPLE_KEY']);
+		await writeFile(
+			path.join(root, '.env.local'),
+			'EXPO_PUBLIC_EXAMPLE_KEY=pk_example_value_0123456789\u0000tail\n'
+		);
+		const { metro, spawned } = supervisor({ PATH: nodeBin });
+		for (const attempt of [
+			() => metro.checkStart({ worktreePath: root }),
+			() => launch(metro),
+		]) {
+			const error = await attempt().then(
+				() => undefined,
+				(caught: unknown) => caught as Error
+			);
+			expect(error?.message).toBe(
+				"The app's .env.local contains a control character. Use a plain text file."
+			);
+		}
+		expect(spawned).toEqual([]);
+	});
+
+	it('reports a spawn Node refuses without quoting the environment it was given', async () => {
+		// Node checks a spawn's command and environment before it creates a
+		// process, and its message quotes the value it refused.
+		const metro = createMetroSupervisor({
+			environment: { PATH: nodeBin },
+			toolPath: inheritedToolPath,
+			spawnProcess: spawn,
+		});
+		const error = await launch(metro, {
+			metroEnv: { EXAMPLE_FLAG: 'example-flag-value\u0000tail' },
+		}).then(
+			() => undefined,
+			(caught: unknown) => caught as Error
+		);
+		expect(error?.message).toBe(
+			'Metro could not start: Node refused to spawn it (ERR_INVALID_ARG_VALUE).'
+		);
+		expect(error?.cause).toBeUndefined();
+		expect(String(error?.stack)).not.toContain('example-flag-value');
+	});
+
+	it('keeps only a well-formed code from a spawn that throws', async () => {
+		const thrown = Object.assign(
+			new Error("Received 'pk_example_value_0123456789'"),
+			{ code: 'pk_example_value_0123456789 quoted' }
+		);
+		const metro = createMetroSupervisor({
+			environment: { PATH: nodeBin },
+			toolPath: inheritedToolPath,
+			spawnProcess: () => {
+				throw thrown;
+			},
+		});
+		const error = await launch(metro).then(
+			() => undefined,
+			(caught: unknown) => caught as Error
+		);
+		expect(error?.message).toBe(
+			'Metro could not start: Node refused to spawn it.'
+		);
+		expect(error?.cause).toBeUndefined();
+		expect(String(error?.stack)).not.toContain('pk_example_value');
 	});
 
 	it.each([
@@ -1823,6 +2280,28 @@ describe('laneEnvProblem', () => {
 		expect(laneEnvProblem({ SUPABASE_SERVICE_ROLE_KEY: 'x' })).toMatch(
 			/names a credential/
 		);
+	});
+
+	it('refuses a control character in a value by name, keeping tabs and line breaks', () => {
+		// A NUL would fail the spawn after the Simulator booted, and Node's
+		// error quotes the value.
+		for (const value of [
+			'pk_example_value\u0000tail',
+			'pk_example_value\u001btail',
+			'pk_example_value\u007ftail',
+			'pk_example_value\u0085tail',
+		]) {
+			const problem = laneEnvProblem({ EXPO_PUBLIC_EXAMPLE_KEY: value });
+			expect(problem).toBe(
+				'Lane variable EXPO_PUBLIC_EXAMPLE_KEY holds a control character other than a tab or a line break, and Metro takes text only.'
+			);
+			expect(problem).not.toContain('pk_example_value');
+		}
+		expect(
+			laneEnvProblem({
+				EXAMPLE_CERTIFICATE: 'line one\nline two\r\n\tindented',
+			})
+		).toBeUndefined();
 	});
 });
 

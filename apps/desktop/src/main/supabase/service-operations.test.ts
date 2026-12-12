@@ -1283,9 +1283,21 @@ describe('settings', () => {
 		expect(stackOf(h, stackId)?.lanes[0]?.needsMetroRestart).toBe(true);
 		const receipt = await run(h, { kind: 'restart-metro', laneId: LANE_ID });
 		expect(receipt.completed).toBe(true);
+		expect(receipt.message).toBe("Metro restarted with the lane's database.");
 		expect(h.lanes.metroRestarts).toEqual([
 			{ laneId: LANE_ID, reason: 'operator' },
 		]);
+		// A lane whose app came to list a name the backend sets yields at the
+		// restart, since the lane service asks the backend again: its Metro
+		// restarts without the backend's values.
+		h.lanes.restartMetroImpl = async (laneId) => {
+			h.engine.yieldLane(laneId);
+		};
+		const yielded = await run(h, { kind: 'restart-metro', laneId: LANE_ID });
+		expect(yielded.completed).toBe(true);
+		expect(yielded.message).toBe(
+			"Metro restarted without the local backend's values: the app sets a name the backend maps in .rndevtools.json lane.envNames."
+		);
 	});
 });
 

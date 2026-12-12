@@ -57,8 +57,15 @@ import {
 	sanitizeSupabaseDisplayText,
 } from '../shared/supabase-protocol';
 import { waitForJob } from './job-wait';
-import { laneRetryRecovery, laneUpCommand, shellWord } from './lane-agent-text';
 import {
+	laneRetryRecovery,
+	laneUpCommand,
+	laneUpPlaceholder,
+	shellWord,
+} from './lane-agent-text';
+import {
+	BackendOwnedNameError,
+	backendOwnedNameProblem,
 	laneEnvProblem,
 	METRO_KILL_GRACE_MS,
 	METRO_OWNERSHIP_PROOF_TIMEOUT_MS,
@@ -71,6 +78,7 @@ import {
 import type { LaneStore } from './lane-store';
 import {
 	type DiscoveredWorktree,
+	readWorktreeLaneConfig,
 	type WorktreeExpoIdentity,
 	type WorktreeInspectorPort,
 	worktreeInspector,
@@ -87,6 +95,7 @@ import {
 	type LaneBackendEnsureInput,
 	type LaneBackendEnsureResult,
 	type LaneBackendLateAttach,
+	laneBackendYieldedSummary,
 	type SupabaseMetroRestartReason,
 } from './supabase/service-ports';
 
@@ -120,6 +129,10 @@ const METRO_SHUTDOWN_GRACE_MS =
 	2 * METRO_OWNERSHIP_PROOF_TIMEOUT_MS +
 	1_000;
 const MAX_BACKEND_REASON_LENGTH = 1_024;
+/** Why a `required` lane's Metro stopped, for that stop's diagnostics. */
+const BACKEND_FAILED_METRO_STOP = 'Required backend failed to attach';
+const BACKEND_YIELDED_METRO_STOP =
+	'Required backend yielded to a name the app lists';
 
 export type LaneSimulatorPort = {
 	getState: () => SimulatorState;
@@ -154,8 +167,9 @@ export type LaneSlimmingPort = {
  * main. `ensureForLane` answers with a summary instead of rejecting over a
  * backend problem, and adds `lateAttach` (which never rejects) when the
  * backend is still starting. `detachLane` drops the lane's hold without
- * waiting for anything to stop. `defaultPolicy` is what a start that names
- * no backend gets in that environment.
+ * waiting for anything to stop, and `yieldLane` does for a lane whose app
+ * lists a name the backend sets. `defaultPolicy` is what a start that
+ * names no backend gets in that environment.
  */
 export type LaneBackendPort = {
 	ensureForLane: (
@@ -163,7 +177,20 @@ export type LaneBackendPort = {
 		signal?: AbortSignal
 	) => Promise<LaneBackendEnsureResult>;
 	detachLane: (laneId: string) => void;
+	/**
+	 * Drops the hold of a lane the lane service found takes a name the
+	 * backend sets from its app, and keeps the backend from restoring it.
+	 * A port without it is told through detachLane.
+	 */
+	yieldLane?: (laneId: string) => void;
 	defaultPolicy: (environmentId: string) => 'auto' | 'off';
+	/**
+	 * The app variables the backend may set on a lane (the policy's mapped
+	 * names), or none where it never serves one. The Metro preflight of a
+	 * `required` lane refuses an app's declared name among them before a
+	 * Simulator boots.
+	 */
+	appEnvNames?: () => readonly string[];
 	/** The worktree's Supabase project for the start form, when known. */
 	describeWorktree?: (worktreePath: string) => LaneWorktreeSupabase | undefined;
 	/** Cached health projection only: no probes or recursive state assembly. */
@@ -196,7 +223,11 @@ type LaneBackendRecord = {
 	summary: LaneBackendSummary;
 	/** What the lane's current Metro was spawned with; never stored or echoed. */
 	env?: BackendEnv | undefined;
-	/** Bumped by every new answer, so an older late attach knows it lost. */
+	/**
+	 * New with every answer, and never taken again, not even by the lane's
+	 * next record once a release forgot this one: an older late attach
+	 * knows it lost.
+	 */
 	generation: number;
 	/** A dev-client launch held back until the backend is ready. */
 	deferredLaunch: boolean;
@@ -208,12 +239,24 @@ type LaneBackendRecord = {
 	metro?: 'restarted' | 'unchanged' | 'needs-restart' | undefined;
 	/** The lane's own word on its backend, such as a restart that failed. */
 	note?: string | undefined;
+	/**
+	 * Set when a refused ask let go of the lane, which then holds no stack:
+	 * a Metro restart holds none for it (#restartMetroNow). Its next lane up
+	 * that goes through (#runningPolicy) ends it, with a record without it
+	 * or, for `off`, none. An ask refused again lets go of the lane again,
+	 * with a record and mark of its own; any other lane up that does not go
+	 * through keeps this record.
+	 */
+	unheld?: true | undefined;
 };
 
 /** An ensure in flight; its answer never rejects. */
 type PendingBackend = {
+	laneId: string;
 	policy: 'auto' | 'required';
 	answer: Promise<LaneBackendEnsureResult>;
+	/** The names the app listed in lane.envNames when the ensure began. */
+	declared: Promise<readonly string[]>;
 };
 
 /** What a lane does with its backend once its Metro is due. */
@@ -225,16 +268,20 @@ type BackendDecision = {
 	late?: Promise<LaneBackendLateAttach> | undefined;
 };
 
-/** A `required` lane start refused over its backend; the receipt carries why. */
+/**
+ * A `required` lane start refused over its backend; the receipt carries
+ * why. `message` stands for the summary's words, for a refusal before boot.
+ */
 class LaneBackendError extends Error {
 	readonly summary: LaneBackendSummary;
 
-	constructor(summary: LaneBackendSummary) {
+	constructor(summary: LaneBackendSummary, message?: string) {
 		const state = summary.reason
 			? `${summary.status} (${summary.reason})`
 			: summary.status;
 		super(
-			`This lane requires its local backend, which is ${state}.${summary.reasonText ? ` ${summary.reasonText}` : ''}`
+			message ??
+				`This lane requires its local backend, which is ${state}.${summary.reasonText ? ` ${summary.reasonText}` : ''}`
 		);
 		this.summary = summary;
 	}
@@ -286,17 +333,17 @@ function quitBySimulatorRestart(lane: Pick<Lane, 'simulatorUdid'>): string {
 
 /**
  * A restart terminates the app by its bundle identifier, which a lane reads
- * from the worktree's app.json only when it starts; without it nothing names
- * the app. A lane that started without one keeps having none, but its app
- * still quits with its Simulator.
+ * from the worktree's .rndevtools.json lane.ios or app.json only when it
+ * starts; without it nothing names the app. A lane that started without one
+ * keeps having none, but its app still quits with its Simulator.
  */
 function restartWithoutBundleIdentifier(
 	lane?: Pick<Lane, 'id' | 'simulatorUdid'>
 ): Error {
 	return new Error(
 		lane
-			? `A restart terminates the app by its bundle identifier, and lane ${lane.id} has none: the worktree's app.json declared no ios.bundleIdentifier when the lane started. To start the app fresh anyway, run ${quitBySimulatorRestart(lane)}, and then this without restart. Or declare it, then replace the lane with \`rndevtools lane --operation down --lane-id ${lane.id}\` and ${LANE_UP}: a new lane's first dev-client launch restarts the app. Or ask the user to quit the app, and run this without restart.`
-			: "A restart terminates the app by its bundle identifier, and the worktree's app.json declares no ios.bundleIdentifier. Declare it there, or run this without restart."
+			? `A restart terminates the app by its bundle identifier, and lane ${lane.id} has none: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started. To start the app fresh anyway, run ${quitBySimulatorRestart(lane)}, and then this without restart. Or set one, then replace the lane with \`rndevtools lane --operation down --lane-id ${lane.id}\` and ${LANE_UP}: a new lane's first dev-client launch restarts the app. Or ask the user to quit the app, and run this without restart.`
+			: "A restart terminates the app by its bundle identifier, and neither the worktree's .rndevtools.json lane.ios nor its app.json names a bundle identifier. Set lane.ios in .rndevtools.json or ios.bundleIdentifier in app.json, or run this without restart."
 	);
 }
 
@@ -343,11 +390,11 @@ export type LaneStartOutcome =
 
 /**
  * What the lane's first dev-client launch says when it had no app to
- * terminate: a lane reads its bundle identifier from app.json only when it
- * starts.
+ * terminate: a lane reads its bundle identifier from .rndevtools.json
+ * lane.ios or app.json only when it starts.
  */
 function firstLaunchUnnamed(lane: Pick<Lane, 'simulatorUdid'>): string {
-	return `The lane's first launch did not restart the app: the worktree's app.json declared no ios.bundleIdentifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run ${quitBySimulatorRestart(lane)}, and launch the lane again; or declare ios.bundleIdentifier in app.json and replace the lane; or ask the user to quit the app.`;
+	return `The lane's first launch did not restart the app: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run ${quitBySimulatorRestart(lane)}, and launch the lane again; or set lane.ios in .rndevtools.json, or ios.bundleIdentifier in app.json, and replace the lane; or ask the user to quit the app.`;
 }
 
 /**
@@ -404,6 +451,11 @@ function envFingerprint(env: BackendEnv | undefined): string {
 			)
 		)
 		.digest('hex');
+}
+
+/** The backend's answer for a lane whose app lists a name it sets. */
+function isYieldedSummary(summary: LaneBackendSummary): boolean {
+	return summary.status === 'skipped' && summary.reason === 'dotenv-shadowed';
 }
 
 /** Unknown values may still be in a surviving Metro; a known empty hash is safe. */
@@ -521,8 +573,11 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  * attach restarts Metro with them and launches. `auto` never fails a lane
  * over its backend. `required` fails the start before Metro spawns when the
  * backend cannot serve the lane, and stops the lane's Metro when a late
- * attach fails. What the lane knows about its backend lives in memory and on
- * the wire only.
+ * attach fails. One name has one owner: an app that lists a name the
+ * backend sets in lane.envNames keeps it, so the backend gives the lane
+ * nothing (laneBackendYieldedSummary) and a `required` start is refused
+ * before its Simulator boots (#backendEnvNames). What the lane knows about
+ * its backend lives in memory and on the wire only.
  */
 export class LaneService {
 	readonly #store: LaneStore;
@@ -564,6 +619,8 @@ export class LaneService {
 	>();
 	/** Each lane's local backend, by lane id. */
 	readonly #backendRecords = new Map<string, LaneBackendRecord>();
+	/** The generation the latest backend record took (#recordBackend). */
+	#backendGeneration = 0;
 	/** Aborted by stop(): work the lanes do on their own ends with it. */
 	readonly #lifecycle = new AbortController();
 	/** Maintenance that has already committed to changing a durable lease. */
@@ -1269,11 +1326,8 @@ export class LaneService {
 		await this.#store.addRepository(repositoryRoot);
 		// What no Simulator can change fails the start before one is picked,
 		// so a start that cannot work never waits on the user for a device.
-		const { identity, slimRequest, backendPolicy } = await this.#checkNewLane(
-			input,
-			appPath ?? worktreePath,
-			environment
-		);
+		const { identity, slimRequest, backendPolicy, declaredEnvNames } =
+			await this.#checkNewLane(input, appPath ?? worktreePath, environment);
 		this.#assertOperationActive(signal);
 
 		// From the inventory to the reservation there is no await: the device
@@ -1353,7 +1407,12 @@ export class LaneService {
 
 		// The backend starts now and comes up while the Simulator boots and
 		// slims; nothing below waits for it until Metro is due.
-		const pending = this.#beginBackend(target, backendPolicy, input.agent);
+		const pending = this.#beginBackend(
+			target,
+			backendPolicy,
+			input.agent,
+			declaredEnvNames
+		);
 		let lane: Lane | undefined;
 		let decision: BackendDecision | undefined;
 		let metroPid: number | undefined;
@@ -1485,7 +1544,7 @@ export class LaneService {
 	/**
 	 * Refuses a new lane for `appDirectory` over what no Simulator changes,
 	 * before one is picked, a device request parked, or a clone made: a
-	 * restart its app.json cannot name the app for (a new lane's first launch
+	 * restart its lane config cannot name the app for (a new lane's first launch
 	 * restarts the app anyway, but one asked to must be able to), a SimSlim
 	 * profile this build cannot apply, a backend this lane cannot have, and a
 	 * desktop environment no Metro starts with. A typo fails at once instead
@@ -1499,6 +1558,8 @@ export class LaneService {
 		identity: WorktreeExpoIdentity;
 		slimRequest: string | undefined;
 		backendPolicy: LaneBackendPolicy;
+		/** The app's lane.envNames, for the backend; none when it is off. */
+		declaredEnvNames: readonly string[];
 	}> {
 		const identity = await this.#worktrees.readExpoIdentity(appDirectory);
 		if (input.restart && input.launch && !identity.bundleIdentifier) {
@@ -1508,11 +1569,68 @@ export class LaneService {
 			? this.#slimRequest(input.slimProfileId)
 			: undefined;
 		const backendPolicy = this.#backendPolicy(input.backend, environment);
-		await this.#metro.checkStart({
+		await this.#checkMetroStart({
 			worktreePath: appDirectory,
 			...(environment.metroEnv ? { metroEnv: environment.metroEnv } : {}),
+			...this.#backendEnvNames(backendPolicy),
 		});
-		return { identity, slimRequest, backendPolicy };
+		const declaredEnvNames =
+			backendPolicy === 'off' ? [] : await this.#declaredEnvNames(appDirectory);
+		return { identity, slimRequest, backendPolicy, declaredEnvNames };
+	}
+
+	/**
+	 * The Metro preflight of a lane start. A `required` lane whose app lists
+	 * a name its backend sets is refused in the preflight's words, as the
+	 * lane's backend refusal: the receipt carries the yield, so whoever
+	 * asked is told that keeping the app's value or using the backend is the
+	 * user's call.
+	 */
+	async #checkMetroStart(
+		input: Parameters<MetroSupervisorPort['checkStart']>[0]
+	): Promise<void> {
+		try {
+			await this.#metro.checkStart(input);
+		} catch (error) {
+			if (error instanceof BackendOwnedNameError) {
+				throw new LaneBackendError(
+					laneBackendYieldedSummary('required', error.envNames),
+					error.message
+				);
+			}
+			throw error;
+		}
+	}
+
+	/**
+	 * The names a `required` lane's backend may set, for the Metro preflight
+	 * to refuse among the app's declared names: none for `auto`, whose
+	 * backend yields to them, for `off`, or for a backend that cannot say.
+	 * The spawn checks the values the lane is actually given either way.
+	 */
+	#backendEnvNames(policy: LaneBackendPolicy): {
+		backendEnvNames?: readonly string[];
+	} {
+		if (policy !== 'required') return {};
+		let names: readonly string[] = [];
+		try {
+			names = this.#backends?.appEnvNames?.() ?? [];
+		} catch {
+			// A backend that cannot say leaves the spawn to find out.
+		}
+		return names.length > 0 ? { backendEnvNames: [...names] } : {};
+	}
+
+	/**
+	 * The names the app lists in lane.envNames now, or none when the file
+	 * cannot say: the Metro start reports a file it cannot use.
+	 */
+	async #declaredEnvNames(appDirectory: string): Promise<readonly string[]> {
+		try {
+			return (await readWorktreeLaneConfig(appDirectory)).envNames ?? [];
+		} catch {
+			return [];
+		}
 	}
 
 	/** Refuses a device someone other than `agent` holds (see LaneDeviceAccessPort). */
@@ -2034,6 +2152,12 @@ export class LaneService {
 		this.#requireLane(lane.id);
 		const metroAlive = this.#isMetroRunning(lane);
 		if (metroAlive) reservation.port = lane.port;
+		const startPolicy = this.#backendPolicy(
+			input.backend ??
+				this.#backendRecords.get(lane.id)?.policy ??
+				lane.backendPolicy,
+			environment
+		);
 		if (!metroAlive) {
 			// A stopped lane's port reads as free to other starts. Claim it before
 			// the first await, and never take it back from a lane that got it
@@ -2047,15 +2171,37 @@ export class LaneService {
 			reservation.port = lane.port;
 			// As for a new lane, a Metro the desktop's environment would refuse
 			// fails the lane up before its Simulator boots or its backend starts.
-			await this.#metro.checkStart({
+			await this.#checkMetroStart({
 				worktreePath: laneAppDirectory(lane),
 				...(environment.metroEnv ? { metroEnv: environment.metroEnv } : {}),
+				...this.#backendEnvNames(startPolicy),
 			});
 			// A separate simulator tool can have taken a dead Metro's port
 			// without a lane reservation. Catch that before boot or backend work.
 			await this.#checkMetroPort(lane);
 			this.#assertOperationActive(signal);
 			this.#requireLane(lane.id);
+		} else {
+			// A running Metro needs no preflight, but a `required` lane whose app
+			// lists a name its backend sets is refused before the Simulator
+			// boots all the same, in the preflight's words.
+			const { backendEnvNames } = this.#backendEnvNames(startPolicy);
+			if (backendEnvNames) {
+				const declared = await this.#declaredEnvNames(laneAppDirectory(lane));
+				this.#assertOperationActive(signal);
+				const current = this.#requireLane(lane.id);
+				const owned = declared.filter((name) => backendEnvNames.includes(name));
+				if (owned.length > 0) {
+					await this.#stopYieldedRequiredMetro(
+						current,
+						laneBackendYieldedSummary('required', owned)
+					);
+					throw new LaneBackendError(
+						laneBackendYieldedSummary('required', owned),
+						backendOwnedNameProblem(owned)
+					);
+				}
+			}
 		}
 		const inventory = await this.#simulator.refresh();
 		const device = inventory.devices.find(
@@ -2097,7 +2243,22 @@ export class LaneService {
 			input.backend ?? previous?.policy ?? lane.backendPolicy,
 			environment
 		);
-		const pending = this.#beginBackend({ ...lane, branch }, policy, lane.agent);
+		// A running Metro skips its start preflight. Re-read after any boot
+		// or slim and fail before asking for a stack if we cannot establish
+		// which variables belong to this app. Reuse this exact snapshot.
+		const declared =
+			policy === 'off'
+				? []
+				: ((await readWorktreeLaneConfig(laneAppDirectory(lane))).envNames ??
+					[]);
+		this.#assertOperationActive(signal);
+		this.#requireLane(lane.id);
+		const pending = this.#beginBackend(
+			{ ...lane, branch },
+			policy,
+			lane.agent,
+			declared
+		);
 		let decision: BackendDecision | undefined;
 		try {
 			decision = pending
@@ -2105,10 +2266,51 @@ export class LaneService {
 				: undefined;
 		} catch (error) {
 			// A required backend that cannot serve the lane fails this lane up;
-			// the lane itself keeps running as it was.
+			// the lane itself keeps running as it was. But a lane that runs
+			// `required` and whose app came to list a name the backend sets
+			// after the check before boot read the names: its Metro stops, as
+			// there.
 			if (error instanceof LaneBackendError) {
-				this.#recordBackend(lane.id, policy, error.summary);
-				this.#touch();
+				const current = this.#store.get(lane.id);
+				// A lane stopped meanwhile stays stopped, by its own stop, as below.
+				if (!current || this.#stoppingLanes.has(lane.id)) {
+					this.#releaseBackend(lane.id);
+					throw new Error(
+						`Lane ${lane.id} stopped while its backend was being ensured.`
+					);
+				}
+				const stopped =
+					metroAlive &&
+					isYieldedSummary(error.summary) &&
+					(await this.#stopYieldedRequiredMetro(current, error.summary));
+				if (!stopped) {
+					const running = this.#runningPolicy(current);
+					if (running === 'auto' || running === 'required') {
+						this.#recordBackend(lane.id, policy, error.summary);
+					} else {
+						// A lane that runs off, or one stored before lanes kept a
+						// policy, holds no stack, though one served the refused ask:
+						// the port lets go of it, and the ask stays recorded without
+						// that stack, so the lane goes on saying why it was refused
+						// whatever becomes of the stack, until its next lane up that
+						// goes through. A Metro restart the stack asked for meanwhile
+						// leaves it as it is (#restartMetroNow).
+						const {
+							stackId: _stackId,
+							apiUrl: _apiUrl,
+							...unheld
+						} = error.summary;
+						const record = this.#recordBackend(lane.id, policy, unheld);
+						record.unheld = true;
+						this.#detachBackend(lane.id);
+					}
+					this.#touch();
+				}
+			} else if (pending) {
+				// Any other error, such as a cancel or the deadline, ends this lane
+				// up while the port may hold the lane for its ask: it does not go
+				// through.
+				this.#letGoOfUnansweredAsk(lane, pending);
 			}
 			throw error;
 		}
@@ -2119,21 +2321,59 @@ export class LaneService {
 				`Lane ${lane.id} stopped while its backend was being ensured.`
 			);
 		}
-		this.#assertOperationActive(signal);
+		try {
+			this.#assertOperationActive(signal);
+		} catch (error) {
+			// Cancelled once the answer came, before this lane up took it: it
+			// does not go through either.
+			if (pending) this.#letGoOfUnansweredAsk(lane, pending);
+			throw error;
+		}
 		lane = current;
-		if (!decision && previous) {
-			// Turned off on this lane up: the backend lets go of the lane, and a
-			// running Metro that has its values restarts without them.
-			this.#releaseBackend(lane.id);
-			if (metroAlive && metroHasBackendEnv(lane, previous)) {
+		// Whether the running Metro may have the backend's values, as the lane
+		// was before this lane up.
+		const metroHadValues = metroAlive && metroHasBackendEnv(lane, previous);
+		if (!decision) {
+			// Off: a running Metro that may have the backend's values restarts
+			// without them, whether or not the lane has a record, and the
+			// backend lets go of the lane only then, so a lane up that fails at
+			// that restart keeps the lane's record, its hold and its policy.
+			if (metroHadValues) {
 				lane = await this.#respawnMetro(lane, environment, undefined, signal);
+			}
+			// The port may hold a lane that runs auto or required with no record
+			// here, as one it attached at a desktop start whose Metro this
+			// service could not prove its own.
+			const running = this.#runningPolicy(lane);
+			if (previous || running === 'auto' || running === 'required') {
+				this.#releaseBackend(lane.id);
 			}
 		}
 		const record = decision
 			? this.#recordBackend(lane.id, policy, decision.summary)
 			: undefined;
+		// The lane up goes through: the lane runs the policy it asked for,
+		// whatever fails from here (#runningPolicy).
 		lane = { ...lane, backendPolicy: policy };
-		await this.#store.upsert(lane);
+		// If this write fails, the lane up fails, but only after the yield's
+		// Metro restart below, if one runs: the port has let go of the stack.
+		let unstored: { error: unknown } | undefined;
+		try {
+			await this.#store.upsert(lane);
+		} catch (error) {
+			unstored = { error };
+		}
+		// The app came to list a name the backend sets: a running Metro that
+		// has the backend's values restarts without them, as for off.
+		if (record && isYieldedSummary(record.summary) && metroHadValues) {
+			lane = await this.#respawnWithoutBackend(
+				lane,
+				environment,
+				record,
+				signal
+			);
+		}
+		if (unstored) throw unstored.error;
 		if (!metroAlive) {
 			const metroPid = await this.#spawnMetro(
 				lane,
@@ -2365,7 +2605,7 @@ export class LaneService {
 			// A lane reads its scheme only when it starts, so declaring one now
 			// gives this lane none: only a launch with a URL of its own opens it.
 			throw new Error(
-				`Lane ${laneId} has no URL scheme: the worktree's app.json gave none when the lane started, so its dev client has no launch URL. Open it with \`rndevtools lane --operation launch --lane-id ${laneId} --url <full launch URL>\`; the up operation takes no URL.`
+				`Lane ${laneId} has no URL scheme: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so its dev client has no launch URL. Open it with \`rndevtools lane --operation launch --lane-id ${laneId} --url <full launch URL>\`; the up operation takes no URL.`
 			);
 		}
 		// A URL that opens the dev client against this lane's Metro, as a lane
@@ -2517,7 +2757,7 @@ export class LaneService {
 	 * dev client or URL that opens next starts fresh against this lane's Metro
 	 * alone. An app that is not running counts as terminated (the Simulator
 	 * service says so), and the wait follows the launch's signal, cancelling
-	 * the job when it fires. A lane whose app.json named no bundle identifier
+	 * the job when it fires. A lane whose lane config named no bundle identifier
 	 * has nothing to name; an explicit restart was refused before it got here.
 	 *
 	 * A terminate someone `asked` for that fails, rejected or not, stops the
@@ -2666,10 +2906,18 @@ export class LaneService {
 	 * `detach` the new Metro gets no backend values. For every other reason
 	 * the backend port is asked for the lane's values again (ensureForLane
 	 * with waitMs 0, which must answer from the port's own records rather than
-	 * wait on the work that asked for this restart). The lane keeps its id,
-	 * port, and log, the old Metro is stopped only once its PID is proven to
-	 * be this lane's, and a dev client that was open relaunches against the
-	 * new Metro. A launch still held back stays for launchDeferred.
+	 * wait on the work that asked for this restart), as `auto` for a lane
+	 * stored with no policy, which keeps that policy. A lane that a refused
+	 * ask let go of holds no stack: `detach` keeps its refused ask on
+	 * record, and every other reason leaves the lane as it is, since the
+	 * stack asked for such a restart while the ask held the lane. A restart
+	 * asked for while the lane ran `auto` or `required`, for any reason but
+	 * `operator`, likewise leaves a lane that a lane up has since turned off
+	 * as it is, if its Metro has none of the backend's values.
+	 * The lane keeps its id, port, and log, the old Metro is stopped only
+	 * once its PID is proven to be this lane's, and a dev client that was
+	 * open relaunches against the new Metro. A launch still held back stays
+	 * for launchDeferred.
 	 */
 	async restartMetro(
 		laneId: string,
@@ -2677,16 +2925,19 @@ export class LaneService {
 	): Promise<void> {
 		if (this.#stopped) throw new Error('Lanes are shutting down.');
 		const lane = this.#requireLane(laneId);
+		// The policy the lane ran when this restart was asked for.
+		const asked = this.#runningPolicy(lane);
 		const signal = this.#lifecycle.signal;
 		await this.#serialize(path.resolve(laneAppDirectory(lane)), signal, () =>
-			this.#restartMetroNow(laneId, reason, signal)
+			this.#restartMetroNow(laneId, reason, signal, asked)
 		);
 	}
 
 	async #restartMetroNow(
 		laneId: string,
 		reason: SupabaseMetroRestartReason,
-		signal: AbortSignal
+		signal: AbortSignal,
+		asked: LaneBackendPolicy | undefined
 	): Promise<void> {
 		const lane = this.#requireLane(laneId);
 		if (!this.#isMetroRunning(lane)) {
@@ -2701,7 +2952,10 @@ export class LaneService {
 			// one spawned before a desktop restart may have them.
 			const hasValues = metroHasBackendEnv(lane, previous);
 			if (hasValues) await this.#respawnMetro(lane, environment, undefined);
-			if (previous) {
+			// A lane a refused ask let go of holds no stack, and its refused ask
+			// stays on record, mark and all, until its next lane up that goes
+			// through.
+			if (previous && !previous.unheld) {
 				const record = this.#recordBackend(laneId, previous.policy, {
 					...backendSummary(previous.policy, 'stopped'),
 					...(previous.summary.stackId
@@ -2719,13 +2973,39 @@ export class LaneService {
 			this.#touch();
 			return;
 		}
-		const policy = previous?.policy ?? lane.backendPolicy ?? 'auto';
+		if (previous?.unheld) {
+			// A refused ask let go of the lane, which holds no stack. A restart
+			// the stack asked for while the ask held the lane comes after that,
+			// and leaves its Metro, its app and the refused ask as they were.
+			throw new Error(
+				`Lane ${laneId} holds no stack since its ask for a local backend was refused, so its Metro was left as it was. Run \`${laneUpPlaceholder({ environment: lane.environment, backendPolicy: previous.policy })}\` again once what the refusal names is fixed.`
+			);
+		}
+		const running = this.#runningPolicy(lane);
+		const policy = running ?? 'auto';
 		if (policy === 'off') {
+			// The stack asked for this restart while it held the lane, and a lane
+			// up has turned the backend off since: a Metro with none of the
+			// backend's values, and its app, stay as they are.
+			if (
+				reason !== 'operator' &&
+				(asked === 'auto' || asked === 'required') &&
+				!metroHasBackendEnv(lane, previous)
+			) {
+				return;
+			}
 			const restarted = await this.#respawnMetro(lane, environment, undefined);
 			if (reopensDevClient(restarted)) {
 				await this.launchLane(laneId, undefined, undefined, signal);
 			}
 			return;
+		}
+		if (running === undefined) {
+			// A lane stored before lanes kept a policy restarts as auto, and runs
+			// as auto from now on: the port holds it and its Metro gets the
+			// stack's values, so a refused ask keeps that hold and a desktop
+			// restart gives it back.
+			await this.#store.upsert({ ...lane, backendPolicy: policy });
 		}
 		const decision = await this.#decideBackend(
 			this.#ensureBackend(
@@ -2744,6 +3024,20 @@ export class LaneService {
 			// Still starting: the late attach restarts Metro once it is ready.
 			if (decision.late) {
 				this.#awaitLateAttach(lane, record.generation, decision.late);
+				return;
+			}
+			if (isYieldedSummary(decision.summary)) {
+				await this.#restartYieldedMetro(lane, environment, record, signal);
+				// A required lane's Metro stopped instead: the restart failed,
+				// and whoever asked is told why, as a refused lane up tells it.
+				if (record.policy === 'required') {
+					throw new Error(
+						record.note ??
+							backendReason(
+								`The lane requires its local backend, so its Metro was stopped.${decision.summary.reasonText ? ` ${decision.summary.reasonText}` : ''}`
+							)
+					);
+				}
 				return;
 			}
 			throw new Error(
@@ -2768,6 +3062,125 @@ export class LaneService {
 		if (reopensDevClient(restarted) && !record.deferredLaunch) {
 			await this.#launchInBackground(laneId, record, signal);
 		}
+	}
+
+	/**
+	 * A Metro restart for a lane whose app came to list a name the backend
+	 * sets: Metro restarts without the backend's values, as for a lane whose
+	 * backend is off, and the dev client opens again or for the first time.
+	 * A `required` lane's Metro stops instead, as its late attach stops it.
+	 */
+	async #restartYieldedMetro(
+		lane: Lane,
+		environment: LaneEnvironment,
+		record: LaneBackendRecord,
+		signal: AbortSignal
+	): Promise<void> {
+		if (record.policy === 'required') {
+			record.deferredLaunch = false;
+			record.deferredRestart = false;
+			await this.#stopMetroWithoutBackend(
+				lane,
+				record,
+				BACKEND_YIELDED_METRO_STOP
+			);
+			this.#touch();
+			return;
+		}
+		const restarted = await this.#respawnWithoutBackend(
+			lane,
+			environment,
+			record,
+			signal
+		);
+		this.#touch();
+		if (record.deferredLaunch || reopensDevClient(restarted)) {
+			await this.#launchInBackground(lane.id, record, signal);
+		}
+	}
+
+	/**
+	 * The backend policy a lane runs: the one its start, or its last lane up
+	 * that went through, gave it, and none for a lane stored before lanes
+	 * kept one, until a Metro restart runs it as `auto` and stores that. A
+	 * lane up goes through once it takes its backend's answer or, for `off`,
+	 * once a Metro that may have the backend's values has restarted without
+	 * them (at once if there is none), whatever fails after that, such as its
+	 * Metro or its launch. A refused one does not, nor one that ends before
+	 * then.
+	 * A refused lane up records the policy it asked for, so that its retry
+	 * asks the same and a launch waits for that backend, but the lane runs
+	 * on as it was: its Metro restarts, and stops for a yield, by the policy
+	 * it runs, never by that record. Its next lane up that goes through ends
+	 * such an ask. A lane that runs `auto` or `required` keeps its hold
+	 * meanwhile, and a Metro restart ends the ask too, recording the policy
+	 * the lane runs. One that runs `off`, or none, holds no stack meanwhile:
+	 * a lane up that does not go through asks nothing, or lets go of the
+	 * lane again (a refused one as at the first refusal, any other through
+	 * #letGoOfUnansweredAsk), and a Metro restart holds none for it.
+	 */
+	#runningPolicy(lane: Lane): LaneBackendPolicy | undefined {
+		return lane.backendPolicy;
+	}
+
+	/**
+	 * A lane up refused for a lane that runs `required` once its app lists a
+	 * name its backend sets (`summary`, the yield): such a lane cannot run,
+	 * so its Metro stops, as at a Metro restart (#restartYieldedMetro), the
+	 * lane's backend says why, and the port lets go of the lane. A lane only
+	 * asked to turn `required`, by this lane up or a refused one before it,
+	 * keeps its Metro as it was (#runningPolicy). Says whether it stopped the
+	 * lane's Metro.
+	 */
+	async #stopYieldedRequiredMetro(
+		lane: Lane,
+		summary: LaneBackendSummary
+	): Promise<boolean> {
+		if (this.#runningPolicy(lane) !== 'required') return false;
+		const record = this.#recordBackend(lane.id, 'required', summary);
+		this.#yieldBackend(lane.id);
+		record.deferredLaunch = false;
+		record.deferredRestart = false;
+		await this.#stopMetroWithoutBackend(
+			lane,
+			record,
+			BACKEND_YIELDED_METRO_STOP
+		);
+		this.#touch();
+		return true;
+	}
+
+	/**
+	 * Restarts a lane's Metro without the backend's values. If that fails
+	 * while the operation is still active, the lane says it needs a restart
+	 * (`needs-restart`) and the error goes on to whoever asked.
+	 */
+	async #respawnWithoutBackend(
+		lane: Lane,
+		environment: LaneEnvironment,
+		record: LaneBackendRecord,
+		signal: AbortSignal
+	): Promise<Lane> {
+		let restarted: Lane;
+		try {
+			restarted = await this.#respawnMetro(
+				lane,
+				environment,
+				undefined,
+				signal
+			);
+		} catch (error) {
+			this.#assertOperationActive(signal);
+			record.metro = 'needs-restart';
+			record.note = backendReason(
+				`Metro could not be restarted without the backend's values: ${safeErrorText(error)}`
+			);
+			this.#touch();
+			throw error;
+		}
+		record.env = undefined;
+		record.metro = 'restarted';
+		return restarted;
 	}
 
 	/**
@@ -3392,6 +3805,7 @@ export class LaneService {
 			lane.agent,
 			0
 		);
+		const declared = await pending.declared;
 		const apply = (answer: LaneBackendLateAttach): boolean => {
 			if (this.#stopped) return false;
 			const current = this.#store.get(lane.id);
@@ -3406,10 +3820,12 @@ export class LaneService {
 				return false;
 			}
 			const read = this.#readBackend(
+				lane.id,
 				policy,
 				this.#environmentFor(current),
 				answer.summary,
-				answer.laneEnv
+				answer.laneEnv,
+				declared
 			);
 			record.summary = read.summary;
 			if (read.env) {
@@ -3420,6 +3836,20 @@ export class LaneService {
 					record.metro = 'needs-restart';
 					record.note = `The restored Metro's backend values changed or could not be verified. Run ${LANE_UP} to apply the current backend.`;
 				}
+			} else if (
+				isYieldedSummary(read.summary) &&
+				metroHasBackendEnv(current, record)
+			) {
+				// The app came to list a name the backend sets while the desktop
+				// was away; a restore never restarts the Metro it finds. A
+				// required lane's lane up is refused: its summary says what works.
+				record.metro = 'needs-restart';
+				record.note =
+					policy === 'required'
+						? backendReason(
+								`Its Metro still has the local backend's values. ${read.summary.reasonText ?? ''}`.trim()
+							)
+						: `Its Metro still has the local backend's values. Run ${LANE_UP} to restart it without them.`;
 			}
 			this.#touch();
 			return true;
@@ -3452,11 +3882,18 @@ export class LaneService {
 			'id' | 'worktreePath' | 'appPath' | 'branch' | 'environment'
 		>,
 		policy: LaneBackendPolicy,
-		agent: Pick<LaneAgent, 'kind' | 'sessionId'> | undefined
+		agent: Pick<LaneAgent, 'kind' | 'sessionId'> | undefined,
+		declared?: readonly string[]
 	): PendingBackend | undefined {
 		return policy === 'off'
 			? undefined
-			: this.#ensureBackend(target, policy, agent);
+			: this.#ensureBackend(
+					target,
+					policy,
+					agent,
+					LANE_BACKEND_DEFAULT_WAIT_MS,
+					declared
+				);
 	}
 
 	/**
@@ -3475,11 +3912,13 @@ export class LaneService {
 		>,
 		policy: 'auto' | 'required',
 		agent: Pick<LaneAgent, 'kind' | 'sessionId'> | undefined,
-		waitMs: number = LANE_BACKEND_DEFAULT_WAIT_MS
+		waitMs: number = LANE_BACKEND_DEFAULT_WAIT_MS,
+		known?: readonly string[]
 	): PendingBackend {
 		const port = this.#backends;
 		if (!port) {
 			return {
+				laneId: target.id,
 				policy,
 				answer: Promise.resolve({
 					summary: backendSummary(policy, 'skipped', {
@@ -3488,6 +3927,7 @@ export class LaneService {
 							'Local backends are not available in this desktop session.',
 					}),
 				}),
+				declared: Promise.resolve([]),
 			};
 		}
 		const input: LaneBackendEnsureInput = {
@@ -3508,13 +3948,35 @@ export class LaneService {
 				`The local backend could not be ensured: ${safeErrorText(error)}`
 			),
 		});
-		let answer: Promise<LaneBackendEnsureResult>;
-		try {
-			answer = port.ensureForLane(input, this.#lifecycle.signal).catch(failed);
-		} catch (error) {
-			answer = Promise.resolve(failed(error));
+		const ask = (
+			names: readonly string[]
+		): Promise<LaneBackendEnsureResult> => {
+			try {
+				return port
+					.ensureForLane(
+						names.length > 0
+							? { ...input, declaredEnvNames: [...names] }
+							: input,
+						this.#lifecycle.signal
+					)
+					.catch(failed);
+			} catch (error) {
+				return Promise.resolve(failed(error));
+			}
+		};
+		// The port yields a lane whose app lists a name it maps, before it
+		// starts anything for it. A new lane read the names in its preflight,
+		// so its ensure begins before its Simulator boots.
+		if (known) {
+			return {
+				laneId: target.id,
+				policy,
+				answer: ask(known),
+				declared: Promise.resolve(known),
+			};
 		}
-		return { policy, answer };
+		const declared = this.#declaredEnvNames(laneAppDirectory(target));
+		return { laneId: target.id, policy, answer: declared.then(ask), declared };
 	}
 
 	/**
@@ -3529,6 +3991,9 @@ export class LaneService {
 		signal: AbortSignal,
 		{ refuse = true }: { refuse?: boolean } = {}
 	): Promise<BackendDecision> {
+		// A port can synchronously cancel the request before the deadline
+		// helper has installed its abort listener.
+		this.#assertOperationActive(signal);
 		const answer = await this.#untilDeadline(
 			pending.answer,
 			this.#now() + LANE_BACKEND_DEFAULT_WAIT_MS,
@@ -3544,10 +4009,12 @@ export class LaneService {
 			};
 		} else {
 			const read = this.#readBackend(
+				pending.laneId,
 				pending.policy,
 				environment,
 				answer.summary,
-				answer.laneEnv
+				answer.laneEnv,
+				await pending.declared
 			);
 			decision =
 				read.summary.status === 'starting' && !read.env && answer.lateAttach
@@ -3585,13 +4052,17 @@ export class LaneService {
 	 * (`pinned-by-environment`), and a summary the lane wire would refuse, or
 	 * variables Metro would refuse, read as a failed backend. `shadowed` (the
 	 * app's own dotenv files win) serves an `auto` lane with a warning and
-	 * never a `required` one.
+	 * never a `required` one. Values for a name the app lists in
+	 * lane.envNames (`declared`) are never taken: the lane yields as the port
+	 * should have, and tells the port so (#yieldBackend).
 	 */
 	#readBackend(
+		laneId: string,
 		policy: 'auto' | 'required',
 		environment: LaneEnvironment,
 		summary: LaneBackendSummary,
-		laneEnv: BackendEnv | undefined
+		laneEnv: BackendEnv | undefined,
+		declared: readonly string[] = []
 	): { summary: LaneBackendSummary; env?: BackendEnv } {
 		const parsed = laneBackendSummarySchema.safeParse({ ...summary, policy });
 		if (!parsed.success) {
@@ -3609,6 +4080,13 @@ export class LaneService {
 			read.status === 'ready' ||
 			(read.status === 'shadowed' && policy === 'auto');
 		if (!serves) return { summary: read };
+		const listed = Object.keys(laneEnv ?? {}).filter((name) =>
+			declared.includes(name)
+		);
+		if (listed.length > 0) {
+			this.#yieldBackend(laneId);
+			return { summary: laneBackendYieldedSummary(policy, listed) };
+		}
 		const offered = Object.entries(laneEnv ?? {});
 		const pinned = new Set(
 			offered
@@ -3658,7 +4136,7 @@ export class LaneService {
 			policy,
 			summary,
 			env: previous?.env,
-			generation: (previous?.generation ?? 0) + 1,
+			generation: ++this.#backendGeneration,
 			deferredLaunch: previous?.deferredLaunch ?? false,
 			deferredRestart: previous?.deferredRestart ?? false,
 		};
@@ -3673,6 +4151,38 @@ export class LaneService {
 	 */
 	#releaseBackend(laneId: string): void {
 		this.#backendRecords.delete(laneId);
+		this.#detachBackend(laneId);
+	}
+
+	/**
+	 * Lets go of the lane for the ask of a lane up that ended before it took
+	 * the answer, cancelled or past its deadline while it waited or once the
+	 * answer came, if the lane holds no stack: one that runs `off`, or one
+	 * stored before lanes kept a policy, as at a refusal. The port may take
+	 * the hold after the lane up ends, so the lane is let go of now and again
+	 * once the ask settles. That second time waits behind whatever else runs
+	 * for the lane's app: a later lane up that went through gave the lane its
+	 * policy, and one that runs `auto` or `required` keeps its hold. The
+	 * lane's record, such as a refused ask's, stays.
+	 */
+	#letGoOfUnansweredAsk(lane: Lane, pending: PendingBackend): void {
+		const letGo = () => {
+			const current = this.#store.get(lane.id);
+			const running = current ? this.#runningPolicy(current) : undefined;
+			if (running !== 'auto' && running !== 'required') {
+				this.#detachBackend(lane.id);
+			}
+		};
+		letGo();
+		const appDirectory = path.resolve(laneAppDirectory(lane));
+		const signal = this.#lifecycle.signal;
+		void pending.answer
+			.then(() => this.#serialize(appDirectory, signal, async () => letGo()))
+			.catch(() => undefined);
+	}
+
+	/** Tells the port to drop the lane's hold; the lane's record stays. */
+	#detachBackend(laneId: string): void {
 		const port = this.#backends;
 		if (!port) return;
 		try {
@@ -3680,7 +4190,26 @@ export class LaneService {
 			// Typed void, but an async port's rejection must not go unhandled.
 			if (result instanceof Promise) result.catch(() => undefined);
 		} catch {
-			// The lane is gone whatever the backend makes of it.
+			// The lane holds nothing whatever the backend makes of it.
+		}
+	}
+
+	/**
+	 * Tells the port a lane takes the backend's names from its app, so it
+	 * drops the lane's hold and does not restore it, without waiting: a port
+	 * that throws or rejects changes nothing for the lane, whose record stays.
+	 */
+	#yieldBackend(laneId: string): void {
+		const port = this.#backends;
+		if (!port) return;
+		try {
+			const result: unknown = port.yieldLane
+				? port.yieldLane(laneId)
+				: port.detachLane(laneId);
+			// Typed void, but an async port's rejection must not go unhandled.
+			if (result instanceof Promise) result.catch(() => undefined);
+		} catch {
+			// The lane yields whatever the backend makes of it.
 		}
 	}
 
@@ -3750,16 +4279,25 @@ export class LaneService {
 		answer: LaneBackendLateAttach,
 		signal: AbortSignal
 	): Promise<void> {
+		// Read again: the app may have come to list a name while the stack
+		// started, and its Metro would refuse a restart with that name.
+		const asked = this.#store.get(laneId);
+		const declared =
+			asked && answer.laneEnv
+				? await this.#declaredEnvNames(laneAppDirectory(asked))
+				: [];
 		const record = this.#backendRecords.get(laneId);
 		const lane = this.#store.get(laneId);
 		if (this.#stopped || !lane || record?.generation !== generation) return;
 		const policy = record.policy === 'required' ? 'required' : 'auto';
 		const environment = this.#environmentFor(lane);
 		const read = this.#readBackend(
+			laneId,
 			policy,
 			environment,
 			answer.summary,
-			answer.laneEnv
+			answer.laneEnv,
+			declared
 		);
 		record.summary = read.summary;
 		record.metro = undefined;
@@ -3778,7 +4316,24 @@ export class LaneService {
 		} else if (policy === 'required') {
 			record.deferredLaunch = false;
 			record.deferredRestart = false;
-			await this.#stopMetroWithoutBackend(lane, record);
+			await this.#stopMetroWithoutBackend(
+				lane,
+				record,
+				isYieldedSummary(read.summary)
+					? BACKEND_YIELDED_METRO_STOP
+					: BACKEND_FAILED_METRO_STOP
+			);
+		} else if (
+			isYieldedSummary(read.summary) &&
+			this.#isMetroRunning(lane) &&
+			metroHasBackendEnv(lane, record)
+		) {
+			// Its Metro still has an earlier answer's values: as at a lane up.
+			// One that cannot restart says why (needs-restart) and keeps a
+			// held-back launch held back.
+			await this.#restartYieldedMetro(lane, environment, record, signal).catch(
+				() => undefined
+			);
 		} else if (record.deferredLaunch) {
 			// An auto lane launches without the backend, which says why.
 			await this.#launchInBackground(laneId, record, signal);
@@ -3826,8 +4381,9 @@ export class LaneService {
 	}
 
 	/**
-	 * Stops a `required` lane's Metro once its backend failed to attach, as a
-	 * lane stop does: SIGTERM, then a proven SIGKILL for one that outlives
+	 * Stops a `required` lane's Metro once its backend failed to attach or
+	 * yielded to a name the app lists (`cause`, for the stop's diagnostics),
+	 * as a lane stop does: SIGTERM, then a proven SIGKILL for one that outlives
 	 * it, until it is gone. From the first signal it serves the lane no more,
 	 * so nothing reads the lane as ready meanwhile, nor after a stop that
 	 * failed. The lane stays listed with the reason, holding its device,
@@ -3835,7 +4391,8 @@ export class LaneService {
 	 */
 	async #stopMetroWithoutBackend(
 		lane: Lane,
-		record: LaneBackendRecord
+		record: LaneBackendRecord,
+		cause: string
 	): Promise<void> {
 		const why = record.summary.reasonText
 			? ` ${record.summary.reasonText}`
@@ -3845,7 +4402,7 @@ export class LaneService {
 		this.#unverifyMetro(lane.id, pid);
 		let failure: unknown;
 		try {
-			await this.#recordMetroStop(lane, 'Required backend failed to attach');
+			await this.#recordMetroStop(lane, cause);
 			if (!(await this.#trackMetroWork(this.#stopMetroUntilGone(lane, pid)))) {
 				failure = new Error('It did not exit after SIGTERM and SIGKILL.');
 			}

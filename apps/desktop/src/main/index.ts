@@ -137,14 +137,15 @@ import { slimmingConfirmationCopy } from './slimming-confirmation';
 import { SlimmingService } from './slimming-service';
 import { StagedCertificateStore } from './staged-certificate-store';
 import { shouldUseSupabaseDemo } from './supabase/demo-mode';
-import type {
-	SupabaseAgentPort,
-	SupabaseClipboardPort,
-	SupabaseDialogPort,
-	SupabaseLanePort,
-	SupabaseServiceApi,
-	SupabaseServiceDeps,
-	SupabaseShellPort,
+import {
+	laneBackendAppEnvNames,
+	type SupabaseAgentPort,
+	type SupabaseClipboardPort,
+	type SupabaseDialogPort,
+	type SupabaseLanePort,
+	type SupabaseServiceApi,
+	type SupabaseServiceDeps,
+	type SupabaseShellPort,
 } from './supabase/service-ports';
 import { createSupabaseService } from './supabase/supabase-service';
 import {
@@ -1782,6 +1783,9 @@ if (!app.requestSingleInstanceLock()) {
 					detachLane: (laneId) => {
 						supabaseService?.detachLane(laneId);
 					},
+					yieldLane: (laneId) => {
+						supabaseService?.yieldLane(laneId);
+					},
 					// Lanes default to no backend unless the feature is on and the
 					// Mac supports it; otherwise every development lane would ask.
 					defaultPolicy: (environmentId) => {
@@ -1791,6 +1795,8 @@ if (!app.requestSingleInstanceLock()) {
 							? laneDefaultBackend(state.policy, environmentId)
 							: 'off';
 					},
+					appEnvNames: () =>
+						laneBackendAppEnvNames(supabaseService?.getState()),
 					describeSummary: (previous) =>
 						supabaseService?.describeLaneBackend?.(previous) ?? previous,
 					describeWorktree: (worktreePath) =>

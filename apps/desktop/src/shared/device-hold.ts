@@ -30,10 +30,9 @@ import type { Lane } from './lane-protocol';
 export const DEVICE_HOLD_GRACE_MS = 10 * 60 * 1_000;
 
 /**
- * The CLI's MCP server makes up `mcp-<client name>` when the agent gave it no
- * session variable, as Codex does. Every MCP session of that agent then shares
- * the one id, so such a synthetic holder is matched by where its sessions
- * work, never by the id alone. Detected by prefix, so nothing new is stored.
+ * The CLI creates a random mcp-* owner per MCP server when it has no
+ * session or thread ID. Older servers used the client name. A server can
+ * host several chats, so liveness also considers the lane's worktree.
  */
 const SYNTHETIC_SESSION_PREFIX = 'mcp-';
 
@@ -279,7 +278,7 @@ export type DeviceAccessDecision =
  * requester) may touch anything; an agent may touch a free device, a device it
  * holds, or a device whose hold is abandoned and past its grace period.
  *
- * A synthetic holder stands for every MCP session of its kind. A session of
+ * A synthetic holder may also serve an identified CLI session. A session of
  * that kind working inside the held lane's checkout (`scope`) is the one
  * keeping the hold alive, so it may use the device too, whether it calls over
  * MCP or the CLI.

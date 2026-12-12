@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createSupabaseDemoState } from '../../shared/supabase-demo-data';
 import {
 	type LaneBackendSummary,
+	laneBackendSummarySchema,
 	SUPABASE_EXCLUDABLE_CAPABILITIES as SHARED_EXCLUDABLE,
 	SUPABASE_PREPARABLE_CAPABILITIES as SHARED_PREPARABLE,
 	SUPABASE_CLI_ERROR_CODES,
@@ -27,6 +28,8 @@ import {
 import {
 	describeSupabaseLaneBackend,
 	LANE_BACKEND_DEFAULT_WAIT_MS,
+	laneBackendAppEnvNames,
+	laneBackendYieldedSummary,
 	type SupabaseConfirmationFacts,
 	supabaseConfirmationOutcome,
 	supabaseMessageBoxOptions,
@@ -286,6 +289,105 @@ describe('supabaseSteeringFile', () => {
 			enabled: false,
 			roots: [],
 		});
+	});
+});
+
+describe('laneBackendAppEnvNames', () => {
+	const initial = createSupabaseDemoState();
+	const on = {
+		...initial,
+		feature: { ...initial.feature, enabled: true },
+		availability: {
+			platform: { ...initial.availability.platform, supported: true },
+		},
+		policy: {
+			...initial.policy,
+			appEnv: [
+				{ name: 'EXPO_PUBLIC_SUPABASE_URL', source: 'API_URL' as const },
+				{ name: 'EXPO_PUBLIC_EXAMPLE_KEY', source: 'PUBLISHABLE_KEY' as const },
+			],
+		},
+	};
+
+	it('names the mapped names while local Supabase is on and the Mac can run it', () => {
+		expect(laneBackendAppEnvNames(on)).toEqual([
+			'EXPO_PUBLIC_SUPABASE_URL',
+			'EXPO_PUBLIC_EXAMPLE_KEY',
+		]);
+	});
+
+	it('names none while local Supabase is off or the Mac cannot run it', () => {
+		expect(
+			laneBackendAppEnvNames({
+				...on,
+				feature: { ...on.feature, enabled: false },
+			})
+		).toEqual([]);
+		expect(
+			laneBackendAppEnvNames({
+				...on,
+				availability: {
+					platform: { ...on.availability.platform, supported: false },
+				},
+			})
+		).toEqual([]);
+		expect(laneBackendAppEnvNames(undefined)).toEqual([]);
+	});
+});
+
+describe('laneBackendYieldedSummary', () => {
+	it('names what the app lists, and parses on the lane wire for every mapped name', () => {
+		expect(
+			laneBackendYieldedSummary('auto', ['EXPO_PUBLIC_SUPABASE_URL'])
+		).toEqual({
+			policy: 'auto',
+			status: 'skipped',
+			reason: 'dotenv-shadowed',
+			reasonText:
+				".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets, so the lane keeps the app's value from .env.local and gets none from the backend. To use the local backend, remove it from lane.envNames and from the app's .env files.",
+			appEnvNames: [],
+			warnings: ['dotenv-shadowed'],
+		});
+		const longest = Array.from(
+			{ length: 8 },
+			(_, index) => `EXPO_PUBLIC_${String(index).repeat(52)}`
+		);
+		for (const policy of ['auto', 'required'] as const) {
+			expect(
+				laneBackendSummarySchema.safeParse(
+					laneBackendYieldedSummary(policy, longest)
+				).success
+			).toBe(true);
+		}
+	});
+
+	it('bounds its text as the lane wire does, however many names a port sends', () => {
+		const many = Array.from(
+			{ length: 16 },
+			(_, index) => `EXPO_PUBLIC_${String(index % 10).repeat(52)}`
+		);
+		for (const policy of ['auto', 'required'] as const) {
+			const yielded = laneBackendYieldedSummary(policy, many);
+			expect(laneBackendSummarySchema.safeParse(yielded).success).toBe(true);
+			expect(Array.from(yielded.reasonText ?? '')).toHaveLength(1_024);
+		}
+	});
+
+	it("tells a required lane how to keep the app's values or use the backend", () => {
+		expect(
+			laneBackendYieldedSummary('required', ['EXPO_PUBLIC_SUPABASE_URL'])
+				.reasonText
+		).toBe(
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, which the local backend sets, so a required lane gets none of its values. To keep the app's value, start the lane with backend auto or off; to use the local backend, remove it from lane.envNames and from the app's .env files."
+		);
+		expect(
+			laneBackendYieldedSummary('required', [
+				'EXPO_PUBLIC_SUPABASE_URL',
+				'EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+			]).reasonText
+		).toBe(
+			".rndevtools.json lane.envNames lists EXPO_PUBLIC_SUPABASE_URL, EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, which the local backend sets, so a required lane gets none of its values. To keep the app's values, start the lane with backend auto or off; to use the local backend, remove them from lane.envNames and from the app's .env files."
+		);
 	});
 });
 

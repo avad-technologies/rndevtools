@@ -240,8 +240,9 @@ with the SDK 57 launch form
 (`<scheme>://expo-development-client/?url=http://127.0.0.1:<port>`). Before
 the lane's first dev-client launch it terminates any running copy of the app
 on that Simulator, so the app starts fresh with only this lane's Metro. It
-names the app by the bundle identifier that `lane.ios` or the static Expo config declared when the
-lane started; without one, or when the Simulator cannot terminate the app, the
+names the app by the bundle identifier the worktree declared when the lane
+started (`lane.ios` in `.rndevtools.json`, else `ios.bundleIdentifier` in
+`app.json`); without one, or when the Simulator cannot terminate the app, the
 launch goes ahead, and the result's `warnings` and the lane's log say so. A
 launch held back until the lane's local backend is ready (`lane.backend`
 `starting`) opens after `lane --operation up` has returned, so then only the
@@ -277,7 +278,8 @@ on iOS 26, so a device slimmed once stays slim for every later lane.
 `--backend auto|off|required` decides this worktree's local Supabase.
 `auto`, the default for the `development` environment, starts the worktree's
 own stack when RN Devtools manages its Supabase project, and never fails the
-lane; `required` fails the lane when the stack cannot start; `off` skips it.
+lane over the stack; `required` fails the lane when the stack cannot start;
+`off` skips it.
 `lane.backend` in the result says `ready`, `starting` (the app launches once
 the stack is ready), `skipped`, `shadowed` (the app's own `.env` files
 override the injected URL), `refused`, or `failed`, with the reason. A
@@ -287,6 +289,42 @@ Devtools' own automatic start has none: wait a few seconds, then call
 `lane --operation up` again, which is idempotent, as for
 `supabase --operation up`. Create your git branch before
 `lane --operation up`: each branch gets its own database.
+
+An app can hand its own variables to the lane's Metro. `.rndevtools.json` in
+the app directory lists their names in `lane.envNames` (1 to 32 names such as
+`EXPO_PUBLIC_API_URL`), and every Metro start, RN Devtools' own restarts
+included, reads those names, and no others, from the app's `.env.local`. RN
+Devtools never stores or echoes the values. Expo's development bundle reads
+`EXPO_PUBLIC_*` from the app's `.env` files itself, so their values are the
+ones the app sees. A listed name the local backend sets stays the app's:
+under `auto` the lane gets nothing from the backend, and `lane.backend` says
+`skipped` with reason `dotenv-shadowed`; a `--backend required` start is
+refused. When the app comes to list such a name while its lane runs, the
+next `lane --operation up` or Metro restart restarts Metro without the
+backend's values; a `required` lane's Metro stops instead, and its
+`lane --operation up` is refused. When a listed name or the file cannot be
+used, `lane --operation up` fails, normally before the Simulator boots, with
+an error that says what to change. The app's `.env` files hold the user's
+values: never edit, copy, or replace one, whatever an error says, and never
+take a name out of `lane.envNames` the app may need without asking the user.
+When the local backend sets a name the app lists, switch the lane's
+`--backend` or drop the name from `lane.envNames` only on the user's word.
+An error about a lane can start with `Lane <id> did not start:` or
+`Lane <id> did not launch:`, and a note in the `next` of
+`supabase --operation up` with `Lane <id>'s Metro did not restart:`. Look
+for a row that fits the text after such a prefix; not every text has one.
+The row for `The lane requires its local backend` also fits a lane's
+`backend.reasonText` that starts with it.
+
+| Error starts with | Do |
+| --- | --- |
+| `.rndevtools.json lane.envNames lists <NAME>, which ...` | The name can never reach the lane's Metro from `.env.local`: RN Devtools sets it or keeps it out of every lane's Metro, Expo, Expo CLI or Node never take it from an `.env` file, it names a credential, or the lane's environment sets it. Tell the user, and remove it from `lane.envNames` once they agree. For a name the local backend sets (a `--backend required` lane), the user chose the local backend, and the app's own value may point at a hosted project: ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps the app's value, or to use the backend, which needs the name out of `lane.envNames` and its value out of the app's `.env` files. Switch the backend only on their word, take the name out of `lane.envNames` only once they agree, and leave the `.env` files to them. |
+| `This lane requires its local backend` or `The lane requires its local backend` | The backend cannot serve the lane, for the reason the rest of the error gives. Where it names `lane.envNames`, the app sets that name itself: ask the user, as above, before you start the lane with `--backend auto` or `--backend off`. |
+| `Populate the app worktree's .env.local` | The app directory has no `.env.local`. Ask the user for it, or where this worktree's copy comes from; never invent values. |
+| `The app worktree's .env.local` | It is a symlink, not a regular file, larger than 256 KiB, or unreadable. Tell the user what the error says. Do not copy, move, replace, or edit the file yourself: it holds the user's values. |
+| `App .env.local is missing lane variables` | Ask the user for each missing value, or whether the app still needs the name; remove it from `lane.envNames` only if they say it does not. Never invent a value or copy one from another file. A blank value counts as missing. |
+| `Lane variable <NAME> ...` | Tell the user which variable to fix in `.env.local`: text of at most 1,024 characters, with no control character other than a tab or a line break, no secret key, and no URL with a password. Never echo the value. |
+| `The app worktree's .rndevtools.json` or `Invalid .rndevtools.json` | Fix the file: a regular file of at most 16 KiB, not a symlink; names of 1 to 64 capital letters, digits and underscores that start with a letter; `lane.ios` with both `scheme` and `bundleIdentifier`. For a symlink or a file that cannot be read, tell the user. |
 
 If the dev client is not installed on that Simulator, `lane --operation up`
 fails with `<bundle id> is not installed on this Simulator` and leaves Metro
@@ -314,7 +352,7 @@ afterward:
 | `recommendation` starts with | Do |
 | --- | --- |
 | `install:` | `rndevtools native --operation install --worktree "$PWD" --udid <UDID>` puts the cached binary on the Simulator in seconds. |
-| `build:` | The plan quotes the build only once the lane's Metro is ready. If it asks for a lane, start one with `rndevtools lane --operation up --worktree "$PWD" --launch=false`; if it says the lane's Metro is not ready, read `rndevtools lane --operation ls` and `rndevtools lane --operation log --worktree "$PWD"`; then call `rndevtools native --operation plan --worktree "$PWD" --udid <UDID>` again. Only if the project and user authorize a build, run it once as quoted: `npx expo run:ios --device <UDID> --no-bundler`, with `--configuration Release` only when that was asked for. Add no `--port`: Expo CLI refuses `--port` with `--no-bundler`. Never add `--configuration Debug` (Debug is already the default, and naming it starts Metro even with `--no-bundler`). Finish with the launch the plan quotes after the build, exactly as quoted: `rndevtools lane --operation launch --lane-id <laneId> --restart`, which reopens the app with the lane's Metro. A lane started without an `ios.bundleIdentifier` in `app.json` cannot restart the app, so for it the plan quotes the launch without `--restart` and says how to quit the app before it: `rndevtools simulator --operation shutdown --udid <UDID>`, then `rndevtools simulator --operation boot --udid <UDID>`, which keep the lane, its Metro and the Simulator's data; or declare `ios.bundleIdentifier` in `app.json` and replace the lane with `rndevtools lane --operation down --lane-id <laneId>` and `rndevtools lane --operation up --worktree "$PWD"`, whose first dev-client launch restarts the app; or ask the user to quit the app. For a lane started without a scheme, the launch carries `--url` with the dev client's full launch URL. The build cache stores the result for every other worktree with the same fingerprint. A first native build compiles CocoaPods and React Native and commonly takes 5–15 minutes; tell the user it is running rather than waiting silently, and do not restart it. If the user asked you not to build, report the exact command instead. |
+| `build:` | The plan quotes the build only once the lane's Metro is ready. If it asks for a lane, start one with `rndevtools lane --operation up --worktree "$PWD" --launch=false`; if it says the lane's Metro is not ready, read `rndevtools lane --operation ls` and `rndevtools lane --operation log --worktree "$PWD"`; then call `rndevtools native --operation plan --worktree "$PWD" --udid <UDID>` again. Only if the project and user authorize a build, run it once as quoted: `npx expo run:ios --device <UDID> --no-bundler`, with `--configuration Release` only when that was asked for. Add no `--port`: Expo CLI refuses `--port` with `--no-bundler`. Never add `--configuration Debug` (Debug is already the default, and naming it starts Metro even with `--no-bundler`). Finish with the launch the plan quotes after the build, exactly as quoted: `rndevtools lane --operation launch --lane-id <laneId> --restart`, which reopens the app with the lane's Metro. A lane started without a bundle identifier (`lane.ios` in `.rndevtools.json`, else `ios.bundleIdentifier` in `app.json`) cannot restart the app, so for it the plan quotes the launch without `--restart` and says how to quit the app before it: `rndevtools simulator --operation shutdown --udid <UDID>`, then `rndevtools simulator --operation boot --udid <UDID>`, which keep the lane, its Metro and the Simulator's data; or declare one (`lane.ios` keeps a dev client's identity out of `app.json`) and replace the lane with `rndevtools lane --operation down --lane-id <laneId>` and `rndevtools lane --operation up --worktree "$PWD"`, whose first dev-client launch restarts the app; or ask the user to quit the app. For a lane started without a scheme, the launch carries `--url` with the dev client's full launch URL. The build cache stores the result for every other worktree with the same fingerprint. A first native build compiles CocoaPods and React Native and commonly takes 5–15 minutes; tell the user it is running rather than waiting silently, and do not restart it. If the user asked you not to build, report the exact command instead. |
 
 Check the reported fingerprint and actual cache entry even for JavaScript-only
 changes. After a cached install, launch the lane.

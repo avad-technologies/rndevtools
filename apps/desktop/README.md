@@ -70,8 +70,9 @@ Local iOS Simulator tooling on macOS:
   lane's Metro (`http://127.0.0.1:<port>` or `http://localhost:<port>`), as
   a lane started without a URL scheme has to be opened, is a dev-client
   launch too, so when it is the lane's first it restarts the app the same
-  way. The lane takes the bundle identifier from `.rndevtools.json` or
-  the worktree's static `app.json` when it starts. Without a bundle
+  way. The lane names the app by the bundle identifier the worktree declared
+  when the lane started: `lane.ios` in the app directory's `.rndevtools.json`,
+  else `ios.bundleIdentifier` in its static `app.json`. Without a bundle
   identifier, or when the Simulator cannot terminate the app,
   the launch goes ahead without the restart, and the lane's Metro log, which
   the Lanes panel shows, says so. When an agent's `lane --operation up` or
@@ -92,10 +93,13 @@ Local iOS Simulator tooling on macOS:
   checks, which would otherwise act as that session, and the login shell the
   desktop asks for a PATH that finds Node when it was opened from Finder.
   Metro also never inherits `EXPO_PUBLIC_*`, `SUPABASE_*`, `PG*` or
-  `RNDEVTOOLS_*`; a lane can get explicit app inputs from the worktree, its
-  lane environment's `metroEnv`, or its local backend. A lane's Metro binds
-  to loopback and disables Bonjour (`EXPO_UNSTABLE_BONJOUR=0`). The plan
-  runs without `DEBUG`. To strip more, such as
+  `RNDEVTOOLS_*`; a lane gets those only from the variables its app lists
+  (see [App configuration for lanes](#app-configuration-for-lanes)), its lane
+  environment's `metroEnv`, or its local backend. A lane's Metro binds to
+  loopback and never advertises itself over Bonjour
+  (`EXPO_UNSTABLE_BONJOUR=0`), which would announce the app's identity to the
+  network and list every lane in each lane's dev launcher. The plan runs
+  without `DEBUG`. To strip more, such as
   another harness's variables, start the desktop with
   `RNDEVTOOLS_CHILD_ENV_STRIP` set to comma-separated exact names and
   `NAME_PREFIX*` patterns, for example `EXAMPLE_AGENT_*,EXAMPLE_TOKEN` (at
@@ -207,22 +211,76 @@ declare its name here and put its value in this worktree's `.env.local`.
 }
 ```
 
-Each worktree populates the app directory's ignored `.env.local` using its
-normal setup. RN Devtools checks the listed names before booting a
-Simulator and when planning or installing a native build. Use literal
-values and list build selectors and client-visible settings. Keep upload
-credentials, server keys and shell settings out of the list. Declaring
-`envNames` disables Expo's automatic dotenv loading for native planning.
-Metro disables automatic dotenv loading for the process it starts. Its
-explicit environment settings and injected backend values take precedence
-in that process. The Expo development bundle can still inline
-`EXPO_PUBLIC_*` values from the app's dotenv files. Avoid defining a name
-in both places and check the app's actual destination when diagnosing a
-connection.
+`lane.envNames` lists 1 to 32 names, each of 1 to 64 capital letters, digits
+and underscores that starts with a letter: build selectors and
+client-visible settings. Each worktree
+populates the app directory's ignored `.env.local` with their values using
+its normal setup. Every Metro start reads the listed names, and only those,
+from that file: a lane's start, and the restarts RN Devtools makes on its own
+(a local backend that attaches late, ports that moved, a resumed lane). A
+value changed in the file therefore reaches a running lane's Metro at its
+next restart; replace the lane to apply it at once. A lane start reports a
+missing or refused value, normally before it boots a Simulator. RN Devtools
+never stores or echoes the values and takes them literally: unlike Expo's
+own loader, it does not expand `${VAR}`. A listed name's value from the file
+wins over one the desktop inherited. Native planning and installation also
+check these values. Declaring `envNames` disables Expo's automatic dotenv
+loading during native planning.
 
-The optional `ios` entry sets the dev-client launch target for newly created
-lanes. Create a new lane after changing the identity or local settings. For
-a hosted backend selected by the app, start the lane with `--backend off`.
+RN Devtools sets `EXPO_NO_DOTENV=1`, so Expo CLI loads no `.env` file into
+Metro's process. Expo SDK 57's development bundle still reads `EXPO_PUBLIC_*`
+itself from the app's `.env`, `.env.development`, `.env.local` and
+`.env.development.local`, over Metro's environment, and rebuilds when they
+change: the app sees those files' `EXPO_PUBLIC_*` values whatever Metro was
+given. Listing a name puts its value in Metro's process, where
+`app.config.js` reads it, and makes each lane start check that the worktree
+has one.
+
+RN Devtools refuses a listed name that:
+
+- it sets on every lane's Metro: `NODE_ENV`, `RCT_METRO_PORT`,
+  `EXPO_NO_DOTENV`, `EXPO_NO_INTERACTIVE`, `EXPO_NO_DEV_MENU`,
+  `EXPO_UNSTABLE_BONJOUR`, `CI` and `NODE_OPTIONS`;
+- Expo refuses to load from `.env` files, such as `NODE_PATH`, `LD_PRELOAD`
+  and every `DYLD_*`;
+- Expo CLI or Node reads only as it starts, never from an `.env` file:
+  `EXPO_OVERRIDE_METRO_CONFIG`, `EXPO_PACKAGER_PROXY_URL`,
+  `EXPO_UNIVERSE_DIR`, `EXPO_UNSTABLE_MCP_SERVER` and `OPENSSL_CONF`;
+- names a credential: it contains `SECRET`, `SERVICE_ROLE`, `PASSWORD`,
+  `PASSWD`, `PRIVATE_KEY`, `ROOT_KEY`, `DB_URL` or `DATABASE_URL`, or has an
+  `ACCESS_TOKEN` or `AUTH_TOKEN` part. Keep upload credentials and server keys
+  out of the list;
+- a lane keeps out of Metro, as an agent session's variables and the names
+  `RNDEVTOOLS_CHILD_ENV_STRIP` lists;
+- the lane environment's `metroEnv` sets.
+
+A name has one owner, since Expo would show the app the file's value while
+the lane reported another. A listed name that the local backend sets (see
+[Local Supabase per worktree](#local-supabase-per-worktree-alpha)) stays the
+app's. With `--backend auto` the backend gives that lane none of its values
+and starts no stack for it, and the lane's `backend` reads `skipped` with
+reason `dotenv-shadowed`. With `--backend required` the start is refused
+before the Simulator boots while local Supabase is on. While it is off, the
+desktop learns which names the backend sets only once the Simulator has
+booted, so the start is refused then, and the refusal says to turn local
+Supabase on as well. When the app comes to list such a name while its lane
+runs, the next lane up or Metro restart restarts Metro without the
+backend's values, and a lane the desktop restored after a restart says
+`needs-restart` until then. A `required` lane's Metro stops instead: its
+lane up is refused, as a start is, and its Metro restart fails and says
+why. Start it with `--backend auto` or `off` to keep the app's value. To
+use the local backend, remove the name from `lane.envNames` and from the
+app's `.env` files.
+
+A value is refused when it is longer than 1,024 characters, holds a control
+character other than a tab or a line break, or holds a Supabase secret key
+or a URL with a password. Both files must be regular files, not symlinks:
+`.env.local` of at most 256 KiB, `.rndevtools.json` of at most 16 KiB. Copy a
+shared env file into the worktree rather than linking it.
+
+The optional `ios` entry needs both `scheme` and `bundleIdentifier`. It wins
+over `app.json` for the dev-client launch and its restart, and a lane reads
+it once, when the lane is created: create a new lane after changing it.
 
 Before building, run `rndevtools native --operation plan --worktree "$PWD"`
 from the Expo app directory. If Expo evaluates to a different iOS bundle,
@@ -410,6 +468,9 @@ and [CLI v3 migration guide](https://supabase.com/docs/guides/local-development/
 - **Lanes.** A lane on a development worktree starts or resumes that worktree's
   stack while the Simulator boots. Its Metro gets only the stack's API URL and
   publishable key, under variable names you configure in the tab's settings.
+  A lane whose app lists one of those names in `lane.envNames` keeps the
+  app's values instead, and a `--backend required` start is refused (see
+  [App configuration for lanes](#app-configuration-for-lanes)).
 - **Agents.** Agents use `rndevtools supabase --operation up|down|ls|status|env|reset|log|destroy`,
   or the `supabase` MCP tool, plus the worktree's own `supabase … --local` data
   commands. `rndevtools setup` installs the `rndevtools-supabase` skill and a

@@ -156,10 +156,10 @@ instructions repeat the rules against hand-run stack commands. Claude Code passe
 `CLAUDE_CODE_SESSION_ID` to the servers it spawns. Codex can share an MCP
 process across chats. RN Devtools reads the Codex client's `_meta.threadId`
 on each request so the chat's CLI and MCP calls use the same owner. Clients
-that supply no session or thread ID usually fall back to a shared identity
-derived from the client's name (`mcp-<client>`). The Android tool instead
-uses a random identity scoped to that MCP server process. Use a distinct
-session ID for each agent sharing one server.
+that supply no session or thread ID get a random owner for the life of the
+MCP server process. Anonymous chats sharing a process share that owner. Give
+each agent a distinct session ID when sharing a server. Release anonymous
+lanes before restarting the server, or release them in the desktop afterward.
 
 ## Setup for coding agents
 
@@ -231,7 +231,6 @@ Host Accessibility, Screen Recording, camera, and microphone permissions are
 separate macOS grants. Ordinary simulator input and screenshots do not require
 those host grants; enable them only for a feature that actually uses them.
 
-Codex MCP clients that omit a thread identity use a shared synthetic identity.
 For explicit session attribution, call the CLI from that chat's shell, which
 passes `CODEX_THREAD_ID`; do not hardcode a thread ID into the global MCP config.
 
@@ -596,8 +595,9 @@ opens, so the app starts fresh with only this lane's Metro, and a terminate
 that fails fails the launch. A lane does that without the flag on its first
 dev-client launch, from whichever of `up` and `launch` opens the dev client
 first (a lane started with `--launch=false` included), as far as it can: it
-names the app by the bundle identifier the lane read at startup.
-When there is none, or the Simulator
+names the app by the bundle identifier the worktree declared when the lane
+started (`.rndevtools.json` `lane.ios`, else `app.json`
+`ios.bundleIdentifier`), and when there is none, or the Simulator
 cannot terminate the app, the launch goes ahead and the receipt's `warnings`
 say so; a launch held back until the lane's local backend is ready opens
 after `up` has returned, and only the lane's log (`lane --operation log`) says
@@ -654,12 +654,13 @@ lane's Metro is ready (reserve the lane with `up --launch=false` first):
 `rndevtools lane --operation launch --lane-id <laneId> --restart`. The build
 names no port, because Expo CLI refuses `--port` with `--no-bundler`, and it
 opens the app it installs against port 8081; the restart reopens the app with
-the lane's Metro. A lane started without a configured bundle identifier
+the lane's Metro. A lane started without a bundle identifier
+(`.rndevtools.json` `lane.ios`, else `app.json` `ios.bundleIdentifier`)
 refuses `--restart`, so for it the plan gives the launch without
 the flag and says how to quit the app before it: shut the Simulator down
 with `rndevtools simulator --operation shutdown --udid <UDID>` and boot it
 again with `--operation boot`, which keep the lane, its Metro and the
-Simulator's data; or declare `ios.bundleIdentifier` and replace the lane,
+Simulator's data; or declare a bundle identifier and replace the lane,
 whose first dev-client launch restarts the app; or ask the user to quit it.
 For a lane started without a scheme, the launch carries `--url` with the dev
 client's full launch URL, built from the scheme the plan reads from the
@@ -669,9 +670,18 @@ in when that config names no URL scheme.
 `lane --operation up --backend auto|off|required` decides the worktree's local
 Supabase. `auto`, the default for the `development` environment, starts the
 worktree's own stack when RN Devtools manages its Supabase project and hands
-Metro the stack's URL and publishable key, and never fails the lane; `required`
-fails the lane when the stack cannot start; `off` skips it. Without the flag
-the desktop applies the environment's default. The receipt's `lane.backend`
+Metro the stack's URL and publishable key, and never fails the lane over the
+stack; `required` fails the lane when the stack cannot start; `off` skips it.
+Without the flag the desktop applies the environment's default. When
+`.rndevtools.json` `lane.envNames` lists a variable the stack sets, the app
+keeps its own value: under `auto` the lane gets nothing from the stack and
+its backend is `skipped` (reason `dotenv-shadowed`), and a `required` lane is
+refused before its Simulator boots, or, while local Supabase is off, once it
+has booted. A running lane whose app comes to list
+one gets a Metro without the stack's values at its next `lane --operation up`
+or Metro restart; a `required` lane's Metro stops instead, and its
+`lane --operation up` is refused. To use the stack, remove the name from
+`lane.envNames` and from the app's `.env` files. The receipt's `lane.backend`
 reports `ready`, `starting` (the app launches once the stack is ready),
 `skipped`, `shadowed`, `refused`, or `failed`, with the reason. A `starting`
 backend usually carries a `jobId` (follow it with `wait --condition job`); one

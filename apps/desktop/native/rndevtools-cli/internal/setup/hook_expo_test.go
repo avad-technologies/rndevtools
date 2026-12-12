@@ -155,9 +155,9 @@ func TestHookBlocksExpoRunIOSThatStartsItsOwnMetro(t *testing.T) {
 			// the dev client's full URL for a lane that has no scheme.
 			"run the launch the plan quotes, exactly as quoted",
 			"`rndevtools lane --operation launch --worktree <app directory> --restart`",
-			"Only a lane started with an `ios.bundleIdentifier` in `app.json` takes `--restart`",
+			"Only a lane started with a bundle identifier (`lane.ios` in the app directory's `.rndevtools.json`, else `ios.bundleIdentifier` in `app.json`) takes `--restart`",
 			"the plan leaves the flag out and says how to quit the app first",
-			"A lane started without a `scheme` in `app.json` opens its dev client only by its full URL",
+			"A lane started without a scheme in either file opens its dev client only by its full URL",
 			"`--url '<scheme>://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A<port>&disableOnboarding=1&disableAutoLaunch=1'`",
 		} {
 			if !decision.Block || !strings.Contains(decision.Reason, want) {

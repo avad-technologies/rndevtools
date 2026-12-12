@@ -253,7 +253,12 @@ type LaneBackendView = Readonly<{
 	holder?: LaneBackendHolder;
 	/** Other holders, e.g. `Codex 5d1b8f40 · gone · stops in 7 min`. */
 	others: readonly string[];
-	/** The stack attached after Metro started, or its ports moved since. */
+	/**
+	 * Offers Restart Metro to attach: the lane's stack flags it (for example,
+	 * the stack attached after Metro started, or its ports moved since), or its
+	 * summary reads needs-restart and its reason is not `dotenv-shadowed`. A
+	 * lane that yielded is on no stack, so never then.
+	 */
 	needsMetroRestart: boolean;
 	/** The lane's Simulator last ran against another stack (sb-127-auth-token). */
 	carryOver: boolean;
@@ -346,8 +351,17 @@ export function laneBackendView(
 		appEnvNames: summary?.appEnvNames ?? [],
 		...(holder ? { holder } : {}),
 		others: [...new Set(others)].slice(0, 3),
+		// The restart-metro operation is refused unless the lane's stack flags a
+		// lane, and a served answer clears the lane's flag before the lane
+		// service records needs-restart. So a lane whose reason is
+		// dotenv-shadowed is offered the restart only by its stack's flag: one
+		// that yielded is on no stack, and one the backend serves shows the lane
+		// service's note in its reason, unless the 1024-character bound cuts it.
+		// A ready lane shows no reason, so it keeps the summary's ask, as on
+		// main, though the operation refuses it the same way.
 		needsMetroRestart:
-			summary?.metro === 'needs-restart' ||
+			(summary?.metro === 'needs-restart' &&
+				summary.reason !== 'dotenv-shadowed') ||
 			stack?.lanes.some(
 				(candidate) =>
 					candidate.laneId === lane.id && candidate.needsMetroRestart

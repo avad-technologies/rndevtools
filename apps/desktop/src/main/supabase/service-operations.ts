@@ -1706,7 +1706,10 @@ async function handle(
 				);
 			}
 			return done(engine, operation, {
-				message: "Metro restarted with the lane's database.",
+				// A lane that yielded at the restart got none of the backend's values.
+				message: engine.laneYielded(operation.laneId)
+					? "Metro restarted without the local backend's values: the app sets a name the backend maps in .rndevtools.json lane.envNames."
+					: "Metro restarted with the lane's database.",
 			});
 		case 'choose-path':
 			return choosePath(engine, operation, context);

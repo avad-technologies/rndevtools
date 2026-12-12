@@ -2,12 +2,19 @@ import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { androidPackageSchema } from '../shared/android-protocol';
-import { laneSchemeSchema, METRO_ENV_NAME } from '../shared/lane-protocol';
+import {
+	laneBundleIdentifierSchema,
+	laneSchemeSchema,
+	METRO_ENV_NAME,
+} from '../shared/lane-protocol';
 import {
 	runSimulatorCommand,
 	SimulatorCommandError,
 } from './simulator-command-runner';
-import { readBoundedText } from './supabase/bounded-read';
+import {
+	type BoundedTextResult,
+	readBoundedText,
+} from './supabase/bounded-read';
 
 const GIT_PATH = '/usr/bin/git';
 const GIT_TIMEOUT_MS = 10_000;
@@ -35,6 +42,9 @@ export const worktreeConfigSchema = z.strictObject({
 			.array(z.string().regex(METRO_ENV_NAME))
 			.min(1)
 			.max(32)
+			// A name listed twice is one name in every check and message after
+			// this schema, whose limit of 32 counts the entries as listed.
+			.transform((names) => [...new Set(names)])
 			.optional(),
 		android: z
 			.strictObject({ scheme: laneSchemeSchema, package: androidPackageSchema })
@@ -42,14 +52,35 @@ export const worktreeConfigSchema = z.strictObject({
 		ios: z
 			.strictObject({
 				scheme: laneSchemeSchema,
-				bundleIdentifier: z
-					.string()
-					.max(256)
-					.regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/),
+				bundleIdentifier: laneBundleIdentifierSchema,
 			})
 			.optional(),
 	}),
 });
+
+/**
+ * Why a lane cannot use one of the app's files, for every way
+ * readBoundedText refuses it but a missing file. Names the file, its limit
+ * and an errno code at most, never its content. `purpose` ends the sentence.
+ */
+export function laneFileProblem(
+	file: string,
+	result: Exclude<BoundedTextResult, { status: 'ok' | 'missing' }>,
+	limit: string,
+	purpose = ''
+): string {
+	const subject = `The app worktree's ${file}`;
+	switch (result.status) {
+		case 'too-large':
+			return `${subject} is larger than ${limit}. RN Devtools reads at most ${limit} there${purpose}.`;
+		case 'not-a-file':
+			return `${subject} is not a regular file. RN Devtools reads only a regular file there${purpose}.`;
+		case 'error':
+			return result.code === 'ELOOP'
+				? `${subject} is a symlink. RN Devtools reads only a regular file there${purpose}.`
+				: `${subject} could not be read${result.code ? ` (${result.code})` : ''}.`;
+	}
+}
 
 /** Optional lane settings next to the Expo config, outside the app manifest. */
 export async function readWorktreeLaneConfig(
@@ -62,17 +93,26 @@ export async function readWorktreeLaneConfig(
 	);
 	if (file.status === 'missing') return {};
 	if (file.status !== 'ok') {
-		throw new Error(
-			`Read ${LANE_CONFIG_FILE} as a regular file of at most 16 KiB.`
-		);
+		throw new Error(laneFileProblem(LANE_CONFIG_FILE, file, '16 KiB'));
 	}
 	try {
+		// An editor may save the file with a byte order mark; JSON has none.
 		return worktreeConfigSchema.parse(
 			JSON.parse(file.text.replace(/^\uFEFF/, ''))
 		).lane;
-	} catch {
+	} catch (error) {
+		if (
+			error instanceof z.ZodError &&
+			error.issues.some(
+				({ path }) => path[0] === 'lane' && path[1] === 'android'
+			)
+		) {
+			throw new Error(
+				`Invalid ${LANE_CONFIG_FILE}. Check the lane.android scheme and package.`
+			);
+		}
 		throw new Error(
-			`Invalid ${LANE_CONFIG_FILE}. Check lane.envNames, the lane.ios scheme and bundle identifier, and lane.android scheme and package.`
+			`Invalid ${LANE_CONFIG_FILE}. Check lane.envNames and the lane.ios scheme and bundle identifier.`
 		);
 	}
 }

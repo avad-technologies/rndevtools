@@ -10,6 +10,7 @@ import {
 	supabaseOperationSchema,
 } from '../../shared/supabase-protocol';
 import { AgentCliError } from '../agent-cli-service';
+import { agentNextWithNotes } from './agent-operations';
 import { SECRET_SHAPED } from './cli-fixtures.test-support';
 import {
 	createEngineHarness,
@@ -295,6 +296,164 @@ describe('supabase up', () => {
 		const next = await h.identity(repo);
 		expect(h.engine.stackStore.record(stackId)?.holds).toEqual([]);
 		expect(h.engine.stackStore.record(next)?.holds).toHaveLength(1);
+	});
+});
+
+describe('agentNextWithNotes', () => {
+	const note = `Lane ${LANE_ID}'s Metro did not restart: The lane requires its local backend, so its Metro was stopped.`;
+
+	it('puts the notes first and cuts them, never the next step', () => {
+		const next = 'x'.repeat(900);
+		const text = agentNextWithNotes([note], next);
+		expect(text).toHaveLength(1_024);
+		expect(text.startsWith(`Lane ${LANE_ID}'s Metro`)).toBe(true);
+		expect(text.endsWith(`\u2026 ${next}`)).toBe(true);
+		expect(agentNextWithNotes([], next)).toBe(next);
+	});
+
+	it('leaves the notes out when the next step leaves no room for them', () => {
+		// Room for one character of the notes and the ellipsis.
+		const roomy = 'x'.repeat(1_021);
+		expect(agentNextWithNotes([note], roomy)).toBe(`L\u2026 ${roomy}`);
+		for (const length of [1_022, 1_023, 1_024]) {
+			const next = 'x'.repeat(length);
+			expect(agentNextWithNotes([note], next)).toBe(next);
+		}
+	});
+
+	it("counts code points, as the up result's schema does", () => {
+		const upResult = supabaseAgentResultSchema.options[0];
+		expect(upResult.shape.operation.value).toBe('up');
+		const next = 'x'.repeat(900);
+		// Two UTF-16 units each: the cut keeps 122 of them and the ellipsis,
+		// 1024 code points in all with the next step.
+		const wide = '\u{1F600}'.repeat(200);
+		const text = agentNextWithNotes([wide], next);
+		expect(text).toBe(`${'\u{1F600}'.repeat(122)}\u2026 ${next}`);
+		expect(upResult.shape.next.safeParse(text).success).toBe(true);
+		// A next step outside the BMP leaves room by its code points too.
+		const wideNext = '\u{1F600}'.repeat(1_021);
+		const short = agentNextWithNotes([note], wideNext);
+		expect(short).toBe(`L\u2026 ${wideNext}`);
+		expect(upResult.shape.next.safeParse(short).success).toBe(true);
+		// One code point more is past the bound.
+		expect(upResult.shape.next.safeParse(`${short}x`).success).toBe(false);
+	});
+});
+
+describe("supabase up for a stack whose lanes' Metro must restart", () => {
+	/** A lane served by the worktree's stack, whose API port then moved. */
+	async function stale() {
+		const { h, repo, stackId } = await setup();
+		h.lanes.lanes = [fakeLane({ id: LANE_ID, worktreePath: repo })];
+		await h.engine.ensureForLane({
+			laneId: LANE_ID,
+			worktreePath: repo,
+			branch: 'main',
+			environmentId: 'development',
+			policy: 'auto',
+		});
+		await h.settle();
+		const stack = h.cli.stacks.get(stackId);
+		if (stack) stack.apiPort = 27_001;
+		await h.engine.readStatus(stackId);
+		expect(
+			h.engine.getState().stacks.find((candidate) => candidate.id === stackId)
+				?.lanes[0]?.needsMetroRestart
+		).toBe(true);
+		return { h, repo };
+	}
+
+	it("says a lane's Metro restarted without the stack's values when its app lists a name the backend sets", async () => {
+		const { h, repo } = await stale();
+		// The lane service asks the backend again, and the lane yields.
+		h.lanes.restartMetroImpl = async (laneId) => {
+			h.engine.yieldLane(laneId);
+		};
+		const result = await agent(h, up(repo));
+		if (result.operation !== 'up') throw new Error('not up');
+		expect(result.metro).toBe('restarted');
+		expect(result.warnings).toContain('dotenv-shadowed');
+		expect(result.next).toMatch(
+			new RegExp(
+				`^Lane ${LANE_ID}'s Metro restarted without this stack's values: its app sets a name the backend maps in \\.rndevtools\\.json lane\\.envNames\\. Run `
+			)
+		);
+	});
+
+	it("says why a lane's Metro did not restart, and that none did", async () => {
+		const { h, repo } = await stale();
+		h.lanes.restartMetroImpl = async () => {
+			throw new Error(
+				'The lane requires its local backend, so its Metro was stopped.'
+			);
+		};
+		const result = await agent(h, up(repo));
+		if (result.operation !== 'up') throw new Error('not up');
+		expect(result.metro).toBe('unchanged');
+		expect(result.next).toMatch(
+			new RegExp(
+				`^Lane ${LANE_ID}'s Metro did not restart: The lane requires its local backend, so its Metro was stopped\\. Run `
+			)
+		);
+		expect(result.warnings).not.toContain('dotenv-shadowed');
+	});
+
+	it('names the lane whose Metro did not restart, and says Metro restarted when another lane did', async () => {
+		const { h, repo, stackId } = await setup();
+		const other = 'lane-22222222-3333-4444-8555-666666666666';
+		h.lanes.lanes = [
+			fakeLane({ id: LANE_ID, worktreePath: repo }),
+			fakeLane({
+				id: other,
+				worktreePath: repo,
+				port: 8_082,
+				simulatorUdid: 'BBBBBBBB-CCCC-4DDD-8EEE-FFFFFFFFFFFF',
+			}),
+		];
+		for (const laneId of [LANE_ID, other]) {
+			await h.engine.ensureForLane({
+				laneId,
+				worktreePath: repo,
+				branch: 'main',
+				environmentId: 'development',
+				policy: 'auto',
+			});
+		}
+		await h.settle();
+		const stack = h.cli.stacks.get(stackId);
+		if (stack) stack.apiPort = 27_001;
+		await h.engine.readStatus(stackId);
+		h.lanes.restartMetroImpl = async (laneId) => {
+			if (laneId === other)
+				throw new Error('Metro did not answer on port 8082.');
+		};
+		const result = await agent(h, up(repo));
+		if (result.operation !== 'up') throw new Error('not up');
+		expect(h.lanes.metroRestarts).toEqual([
+			{ laneId: LANE_ID, reason: 'attach' },
+			{ laneId: other, reason: 'attach' },
+		]);
+		expect(result.metro).toBe('restarted');
+		expect(result.next).toMatch(
+			new RegExp(
+				`^Lane ${other}'s Metro did not restart: Metro did not answer on port 8082\\. Run `
+			)
+		);
+		expect(result.next).not.toContain(LANE_ID);
+	});
+
+	it("says nothing more when every lane's Metro restarted with the stack's values", async () => {
+		const { h, repo } = await stale();
+		const result = await agent(h, up(repo));
+		if (result.operation !== 'up') throw new Error('not up');
+		expect(result.metro).toBe('restarted');
+		expect(result.next).toMatch(
+			/^Run `pnpm exec supabase migration up --local`/
+		);
+		expect(h.lanes.metroRestarts).toEqual([
+			{ laneId: LANE_ID, reason: 'attach' },
+		]);
 	});
 });
 

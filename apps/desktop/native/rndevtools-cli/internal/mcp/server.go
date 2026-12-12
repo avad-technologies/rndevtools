@@ -69,9 +69,10 @@ type Config struct {
 // Server is one stdio MCP session.
 type Server struct {
 	config Config
-	// Keep Android lanes private to this server if a client supplies no
-	// thread or session ID. Two copies of the same product may be running.
-	androidFallbackID string
+	// A client name identifies a product, never a session. Keep a single
+	// synthetic owner across this server's calls and desktop reconnects.
+	// The mcp- prefix retains the desktop's scoped cleanup and recovery rules.
+	fallbackID string
 	// lock guards clientName: initialize sets it on the reader while calls
 	// read it on their own goroutines.
 	lock       sync.Mutex
@@ -88,7 +89,7 @@ func New(config Config) *Server {
 	if config.ReadFile == nil {
 		config.ReadFile = os.ReadFile
 	}
-	return &Server{config: config, androidFallbackID: "mcp-android-" + rand.Text(), linger: cancelLinger}
+	return &Server{config: config, fallbackID: "mcp-" + rand.Text(), linger: cancelLinger}
 }
 
 // SocketTransport sends requests over the desktop's private socket.
@@ -562,6 +563,8 @@ const instructions = `For Android emulators use android with operation ls, then 
 	`never start or stop a stack RN Devtools manages by hand, and never run supabase stop --all, ` +
 	`stack destroy, or kill postgres, which hit other agents' stacks. When your task is done, call ` +
 	`release with all=true so your devices go back to the pool and your stacks stop (data kept). ` +
+	`Without a thread or session ID, stop your lanes with operation down before restarting MCP. ` +
+	`After a restart, use the desktop to release any remaining anonymous lanes. ` +
 	`Errors carry "recovery" text and native (operation plan) carries a "recommendation"; follow them before ` +
 	`improvising.`
 
@@ -682,7 +685,7 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 		// so the model sees the message and can correct the call.
 		return toolError("invalid_arguments", err.Error(), false, fmt.Sprintf("Check the %s tool's input schema.", kind)), nil
 	}
-	response, err := server.send(ctx, kind, parsed, lookup)
+	response, err := server.send(ctx, parsed, lookup)
 	if err != nil {
 		return toolError(classifyTransportError(err)), nil
 	}
@@ -694,15 +697,12 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 	return server.toolSuccess(response.Result, capture), nil
 }
 
-func (server *Server) send(ctx context.Context, kind protocol.Command, parsed command.Parsed, lookup func(string) string) (protocol.Response, error) {
+func (server *Server) send(ctx context.Context, parsed command.Parsed, lookup func(string) string) (protocol.Response, error) {
 	requestID, err := protocol.NewRequestID("mcp-")
 	if err != nil {
 		return protocol.Response{}, err
 	}
-	request := protocol.Request{Protocol: protocol.Name, ID: requestID, Command: parsed.Command}
-	if agent := server.agent(kind, lookup); agent != nil {
-		request.Agent = agent
-	}
+	request := protocol.Request{Protocol: protocol.Name, ID: requestID, Command: parsed.Command, Agent: server.agent(lookup)}
 	if _, err := protocol.EncodeRequest(request); err != nil {
 		return protocol.Response{}, err
 	}
@@ -712,16 +712,13 @@ func (server *Server) send(ctx context.Context, kind protocol.Command, parsed co
 // agent attributes requests to the coding-agent session that spawned this
 // server. The session variables win; failing those, the MCP client's name
 // identifies at least which agent product is calling.
-func (server *Server) agent(tool protocol.Command, lookup func(string) string) map[string]any {
+func (server *Server) agent(lookup func(string) string) map[string]any {
 	if agent := command.AgentFromEnvironment(lookup); agent != nil {
 		return agent
 	}
 	server.lock.Lock()
 	clientName := server.clientName
 	server.lock.Unlock()
-	if clientName == "" && tool != protocol.CommandAndroid {
-		return nil
-	}
 	kind := "other"
 	lower := strings.ToLower(clientName)
 	switch {
@@ -730,30 +727,7 @@ func (server *Server) agent(tool protocol.Command, lookup func(string) string) m
 	case strings.Contains(lower, "codex"):
 		kind = "codex"
 	}
-	sessionID := "mcp-" + sanitizeSession(clientName)
-	if tool == protocol.CommandAndroid {
-		sessionID = server.androidFallbackID
-	}
-	return map[string]any{"kind": kind, "sessionId": sessionID}
-}
-
-func sanitizeSession(value string) string {
-	var builder strings.Builder
-	for _, r := range value {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
-			builder.WriteRune(r)
-		default:
-			builder.WriteRune('-')
-		}
-		if builder.Len() >= 100 {
-			break
-		}
-	}
-	if builder.Len() == 0 {
-		return "client"
-	}
-	return builder.String()
+	return map[string]any{"kind": kind, "sessionId": server.fallbackID}
 }
 
 // toolSuccess renders a result. Screenshots are embedded as an image content

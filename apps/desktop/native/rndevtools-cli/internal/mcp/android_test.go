@@ -87,7 +87,7 @@ func TestAndroidMCPUsesCodexThreadsAndOnlyEmbedsCaptures(t *testing.T) {
 	}
 }
 
-func TestAndroidMCPFallbackIsPerServerAndOnlyForAndroid(t *testing.T) {
+func TestAndroidMCPFallbackIsPerServerAndSharedWithOtherTools(t *testing.T) {
 	start := func() string {
 		t.Helper()
 		server, calls := newTestServer(t, func(r protocol.Request) (protocol.Response, error) {
@@ -104,7 +104,7 @@ func TestAndroidMCPFallbackIsPerServerAndOnlyForAndroid(t *testing.T) {
 		)
 		owner := callWith(t, *calls, `"operation":"up"`).request.Agent
 		id, _ := owner["sessionId"].(string)
-		if owner["kind"] != "other" || !strings.HasPrefix(id, "mcp-android-") {
+		if owner["kind"] != "other" || !strings.HasPrefix(id, "mcp-") {
 			t.Fatalf("expected scoped fallback session, got %v", owner)
 		}
 		for _, op := range []string{"input", "down"} {
@@ -113,7 +113,7 @@ func TestAndroidMCPFallbackIsPerServerAndOnlyForAndroid(t *testing.T) {
 			}
 		}
 		for _, name := range []string{"lane", "release", "agents"} {
-			if got := callWith(t, *calls, `"kind":"`+name+`"`).request.Agent; got["sessionId"] != "mcp-T3-Code" || got["kind"] != "other" {
+			if got := callWith(t, *calls, `"kind":"`+name+`"`).request.Agent; got["sessionId"] != id || got["kind"] != "other" {
 				t.Errorf("%s changed its fallback identity: %v", name, got)
 			}
 		}
@@ -142,7 +142,7 @@ func TestAndroidMCPFavorsExplicitSessionsAndScopesAnonymousCalls(t *testing.T) {
 		agent := callWith(t, *calls, `"kind":"android"`).request.Agent
 		doctor := callWith(t, *calls, `"kind":"doctor"`).request.Agent
 		if tc.variable == "" {
-			if agent["sessionId"] != server.androidFallbackID || doctor != nil {
+			if agent["sessionId"] != server.fallbackID || doctor["sessionId"] != server.fallbackID || doctor["kind"] != "other" {
 				t.Fatalf("anonymous calls: Android %v, doctor %v", agent, doctor)
 			}
 		} else if agent["kind"] != tc.kind || agent["sessionId"] != "session-456" || doctor["sessionId"] != agent["sessionId"] {

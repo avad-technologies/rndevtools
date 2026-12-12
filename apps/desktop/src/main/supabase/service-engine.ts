@@ -600,6 +600,10 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	readonly #pathChecks = new Map<string, SupabasePathCheck>();
 	#heads = new Map<string, Readonly<{ ref: string; since: number }>>();
 	readonly #attachments = new Map<string, LaneAttachment>();
+	/** Only the latest in-flight ensure for a lane can change its hold. */
+	readonly #laneEnsures = new Map<string, symbol>();
+	/** Lanes whose latest ensure yielded to their app (yieldLane). */
+	readonly #yieldedLanes = new Set<string>();
 	readonly #cliChanged = new Set<string>();
 	readonly #stackFolders = new Map<string, boolean>();
 	readonly #interests = new Map<string, SupabaseInterest>();
@@ -2441,6 +2445,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			agent?: DeviceHolder | undefined;
 		}>
 	): void {
+		this.#yieldedLanes.delete(attachment.laneId);
 		const existing = this.#attachments.get(attachment.laneId);
 		const same = existing?.stackId === attachment.stackId;
 		this.#attachments.set(attachment.laneId, {
@@ -2552,6 +2557,31 @@ export class SupabaseEngine implements SupabaseServiceApi {
 
 	/** Lane down: drops the lane's hold without waiting; idempotent. */
 	detachLane(laneId: string): void {
+		// A refused ensure detaches a lane that still runs: its yield stays.
+		if (!this.#lanes().some((lane) => lane.id === laneId)) {
+			this.#yieldedLanes.delete(laneId);
+		}
+		this.#dropAttachment(laneId);
+	}
+
+	/**
+	 * A lane whose app lists a mapped name takes it from its .env.local: it
+	 * holds no stack, and a boot restores no attachment for it until an
+	 * ensure serves it again (attachLane), or it is detached once gone.
+	 */
+	yieldLane(laneId: string): void {
+		this.#yieldedLanes.add(laneId);
+		this.#dropAttachment(laneId);
+	}
+
+	/** Whether the lane yielded and no ensure has served it since. */
+	laneYielded(laneId: string): boolean {
+		return this.#yieldedLanes.has(laneId);
+	}
+
+	#dropAttachment(laneId: string): void {
+		// Lane down can precede the initial worktree lookup and attachment.
+		this.#laneEnsures.delete(laneId);
 		if (!this.#attachments.delete(laneId)) return;
 		this.markDirty();
 		if (this.#active) this.#schedule('holds', 0, () => this.reconcileHolds());
@@ -2570,11 +2600,17 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	/**
 	 * Restore only an explicit durable backend choice, on the lane's own app
 	 * and current branch. An off or legacy lane must not gain a backend hold
-	 * just because its environment defaults to auto.
+	 * just because its environment defaults to auto, nor a lane that yielded.
 	 */
 	#deriveLaneAttachments(): void {
 		for (const lane of this.#lanes()) {
-			if (this.#attachments.has(lane.id) || lane.metro === 'stopped') continue;
+			if (
+				this.#attachments.has(lane.id) ||
+				this.#yieldedLanes.has(lane.id) ||
+				lane.metro === 'stopped'
+			) {
+				continue;
+			}
 			if (lane.backendPolicy !== 'auto' && lane.backendPolicy !== 'required') {
 				continue;
 			}
@@ -2662,6 +2698,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			);
 			if (!lane && !attachment.pending) {
 				// The lane is gone without a detach (a crash, a store edit).
+				this.#laneEnsures.delete(attachment.laneId);
 				this.#attachments.delete(attachment.laneId);
 				continue;
 			}
@@ -3217,6 +3254,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 					});
 				}
 				for (const attachment of this.attachmentsOf(fromId)) {
+					this.#laneEnsures.delete(attachment.laneId);
 					this.attachLane({ ...attachment, stackId: target });
 				}
 				stops.push(fromId);
@@ -4136,6 +4174,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		this.#holds.delete(stackId);
 		this.exportPaths.delete(stackId);
 		for (const attachment of this.attachmentsOf(stackId)) {
+			this.#laneEnsures.delete(attachment.laneId);
 			this.#attachments.delete(attachment.laneId);
 		}
 		this.markDirty();
@@ -5180,7 +5219,20 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		input: LaneBackendEnsureInput,
 		signal?: AbortSignal
 	): Promise<LaneBackendEnsureResult> {
-		return ensureSupabaseForLane(this, input, signal);
+		const { laneId } = input;
+		const token = Symbol();
+		if (laneId) this.#laneEnsures.set(laneId, token);
+		const isCurrent = () => !laneId || this.#laneEnsures.get(laneId) === token;
+		const answer = ensureSupabaseForLane(this, { ...input, isCurrent }, signal);
+		// The first answer can be 'starting'. Keep its authority until the
+		// late answer settles, without delaying the caller or the next ensure.
+		if (laneId) {
+			const release = () => {
+				if (isCurrent()) this.#laneEnsures.delete(laneId);
+			};
+			void answer.then((result) => result.lateAttach).then(release, release);
+		}
+		return answer;
 	}
 
 	runAgentOperation(

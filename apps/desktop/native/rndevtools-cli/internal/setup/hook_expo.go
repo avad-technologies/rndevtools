@@ -164,8 +164,8 @@ func runIOSDecision() HookDecision {
 			"(add no `--port`: Expo CLI refuses it with `--no-bundler`; and leave out `--configuration Debug`: Debug is the default). " +
 			"The build opens the app against port 8081, so after it run the launch the plan quotes, exactly as quoted: " +
 			"`rndevtools lane --operation launch --worktree " + appDirectory + " --restart` starts the app fresh with the lane's Metro alone. " +
-			"Only a lane started with an `ios.bundleIdentifier` in `app.json` takes `--restart`: for one without, the plan leaves the flag out and says how to quit the app first. " +
-			"A lane started without a `scheme` in `app.json` opens its dev client only by its full URL, so for it the launch also carries " +
+			"Only a lane started with a bundle identifier (`lane.ios` in the app directory's `.rndevtools.json`, else `ios.bundleIdentifier` in `app.json`) takes `--restart`: for one without, the plan leaves the flag out and says how to quit the app first. " +
+			"A lane started without a scheme in either file opens its dev client only by its full URL, so for it the launch also carries " +
 			"`--url '<scheme>://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A<port>&disableOnboarding=1&disableAutoLaunch=1'`, " +
 			"with the URL scheme the app registers and the lane's Metro port.",
 	}
