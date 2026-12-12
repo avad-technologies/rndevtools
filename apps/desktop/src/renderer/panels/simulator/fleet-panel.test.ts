@@ -220,6 +220,7 @@ describe('Simulator Fleet first discovery', () => {
 			selectedDevice: undefined,
 			setSelectedDeviceUdid: () => undefined,
 			state: {
+				native: { status },
 				capability: {
 					status,
 					runtimeAvailability: { total: 0, available: 0 },

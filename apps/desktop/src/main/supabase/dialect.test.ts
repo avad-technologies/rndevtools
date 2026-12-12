@@ -131,6 +131,7 @@ describe('resolveSupabaseDialect', () => {
 			logs: true,
 			restart: true,
 			prepare: true,
+			install: false,
 			migrations: true,
 			inspect: true,
 			dump: true,
@@ -142,6 +143,115 @@ describe('resolveSupabaseDialect', () => {
 		expect(
 			[...dialect.version].every((character) => character.charCodeAt(0) >= 0x20)
 		).toBe(true);
+	});
+});
+
+describe.each(['3.5.0', '3.6.0'])('native Supabase CLI %s', (version) => {
+	const dialect = resolveSupabaseDialect(version);
+	const json = ['--output-format', 'json'];
+	it('selects full IDs for status, stop, restart, logs and confirmed destroy', () => {
+		expect(dialect).toMatchObject({
+			gate: 'verified',
+			manageable: true,
+			fixtures: 'supabase-3',
+			selector: '--stack',
+		});
+		for (const kind of [
+			'stack.status',
+			'stack.stop',
+			'stack.restart',
+		] as const) {
+			expect(argvOf({ kind, stackId: STACK }, dialect)).toEqual([
+				'stack',
+				kind.slice(6),
+				'--stack',
+				STACK,
+				...json,
+			]);
+		}
+		expect(
+			argvOf({ kind: 'stack.logs', stackId: STACK, tail: 10 }, dialect)
+		).toEqual(['stack', 'logs', '--stack', STACK, '--tail', '10', ...json]);
+		expect(
+			argvOf(
+				{
+					kind: 'stack.destroy',
+					stackIds: [STACK, OTHER_STACK],
+					confirmed: true,
+				},
+				dialect
+			)
+		).toEqual([
+			'stack',
+			'destroy',
+			'--stack',
+			STACK,
+			'--stack',
+			OTHER_STACK,
+			'--yes',
+			...json,
+		]);
+	});
+	it('only starts from a workdir and rejects mixed selectors, names and prefixes', () => {
+		expect(() =>
+			argvOf({ kind: 'stack.start', stackId: STACK, exclude: [] }, dialect)
+		).toThrow(SupabaseArgvError);
+		expect(
+			argvOf({ kind: 'stack.start', workdir: WORKDIR, exclude: [] }, dialect)
+		).toEqual([
+			'stack',
+			'start',
+			'--workdir',
+			WORKDIR,
+			'--runtime',
+			'native',
+			...json,
+		]);
+		for (const args of [
+			['stack', 'start', '--stack', STACK, '--runtime', 'native'],
+			['stack', 'stop', '--stack', 'named'],
+			['stack', 'status', '--stack', STACK.slice(0, 12)],
+			[
+				'stack',
+				'destroy',
+				'--stack',
+				STACK,
+				'--stack-id',
+				OTHER_STACK,
+				'--yes',
+			],
+			['stack', 'install', '--workdir', WORKDIR, '--runtime', 'auto'],
+			['stack', 'install', '--workdir', WORKDIR],
+		])
+			expect(() => assertSupabaseArgvAllowed([...args, ...json])).toThrow(
+				SupabaseArgvError
+			);
+	});
+	it('downloads native artifacts without preparing a new stack', () => {
+		const install = { kind: 'stack.install', workdir: WORKDIR } as const;
+		expect(argvOf(install, dialect)).toEqual([
+			'stack',
+			'install',
+			'--workdir',
+			WORKDIR,
+			'--runtime',
+			'native',
+			...json,
+		]);
+		expect(supabaseOperationBudget(install)).toMatchObject({
+			detached: true,
+			forceKillAfterMs: undefined,
+		});
+		expect(() => argvOf(install, verified)).toThrow(SupabaseArgvError);
+		expect(() =>
+			argvOf(
+				{ kind: 'stack.prepare', workdir: WORKDIR, capabilities: ['database'] },
+				dialect
+			)
+		).toThrow(SupabaseArgvError);
+		expect(() =>
+			argvOf(install, resolveSupabaseDialect(version.replace(/0$/, '1')))
+		).toThrow(SupabaseArgvError);
 	});
 });
 
@@ -951,7 +1061,6 @@ describe('adapter sources', () => {
 			"'docker'",
 			"'podman'",
 			"'--all'",
-			"'--stack'",
 			"'--env'",
 			"'--override-name'",
 			"'--debug'",

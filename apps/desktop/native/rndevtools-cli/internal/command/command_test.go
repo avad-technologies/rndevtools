@@ -21,6 +21,7 @@ func Parse(kind protocol.Command, arguments []string, stdin io.Reader, stdinAvai
 func TestValidateMatchesServerCommandUnion(t *testing.T) {
 	tests := map[protocol.Command]string{
 		protocol.CommandDoctor:     `{"kind":"doctor"}`,
+		protocol.CommandAndroid:    `{"kind":"android","operation":"ls"}`,
 		protocol.CommandSimulators: `{"kind":"simulators","includeUnavailable":true}`,
 		protocol.CommandSimulator:  `{"kind":"simulator","operation":"boot","udid":"` + testUDID + `"}`,
 		protocol.CommandApps:       `{"kind":"apps","udid":"` + testUDID + `"}`,
@@ -475,6 +476,27 @@ func TestLaneRestartIsForUpAndLaunchOnly(t *testing.T) {
 	}
 }
 
+func TestLaneStatusTakesOnlyOneTarget(t *testing.T) {
+	const id = "lane-11111111-2222-4333-8444-555555555555"
+	for _, args := range []map[string]any{
+		{"operation": "status", "worktree": "/Users/dev/app"},
+		{"operation": "status", "lane-id": id},
+	} {
+		if _, err := Build(protocol.CommandLane, args, func(string) string { return "viewer" }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{
+		{}, {"--worktree", "/Users/dev/app", "--lane-id", id},
+		{"--lane-id", id, "--udid", testUDID}, {"--lane-id", id, "--launch=false"},
+		{"--lane-id", id, "--restart"}, {"--lane-id", id, "--backend", "off"},
+	} {
+		if _, err := Parse(protocol.CommandLane, append([]string{"--operation", "status"}, args...), strings.NewReader(""), false); err == nil {
+			t.Fatalf("unexpected status arguments accepted: %v", args)
+		}
+	}
+}
+
 func TestLaneUpNeedsOnlyAWorktree(t *testing.T) {
 	// Without a udid the desktop picks a free Simulator or parks a device
 	// request for the user; the CLI must not demand one up front.
@@ -662,6 +684,7 @@ func TestPathFlagsResolveAgainstTheWorkingDirectory(t *testing.T) {
 		arguments []string
 	}{
 		{protocol.CommandSupabase, []string{"--operation", "up", "--worktree", "."}},
+		{protocol.CommandAndroid, []string{"--operation", "up", "--worktree", "."}},
 		{protocol.CommandLane, []string{"--operation", "up", "--worktree", "."}},
 		{protocol.CommandNative, []string{"--operation", "plan", "--worktree", "."}},
 	} {

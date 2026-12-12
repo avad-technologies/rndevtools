@@ -1,4 +1,5 @@
 import type { AgentBridge } from '../shared/agent-protocol';
+import type { AndroidBridge } from '../shared/android-protocol';
 import type { AppearanceBridge } from '../shared/appearance-protocol';
 import type { BuildInsightsBridge } from '../shared/build-insights-protocol';
 import type { FailureBridge } from '../shared/failure-protocol';
@@ -10,12 +11,15 @@ import type { SimulatorBridge } from '../shared/simulator-protocol';
 import type { SimulatorStreamBridge } from '../shared/simulator-stream-protocol';
 import type { SlimmingBridge } from '../shared/slimming-protocol';
 import type { SupabaseBridge } from '../shared/supabase-protocol';
+import type { UpdateBridge } from '../shared/update-protocol';
 
 declare global {
 	interface Window {
 		rnDevtools?: DesktopBridge &
+			AndroidBridge &
 			FailureBridge &
 			AppearanceBridge &
+			UpdateBridge &
 			SimulatorBridge &
 			SlimmingBridge &
 			RecipeBridge &

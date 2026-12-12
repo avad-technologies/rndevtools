@@ -492,6 +492,9 @@ export function SimulatorRuntimeProvider({
 		async (
 			operationInput: SimulatorOnboardingOperationInput
 		): Promise<SimulatorOnboardingReceipt> => {
+			// Automatic checks and repairs report their own status inside the agent panel.
+			// A focus-triggered scan must not steal the simulator's job notification.
+			const notify = operationInput.kind !== 'agentCli.check';
 			const actionId = nextActionId('onboarding');
 			const failed = (error: string): SimulatorOnboardingReceipt => ({
 				actionId,
@@ -502,22 +505,24 @@ export function SimulatorRuntimeProvider({
 			if (!bridge) {
 				const error =
 					'Simulator onboarding requires the secure desktop bridge.';
-				setActionStatus({ kind: 'error', message: error });
+				if (notify) setActionStatus({ kind: 'error', message: error });
 				return failed(error);
 			}
 			const key = JSON.stringify(operationInput);
 			if (pendingOnboardingKeysRef.current.has(key)) {
 				const error = 'This onboarding action is already open.';
-				setActionStatus({ kind: 'error', message: error });
+				if (notify) setActionStatus({ kind: 'error', message: error });
 				return failed(error);
 			}
 			pendingOnboardingKeysRef.current.add(key);
-			latestActionIdRef.current = actionId;
-			setSubmittedJobId(null);
-			setActionStatus({
-				kind: 'pending',
-				message: 'Opening the trusted setup flow…',
-			});
+			if (notify) {
+				latestActionIdRef.current = actionId;
+				setSubmittedJobId(null);
+				setActionStatus({
+					kind: 'pending',
+					message: 'Opening the trusted setup flow…',
+				});
+			}
 			try {
 				const receipt = await bridge.runSimulatorOnboardingOperation({
 					...operationInput,
@@ -528,24 +533,25 @@ export function SimulatorRuntimeProvider({
 					receipt.kind !== operationInput.kind
 				) {
 					const error = 'Onboarding returned a mismatched action receipt.';
-					setActionStatus({ kind: 'error', message: error });
+					if (notify) setActionStatus({ kind: 'error', message: error });
 					return failed(error);
 				}
-				setActionStatus(
-					receipt.completed
-						? { kind: 'success', message: 'Setup action completed.' }
-						: receipt.cancelled
-							? { kind: 'success', message: 'Setup action cancelled.' }
-							: {
-									kind: 'error',
-									message: receipt.error ?? 'Setup action failed.',
-								}
-				);
+				if (notify)
+					setActionStatus(
+						receipt.completed
+							? { kind: 'success', message: 'Setup action completed.' }
+							: receipt.cancelled
+								? { kind: 'success', message: 'Setup action cancelled.' }
+								: {
+										kind: 'error',
+										message: receipt.error ?? 'Setup action failed.',
+									}
+					);
 				if (receipt.completed && receipt.requiresRefresh) await refresh();
 				return receipt;
 			} catch (error) {
 				const message = errorText(error);
-				setActionStatus({ kind: 'error', message });
+				if (notify) setActionStatus({ kind: 'error', message });
 				return failed(message);
 			} finally {
 				pendingOnboardingKeysRef.current.delete(key);

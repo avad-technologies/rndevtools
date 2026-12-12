@@ -1,22 +1,25 @@
 import { type SpawnOptions, spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync } from 'node:fs';
+import { closeSync, openSync } from 'node:fs';
 import { appendFile, open, realpath, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { parseEnv } from 'node:util';
 import {
 	MAX_METRO_ENV_VALUE_LENGTH,
 	METRO_ENV_NAME,
 } from '../shared/lane-protocol';
+import { METRO_RESERVED_ENV_NAMES } from '../shared/supabase-protocol';
 import { childEnvironmentStrip } from './agent-harness-env';
 import {
 	findNodeDirectory,
 	NODE_LOOKUP_MESSAGE,
 	projectNodeDirectory,
+	resolveExpoBinary,
 	resolveToolPath,
 	type ToolPathResolver,
 } from './lane-tool-path';
-import { readWorktreeLaneConfig } from './lane-worktree';
+import { laneFileProblem, readWorktreeLaneConfig } from './lane-worktree';
 import { runSimulatorCommand } from './simulator-command-runner';
 import {
 	readBoundedText,
@@ -41,7 +44,7 @@ export const METRO_OWNERSHIP_PROOF_TIMEOUT_MS =
 const MAX_LANE_ENV_ENTRIES = 32;
 
 /**
- * What a lane's Metro must not inherit from the desktop. Metro inlines
+ * What Metro and native planning must not inherit from the desktop. Metro inlines
  * EXPO_PUBLIC_* into every lane's dev bundle, and SUPABASE_*, PG* and
  * RNDEVTOOLS_* would point a worktree's tooling at whatever backend or agent
  * session the desktop happened to be launched from. A lane gets such values
@@ -62,6 +65,147 @@ const SECRET_ENV_NAME =
 	/(?:SECRET|SERVICE_ROLE|PASSWORD|PASSWD|PRIVATE_KEY|ROOT_KEY|DB_URL|DATABASE_URL)/;
 const SECRET_ENV_VALUE = /sb_secret_|:\/\/[^/\s:@]+:[^/\s@]+@/;
 const PROJECT_CREDENTIAL_NAME = /(?:^|_)(?:ACCESS_TOKEN|AUTH_TOKEN)(?:_|$)/;
+/**
+ * A control character other than a tab or a line break. Node refuses a NUL
+ * in a spawn's environment only once the Simulator has booted, and its
+ * message quotes the value; a multi-line value, such as a certificate a
+ * dotenv file holds in double quotes, is text.
+ */
+const CONTROL_CHARACTER = /(?![\t\n\r])\p{Cc}/u;
+/** The error codes Node and libuv give, which never carry a value. */
+const SPAWN_ERROR_CODE = /^[A-Z0-9_]{1,64}$/;
+
+/**
+ * The names @expo/env 2.4.3 refuses to load from any .env file on macOS
+ * (isIgnoredEnvKey, build/constants.js), for a lane loads .env.local in its
+ * place: each changes how Node, a shell, git, or a package manager runs, or
+ * where it looks. Expo's lowercase and underscore-led names cannot be
+ * declared at all, and PYTHONNOUSERSITE is the name Expo's list misspells.
+ */
+const DOTENV_REFUSED_ENV_NAMES: ReadonlySet<string> = new Set([
+	'EXPO_NO_DOTENV',
+	'EXPO_UNSAFE_DOTENV_KEYS',
+	'LD_PRELOAD',
+	'LD_LIBRARY_PATH',
+	'LD_AUDIT',
+	'SSLKEYLOGFILE',
+	'NODE_PATH',
+	'NODE_OPTIONS',
+	'NODE_EXTRA_CA_CERTS',
+	'NODE_TLS_REJECT_UNAUTHORIZED',
+	'NODE_COMPILE_CACHE',
+	'NPM_CONFIG_NODE_OPTIONS',
+	'NODE_REPL_EXTERNAL_MODULE',
+	'BUN_RUNTIME_TRANSPILER_CACHE_PATH',
+	'BASH_ENV',
+	'ENV',
+	'ZDOTDIR',
+	'IFS',
+	'CDPATH',
+	'PROMPT_COMMAND',
+	'SHELLOPTS',
+	'BASHOPTS',
+	'GIT_SSH',
+	'GIT_SSH_COMMAND',
+	'GPG_TTY',
+	'SSH_ASKPASS',
+	'GIT_ASKPASS',
+	'GIT_EXEC_PATH',
+	'PERL5OPT',
+	'PERL5LIB',
+	'PERLLIB',
+	'PYTHONSTARTUP',
+	'PYTHONPATH',
+	'PYTHONHOME',
+	'PYTHONINSPECT',
+	'PYTHONUSERBASE',
+	'PYTHONEXECUTABLE',
+	'PYTHONSAFEPATH',
+	'PYTHONNOUSERSITE',
+	'RUBYOPT',
+	'RUBYLIB',
+	'BUNDLE_GEMFILE',
+	'RUBYSHELL',
+	'RUBYPATH',
+	'GEM_HOME',
+	'GEM_PATH',
+	'BUNDLE_PATH',
+	'JAVA_TOOL_OPTIONS',
+	'JDK_JAVA_OPTIONS',
+	'CLASSPATH',
+	'HOME',
+	'USERPROFILE',
+	'HOMEDRIVE',
+	'HOMEPATH',
+	'TMPDIR',
+	'TMP',
+	'TEMP',
+	'USER',
+	'SHELL',
+	'PATH',
+	'PATHEXT',
+	'LANG',
+	'PWD',
+	'OLDPWD',
+	'TERMINFO',
+	'SYSTEMROOT',
+	'EDITOR',
+	'VISUAL',
+	'PAGER',
+	'MANPAGER',
+	'XDG_RUNTIME_DIR',
+	'XDG_STATE_HOME',
+	'XDG_DATA_HOME',
+	'XDG_CONFIG_DIRS',
+	'XDG_CACHE_HOME',
+	'XDG_CONFIG_HOME',
+	'XDG_BIN_HOME',
+	'DIRENV_DIR',
+	'DIRENV_FILE',
+	'DIRENV_WATCHES',
+	'DIRENV_DIFF',
+	'NPM_CONFIG_REGISTRY',
+	'NPM_CONFIG_PREFIX',
+	'NPM_CONFIG_USERCONFIG',
+	'NPM_CONFIG_GLOBALCONFIG',
+	'NPM_CONFIG_CACHE',
+	'YARN_REGISTRY',
+	'YARN_CACHE_FOLDER',
+	'YARN_GLOBAL_FOLDER',
+	'PNPM_HOME',
+	'BUN_INSTALL',
+	'BUN_INSTALL_BIN',
+	'COCOAPODS_HOME',
+	'CMAKE_HOME',
+]);
+/** Every macOS dynamic-loader variable, which @expo/env refuses as a prefix. */
+const DOTENV_REFUSED_ENV_PREFIX = 'DYLD_';
+/**
+ * Names Expo CLI 57 reads only from the environment it started with
+ * (getOriginalEnvValue), and OPENSSL_CONF, which Node reads as it starts:
+ * @expo/env would load them from an .env file to no effect, but a lane
+ * hands them to Metro's process, where they take effect.
+ */
+const STARTUP_ONLY_ENV_NAMES: ReadonlySet<string> = new Set([
+	'EXPO_OVERRIDE_METRO_CONFIG',
+	'EXPO_PACKAGER_PROXY_URL',
+	'EXPO_UNIVERSE_DIR',
+	'EXPO_UNSTABLE_MCP_SERVER',
+	'OPENSSL_CONF',
+]);
+
+export function stripProjectVariable(name: string): boolean {
+	return (
+		STRIPPED_INHERITED_ENV.test(name) ||
+		SECRET_ENV_NAME.test(name) ||
+		PROJECT_CREDENTIAL_NAME.test(name)
+	);
+}
+
+// envNames selects app inputs. It cannot change which Node or shell runs,
+// inject preload scripts, or replace RN Devtools' own process settings.
+const PROCESS_CONTROL_NAME =
+	/^(?:PATH|HOME|SHELL|ENV|BASH_ENV|CI|ZDOTDIR|OPENSSL_CONF|EXPO_PACKAGER_PROXY_URL|REACT_NATIVE_PACKAGER_HOSTNAME|RCT_METRO_PORT|EXPO_OVERRIDE_METRO_CONFIG|EXPO_UNSTABLE_MCP_SERVER|EXPO_UNIVERSE_DIR|NODE_.*|LD_.*|DYLD_.*|RNDEVTOOLS_.*|EXPO_NO_.*)$/;
 
 export type MetroLaunchInput = {
 	worktreePath: string;
@@ -76,12 +220,14 @@ export type MetroLaunchInput = {
 	 */
 	laneEnv?: Readonly<Record<string, string>>;
 	maxWorkers?: number;
+	/** Advertise the emulator loopback alias in Expo manifests. */
+	androidEmulator?: boolean;
 };
 
 export type MetroSupervisorPort = {
 	isPortFree: (port: number) => Promise<boolean>;
 	/**
-	 * Checks the launch environment and resolves Node before the lane service
+	 * Checks the environment, Node and Expo CLI before the lane service
 	 * boots a device or stops a running Metro to replace it.
 	 */
 	checkStart: (input: MetroEnvironmentInput) => Promise<void>;
@@ -135,7 +281,20 @@ export class NotLaneMetroError extends Error {
 type MetroEnvironmentInput = Pick<
 	MetroLaunchInput,
 	'worktreePath' | 'metroEnv' | 'laneEnv'
->;
+> & {
+	/**
+	 * Names a `required` lane's local backend may set, for a preflight before
+	 * its values exist: an app may not list one in lane.envNames, as it may
+	 * not list a laneEnv name at the spawn.
+	 */
+	backendEnvNames?: readonly string[];
+};
+
+/** The layers above the app's own that set a name, which then is theirs. */
+type DeclaredNameOwners = {
+	metroEnv: ReadonlySet<string>;
+	backend: ReadonlySet<string>;
+};
 
 type CommandRunner = typeof runSimulatorCommand;
 
@@ -170,7 +329,7 @@ type MetroSpawn = (
 
 type PackagerProbe = (
 	url: string,
-	init: { signal: AbortSignal }
+	init: { signal: AbortSignal; redirect: 'error' }
 ) => Promise<{ ok: boolean; text: () => Promise<string> }>;
 
 /**
@@ -182,38 +341,43 @@ type PackagerProbe = (
  * stale lease could kill an unrelated process.
  */
 export function isLaneMetroCommand(commandLine: string, port: number): boolean {
-	if (!/\b(expo|metro)\b/i.test(commandLine)) return false;
-	const match = /(?:^|\s)--port(?:=|\s+)(\d+)(?:\s|$)/.exec(commandLine);
+	// A worktree named expo-demo or a script called metro-inspector is
+	// not the CLI. Match the server subcommand on the shim or its target.
+	const server =
+		/(?:^|[\s/])(?:expo(?:\/bin\/cli(?:\.js)?)?\s+start|metro(?:\/src\/cli\.js)?\s+serve)\s+/i.exec(
+			commandLine
+		);
+	if (!server) return false;
+	const args = commandLine.slice(server.index + server[0].length);
+	const match = /(?:^|\s)--port(?:=|\s+)(\d+)(?:\s|$)/.exec(args);
 	return match !== null && Number(match[1]) === port;
 }
 
-/**
- * Finds the Expo CLI the worktree itself depends on. A pnpm workspace member
- * hoists `.bin/expo` to the workspace root, so walk upward until one appears;
- * never fall back to a global install, which would bundle against the wrong
- * React Native.
- */
-function resolveExpoBinary(worktreePath: string): string | undefined {
-	let current = path.resolve(worktreePath);
-	for (let depth = 0; depth < 6; depth += 1) {
-		const candidate = path.join(current, 'node_modules', '.bin', 'expo');
-		if (existsSync(candidate)) return candidate;
-		const parent = path.dirname(current);
-		if (parent === current) break;
-		current = parent;
-	}
-	return undefined;
-}
-
-function isPortFree(port: number): Promise<boolean> {
+function isLoopbackFree(
+	port: number,
+	host: '127.0.0.1' | '::1'
+): Promise<boolean> {
 	return new Promise((resolve) => {
 		const server = createServer();
 		server.unref();
-		server.once('error', () => resolve(false));
-		server.listen({ port, host: '127.0.0.1', exclusive: true }, () => {
+		server.once('error', (error: NodeJS.ErrnoException) => {
+			// A host without IPv6 can still run Expo on IPv4.
+			resolve(
+				host === '::1' &&
+					(error.code === 'EAFNOSUPPORT' || error.code === 'EADDRNOTAVAIL')
+			);
+		});
+		server.listen({ port, host, exclusive: true }, () => {
 			server.close(() => resolve(true));
 		});
 	});
+}
+
+/** Other tools may reach localhost over IPv6 even when Expo binds IPv4. */
+async function isPortFree(port: number): Promise<boolean> {
+	return (
+		(await isLoopbackFree(port, '127.0.0.1')) && isLoopbackFree(port, '::1')
+	);
 }
 
 function isProcessRunning(pid: number): boolean {
@@ -252,6 +416,9 @@ export function laneEnvProblem(
 		) {
 			return `Lane variable ${name} must be a string of at most ${MAX_METRO_ENV_VALUE_LENGTH} characters.`;
 		}
+		if (CONTROL_CHARACTER.test(value)) {
+			return `Lane variable ${name} holds a control character other than a tab or a line break, and Metro takes text only.`;
+		}
 		if (SECRET_ENV_VALUE.test(value)) {
 			return `Lane variable ${name} holds a secret key or a URL with a password, and those never reach Metro.`;
 		}
@@ -268,38 +435,124 @@ function checkedLaneEnv(
 	return Object.fromEntries(Object.entries(laneEnv ?? {}));
 }
 
-/** Explicit app inputs from the current worktree, used only at Metro spawn. */
-async function readProjectMetroEnv(
+/**
+ * Why a name the app lists in lane.envNames cannot be loaded from its
+ * .env.local, or undefined when it can. Asked of every name before the file
+ * is read, so a refused name is never reported as missing from it. A name a
+ * layer above the app's sets is that layer's alone: Expo's dev bundle reads
+ * EXPO_PUBLIC_* from the app's .env files over Metro's environment, so the
+ * app would see the file's value and the lane would report the other. The
+ * names the local backend sets are refused once every name has passed
+ * these, all in one refusal, as the lane's backend refusal
+ * (BackendOwnedNameError).
+ */
+function declaredNameProblem(
+	name: string,
+	stripped: (name: string) => boolean,
+	owners: DeclaredNameOwners
+): string | undefined {
+	const refused = (reason: string, remedy = 'Remove it from lane.envNames.') =>
+		`.rndevtools.json lane.envNames lists ${name}, which ${reason}. ${remedy}`;
+	if (METRO_RESERVED_ENV_NAMES.includes(name)) {
+		return refused("RN Devtools sets on every lane's Metro");
+	}
+	if (
+		DOTENV_REFUSED_ENV_NAMES.has(name) ||
+		name.startsWith(DOTENV_REFUSED_ENV_PREFIX)
+	) {
+		return refused('Expo refuses to load from .env files');
+	}
+	if (STARTUP_ONLY_ENV_NAMES.has(name)) {
+		return refused(
+			'Expo CLI or Node reads only as it starts, never from an .env file'
+		);
+	}
+	if (SECRET_ENV_NAME.test(name) || PROJECT_CREDENTIAL_NAME.test(name)) {
+		return refused('names a credential, and credentials never reach Metro');
+	}
+	if (stripped(name) || PROCESS_CONTROL_NAME.test(name)) {
+		return refused("RN Devtools keeps out of every lane's Metro");
+	}
+	if (owners.metroEnv.has(name)) {
+		return refused("the lane's environment sets in metroEnv");
+	}
+	return undefined;
+}
+
+/**
+ * Why a `required` lane's app may not list `names`, which its local backend
+ * sets: the preflight's word, which the lane service gives as well for a
+ * lane whose Metro runs and so needs no preflight.
+ */
+export function backendOwnedNameProblem(names: readonly string[]): string {
+	const one = names.length === 1;
+	return `.rndevtools.json lane.envNames lists ${names.join(', ')}, which the local backend sets when it serves a lane. To use the local backend, remove ${one ? 'it' : 'them'} from lane.envNames and from the app's .env files; to keep the app's ${one ? 'value' : 'values'}, start the lane with backend auto or off.`;
+}
+
+/**
+ * The preflight's refusal of a name the local backend sets, in its words.
+ * The lane service gives it as the lane's backend refusal, so whoever
+ * asked is told that the choice is the user's.
+ */
+export class BackendOwnedNameError extends Error {
+	readonly envNames: readonly string[];
+
+	constructor(names: readonly string[]) {
+		super(backendOwnedNameProblem(names));
+		this.envNames = names;
+	}
+}
+
+/** Explicit inputs for both Metro and the worktree's Expo fingerprint. */
+export async function readProjectEnv(
 	appDirectory: string,
-	stripped: (name: string) => boolean
+	stripped: (name: string) => boolean,
+	owners: DeclaredNameOwners = { metroEnv: new Set(), backend: new Set() }
 ): Promise<Record<string, string>> {
 	const { envNames } = await readWorktreeLaneConfig(appDirectory);
 	if (!envNames) return {};
 	for (const name of envNames) {
-		if (stripped(name) || PROJECT_CREDENTIAL_NAME.test(name)) {
-			throw new Error(
-				`Lane variable ${name} cannot be loaded from .env.local.`
-			);
-		}
+		const problem = declaredNameProblem(name, stripped, owners);
+		if (problem) throw new Error(problem);
 	}
+	const owned = envNames.filter((name) => owners.backend.has(name));
+	if (owned.length > 0) throw new BackendOwnedNameError(owned);
 	const file = await readBoundedText(
 		path.join(appDirectory, '.env.local'),
 		STATIC_READ_LIMIT_BYTES,
 		{ noFollow: true }
 	);
-	if (file.status !== 'ok') {
+	if (file.status === 'missing') {
 		throw new Error(
-			'Populate the app worktree’s .env.local with its declared lane variables. RN Devtools requires a regular file of at most 256 KiB.'
+			`Populate the app worktree’s .env.local with its declared lane variables: ${envNames.join(', ')}. RN Devtools requires a regular file of at most 256 KiB.`
 		);
 	}
-	const parsed = parseEnv(file.text);
+	if (file.status !== 'ok') {
+		throw new Error(
+			laneFileProblem(
+				'.env.local',
+				file,
+				'256 KiB',
+				' for the variables .rndevtools.json lists in lane.envNames'
+			)
+		);
+	}
+	// Reject controls before parsing. Some Node versions truncate at a NUL.
+	if (CONTROL_CHARACTER.test(file.text)) {
+		throw new Error(
+			"The app's .env.local contains a control character. Use a plain text file."
+		);
+	}
+	// An editor may save the file with a byte order mark. Expo's own loader
+	// reads past it; parseEnv would take it into the first name.
+	const parsed = parseEnv(file.text.replace(/^\uFEFF/, ''));
 	const entries = envNames.map((name) => [name, parsed[name] ?? ''] as const);
 	const missing = entries
 		.filter(([, value]) => !value.trim())
 		.map(([name]) => name);
 	if (missing.length > 0) {
 		throw new Error(
-			`App .env.local is missing lane variables: ${missing.join(', ')}.`
+			`App .env.local is missing lane variables: ${missing.join(', ')}. Set them there, or remove them from lane.envNames in .rndevtools.json.`
 		);
 	}
 	return checkedLaneEnv(Object.fromEntries(entries));
@@ -309,10 +562,11 @@ async function readProjectMetroEnv(
  * Metro's environment, in this order: the desktop's own environment without
  * the variables a lane must not inherit (STRIPPED_INHERITED_ENV and
  * `stripped`), the app's declared variables, the environment's metroEnv,
- * the lane's checked laneEnv, then the fixed
- * keys every lane needs, which nothing overrides. CI is omitted from all
- * layers so development watchers stay enabled. Node is resolved against
- * the resulting PATH before launch.
+ * the lane's checked laneEnv, then the fixed keys every lane needs, which
+ * nothing overrides. A declared name is never one a later layer sets
+ * (declaredNameProblem). CI is omitted from all layers so development
+ * watchers stay enabled. Node is resolved against the resulting PATH before
+ * launch.
  */
 function metroEnvironment(
 	inherited: NodeJS.ProcessEnv,
@@ -323,11 +577,7 @@ function metroEnvironment(
 ): NodeJS.ProcessEnv {
 	const base: NodeJS.ProcessEnv = {};
 	for (const [name, value] of Object.entries(inherited)) {
-		if (
-			value !== undefined &&
-			!STRIPPED_INHERITED_ENV.test(name) &&
-			!stripped(name)
-		) {
+		if (value !== undefined && !stripProjectVariable(name) && !stripped(name)) {
 			base[name] = value;
 		}
 	}
@@ -363,6 +613,10 @@ function metroEnvironment(
 	// Expo's CI mode disables Metro watchers and Fast Refresh. Detached stdio
 	// and the noninteractive flags keep this a background development server.
 	delete environment.CI;
+	// Expo uses these to rewrite the manifest's bundle URL even with
+	// --localhost and --port. A lane always loads from its own listener.
+	delete environment.EXPO_PACKAGER_PROXY_URL;
+	delete environment.REACT_NATIVE_PACKAGER_HOSTNAME;
 	return environment;
 }
 
@@ -374,7 +628,13 @@ async function resolveMetroEnvironment(
 	// Validate before asking the login shell to run its startup files.
 	const laneEnv = checkedLaneEnv(input.laneEnv);
 	const stripped = childEnvironmentStrip(inherited);
-	const projectEnv = await readProjectMetroEnv(input.worktreePath, stripped);
+	const projectEnv = await readProjectEnv(input.worktreePath, stripped, {
+		metroEnv: new Set(Object.keys(input.metroEnv ?? {})),
+		backend: new Set([
+			...(input.backendEnvNames ?? []),
+			...Object.keys(laneEnv),
+		]),
+	});
 	const env = metroEnvironment(
 		inherited,
 		projectEnv,
@@ -426,33 +686,45 @@ async function startMetro(
 	onExit?: (event: MetroExit) => void
 ): Promise<number> {
 	const expoBinary = resolveExpoBinary(input.worktreePath);
-	if (!expoBinary) {
-		throw new Error(
-			`Expo CLI was not found under ${input.worktreePath}/node_modules. Install dependencies in the worktree first.`
-		);
-	}
 	const env = await resolveMetroEnvironment(input, inherited, toolPath);
 	env.RCT_METRO_PORT = String(input.port);
+	if (input.androidEmulator)
+		env.EXPO_PACKAGER_PROXY_URL = `http://10.0.2.2:${input.port}`;
 	const log = openSync(input.logPath, 'a', 0o600);
 	try {
-		const child = spawnProcess(
-			expoBinary,
-			[
-				'start',
-				'--dev-client',
-				'--localhost',
-				'--port',
-				String(input.port),
-				'--max-workers',
-				String(input.maxWorkers ?? 2),
-			],
-			{
-				cwd: input.worktreePath,
-				detached: true,
-				stdio: ['ignore', log, log],
-				env,
-			}
-		);
+		let child: MetroChild;
+		try {
+			child = spawnProcess(
+				expoBinary,
+				[
+					'start',
+					'--dev-client',
+					'--localhost',
+					'--port',
+					String(input.port),
+					'--max-workers',
+					String(input.maxWorkers ?? 2),
+				],
+				{
+					cwd: input.worktreePath,
+					detached: true,
+					stdio: ['ignore', log, log],
+					env,
+				}
+			);
+		} catch (error) {
+			// Node refuses some spawns before it creates a process, and its
+			// message then quotes the environment value it refused. Only the
+			// code is kept, and not the error, so no value reaches a receipt.
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			throw new Error(
+				`Metro could not start: Node refused to spawn it${
+					typeof code === 'string' && SPAWN_ERROR_CODE.test(code)
+						? ` (${code})`
+						: ''
+				}.`
+			);
+		}
 		const startedAt = Date.now();
 		child.on('exit', (code, signal) => {
 			if (child.pid)
@@ -481,29 +753,25 @@ async function startMetro(
 }
 
 /**
- * `expo start --localhost` may bind either loopback family, so a probe that
- * only tried 127.0.0.1 would report a healthy Metro as dead forever.
+ * Check the exact address in the launch URL. A second packager listening on
+ * ::1 at the same port, or a redirect, cannot vouch for this lane's Metro.
  */
 async function packagerAnswers(
 	port: number,
 	probe: PackagerProbe
 ): Promise<boolean> {
-	for (const host of ['127.0.0.1', 'localhost'] as const) {
-		try {
-			const response = await probe(`http://${host}:${port}/status`, {
-				signal: AbortSignal.timeout(METRO_PROBE_TIMEOUT_MS),
-			});
-			if (
-				response.ok &&
-				(await response.text()).includes('packager-status:running')
-			) {
-				return true;
-			}
-		} catch {
-			// Try the other loopback family.
-		}
+	try {
+		const response = await probe(`http://127.0.0.1:${port}/status`, {
+			signal: AbortSignal.timeout(METRO_PROBE_TIMEOUT_MS),
+			redirect: 'error',
+		});
+		return (
+			response.ok &&
+			(await response.text()).trim() === 'packager-status:running'
+		);
+	} catch {
+		return false;
 	}
-	return false;
 }
 
 /**
@@ -530,7 +798,7 @@ async function listensOn(
 				'-a',
 				'-p',
 				String(pid),
-				`-iTCP:${port}`,
+				`-iTCP@127.0.0.1:${port}`,
 				'-sTCP:LISTEN',
 				'-n',
 				'-P',
@@ -975,6 +1243,7 @@ export function createMetroSupervisor({
 	return {
 		isPortFree,
 		checkStart: async (input) => {
+			resolveExpoBinary(input.worktreePath);
 			await resolveMetroEnvironment(input, environment, toolPath);
 		},
 		start: (input) =>
@@ -991,3 +1260,42 @@ export function createMetroSupervisor({
 }
 
 export const metroSupervisor: MetroSupervisorPort = createMetroSupervisor();
+
+/**
+ * How long a lane stop waits for Metro to exit after SIGTERM before it kills
+ * it. Expo CLI exits as soon as SIGTERM arrives: @expo/cli 57 registers
+ * `process.on('SIGTERM', () => process.exit(0))` in build/bin/cli before it
+ * runs a command, and Metro 0.84 adds no handler of its own. (The 4 s forced
+ * exit in build/src/utils/exit.js, ensureProcessExitsAfterDelay, runs only
+ * after `expo export`.) So this is a chosen margin for a main thread that is
+ * busy when the signal lands, not a delay Expo asks for; a Metro still
+ * running after it is stuck and is killed.
+ */
+export const METRO_STOP_GRACE_MS = 5_000;
+/** How long a stop waits for a killed Metro to be gone. */
+export const METRO_KILL_GRACE_MS = 2_000;
+
+/** Release a lease only once the original process is gone. stop proves
+ * command, port and cwd again before either signal, even after PID reuse. */
+export async function stopOwnedMetro(
+	metro: MetroSupervisorPort,
+	pid: number,
+	port: number,
+	worktree: string,
+	now: () => number = Date.now
+) {
+	for (const force of [false, true]) {
+		try {
+			await metro.stop(pid, port, worktree, force ? { force } : undefined);
+		} catch (error) {
+			if (error instanceof NotLaneMetroError || !metro.isProcessRunning(pid))
+				return true;
+			throw error;
+		}
+		const deadline =
+			now() + (force ? METRO_KILL_GRACE_MS : METRO_STOP_GRACE_MS);
+		while (metro.isProcessRunning(pid) && now() < deadline) await wait(100);
+		if (!metro.isProcessRunning(pid)) return true;
+	}
+	return false;
+}

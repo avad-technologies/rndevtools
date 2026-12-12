@@ -238,7 +238,7 @@ export function PerformancePanel() {
 				</PanelNotice>
 			) : null}
 			<div className="panel-scroll p-5">
-				<div className="mb-4 grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-3">
+				<div className="mb-4 grid grid-cols-4 gap-3">
 					<MetricCard
 						label="JS FPS"
 						value={latest ? Math.round(latest.jsFps).toString() : '—'}

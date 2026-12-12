@@ -104,11 +104,13 @@ import {
 	SupabaseStacksView,
 } from './supabase-stacks-view';
 
+import './supabase-panel.css';
+
 const ABOUT =
-	"One local Supabase stack per worktree and branch, on 127.0.0.1, using Supabase's native runtime. RN Devtools starts, stops and cleans them up for lanes and agents; agents keep running their own local database commands. Supabase marks these stack commands experimental. Viewing this tab never keeps a stack running.";
+	"Each worktree and branch gets its own Supabase stack on 127.0.0.1. RN Devtools manages the native services for lanes and agents. This experimental feature runs without Docker. Viewing a stack here won't keep it running.";
 
 const OFF_PURPOSE =
-	"Give each worktree and branch its own local Supabase on 127.0.0.1. RN Devtools starts, stops and cleans them up for lanes and agents, using Supabase's native runtime, never Docker. Alpha.";
+	'Give each worktree and branch its own local database. Lanes and agents can start Supabase on this Mac without Docker.';
 
 /**
  * The view the tab can show in its state. Requests and Repositories need the
@@ -427,7 +429,7 @@ export function SupabasePanel() {
 					})
 				}
 			/>
-			{view === 'settings' && !blocked ? null : (
+			{tabState === 'off' || (view === 'settings' && !blocked) ? null : (
 				<div
 					aria-busy={tabState === 'loading' || undefined}
 					className={`sim-metric-grid supabase-metric-grid ${tabState === 'loading' ? 'is-loading' : ''}`}
@@ -513,22 +515,13 @@ export function SupabasePanel() {
 					onOpenRepositories={() => openInSupabase({ view: 'repositories' })}
 				/>
 			) : tabState === 'off' ? (
-				view === 'repositories' ? (
-					<div className="supabase-body panel-scroll">
-						<EmptyPanel
-							description="Turn on local Supabase to check repositories. Nothing is read while it is off."
-							icon={<FolderGit2 className="h-5 w-5" />}
-							title="Repositories are checked when it is on"
-						/>
-					</div>
-				) : (
-					<SupabaseOffState
-						availability={turnOn}
-						platform={state.availability.platform}
-						turningOn={isPending('feature')}
-						onTurnOn={() => void run({ kind: 'set-enabled', enabled: true })}
-					/>
-				)
+				<SupabaseOffState
+					availability={turnOn}
+					platform={state.availability.platform}
+					repositories={view === 'repositories'}
+					turningOn={isPending('feature')}
+					onTurnOn={() => void run({ kind: 'set-enabled', enabled: true })}
+				/>
 			) : view === 'repositories' ? (
 				<SupabaseRepositoriesView
 					isBridgeAvailable={isBridgeAvailable}
@@ -870,7 +863,7 @@ function SupabaseToolbar({
 				<>
 					<SearchControl
 						ariaLabel="Search repositories and worktrees"
-						placeholder="Repository or worktree"
+						placeholder="Search projects"
 						value={navigation.repositoryQuery}
 						widthClassName="w-[260px] max-[1080px]:w-[180px]"
 						onChange={(query) =>
@@ -958,7 +951,7 @@ function StacksToolbar({
 		<>
 			<SearchControl
 				ariaLabel="Search Supabase stacks by branch, port or agent"
-				placeholder="Branch, :port, agent"
+				placeholder="Search stacks"
 				value={navigation.query}
 				widthClassName="w-[260px] max-[1080px]:w-[180px]"
 				onChange={(query) => onNavigate({ type: 'set-query', query })}
@@ -1055,11 +1048,13 @@ function StacksToolbar({
 }
 
 function SupabaseOffState({
+	repositories,
 	platform,
 	availability,
 	turningOn,
 	onTurnOn,
 }: {
+	repositories: boolean;
 	platform: SupabaseState['availability']['platform'];
 	availability: ReturnType<typeof supabaseGlobalActionAvailability>;
 	turningOn: boolean;
@@ -1073,7 +1068,7 @@ function SupabaseOffState({
 					<div className="supabase-off-actions">
 						<p className="supabase-off-verdict">
 							<CircleCheck aria-hidden="true" className="h-3.5 w-3.5" />
-							This Mac can run it: {supabasePlatformLabel(platform)}
+							Supported on {supabasePlatformLabel(platform)}
 						</p>
 						<Button
 							{...(availability.allowed
@@ -1092,12 +1087,22 @@ function SupabaseOffState({
 							</DisabledReason>
 						)}
 						<p className="supabase-off-note">
-							Off means off: nothing runs or polls.
+							While off, RN Devtools leaves existing stacks alone.
 						</p>
 					</div>
 				}
-				description={OFF_PURPOSE}
-				icon={<DatabaseZap className="h-5 w-5" />}
+				description={
+					repositories
+						? 'Turn on local Supabase to check each repository’s CLI, configuration and port settings.'
+						: OFF_PURPOSE
+				}
+				icon={
+					repositories ? (
+						<FolderGit2 className="h-5 w-5" />
+					) : (
+						<DatabaseZap className="h-5 w-5" />
+					)
+				}
 				title="Local Supabase is off"
 			/>
 		</div>

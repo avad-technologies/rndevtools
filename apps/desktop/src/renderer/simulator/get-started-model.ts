@@ -26,6 +26,7 @@ export type GetStartedInput = Readonly<{
 		xcodeVersion?: string | undefined;
 		runtimeAvailability: Readonly<{ available: number }>;
 	}>;
+	nativeStatus: 'checking' | 'available' | 'unavailable' | 'untrusted';
 	repositories: readonly string[];
 	worktreeCount: number;
 	bootedCount: number;
@@ -43,7 +44,11 @@ function plural(count: number, noun: string): string {
 
 export function getStartedTasks(input: GetStartedInput): GetStartedTask[] {
 	const { capability } = input;
-	const macReady = capability.status === 'available';
+	const macReady =
+		capability.status === 'available' &&
+		capability.runtimeAvailability.available > 0 &&
+		input.nativeStatus !== 'untrusted' &&
+		input.nativeStatus !== 'checking';
 	const xcode = capability.xcodeVersion
 		? `Xcode ${capability.xcodeVersion}`
 		: 'Xcode';
@@ -55,7 +60,12 @@ export function getStartedTasks(input: GetStartedInput): GetStartedTask[] {
 			title: 'Check your Mac',
 			detail: macReady
 				? `${xcode} and ${plural(capability.runtimeAvailability.available, 'iOS runtime')} found`
-				: 'Find Xcode and an iOS Simulator runtime',
+				: input.nativeStatus === 'untrusted'
+					? 'Reinstall RN Devtools to restore the signed helper'
+					: capability.status === 'checking' ||
+							input.nativeStatus === 'checking'
+						? 'Checking this Mac…'
+						: 'Find Xcode and an iOS Simulator runtime',
 			done: macReady,
 		},
 		{
@@ -84,7 +94,7 @@ export function getStartedTasks(input: GetStartedInput): GetStartedTask[] {
 			detail:
 				input.appSessionCount > 0
 					? `${plural(input.appSessionCount, 'app')} connected`
-					: 'Add @rndevtools/react-native to see network, logs and state',
+					: 'Inspect requests, logs and state in a dev build',
 			done: input.appSessionCount > 0,
 		},
 		{
@@ -211,7 +221,7 @@ export function macChecks(input: {
 		checks.push({
 			id: 'license',
 			name: 'Xcode license',
-			detail: 'Accept it in Terminal with sudo xcodebuild -license',
+			detail: 'Open Xcode and accept the license agreement',
 			state: 'check',
 		});
 	}
@@ -262,7 +272,7 @@ export function macChecks(input: {
 				? {
 						id: 'helper',
 						name: 'Signed native helper',
-						detail: 'Its signature did not verify; reinstall RN Devtools',
+						detail: 'Reinstall RN Devtools to restore the signed helper',
 						state: 'check',
 					}
 				: {
@@ -271,7 +281,7 @@ export function macChecks(input: {
 						detail:
 							native.status === 'checking'
 								? 'Checking the bundled helper'
-								: 'Optional: captures, SimSlim and live screens use it',
+								: 'Used by captures, SimSlim and live screens',
 						state: native.status === 'checking' ? 'checking' : 'optional',
 					}
 	);

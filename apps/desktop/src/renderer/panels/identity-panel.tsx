@@ -1,4 +1,3 @@
-import { Card } from '@heroui/react/card';
 import {
 	ArrowRight,
 	History,
@@ -127,53 +126,52 @@ export function IdentityPanel() {
 					/>
 				) : (
 					<>
-						<div className="grid grid-cols-2 gap-3 max-[1100px]:grid-cols-1">
+						<ul className="divide-y divide-foreground/8 rounded-lg border border-foreground/8">
 							{session.personas.map((persona) => {
 								const selected = active?.target.personaId === persona.id;
 								return (
-									<Card
-										className="rounded-lg border border-foreground/8 bg-foreground/[0.025] shadow-none"
+									<li
+										className="flex items-center gap-4 px-4 py-3"
 										key={persona.id}
-										variant="secondary"
 									>
-										<Card.Content className="flex items-center gap-3 p-4">
-											<div className="min-w-0 flex-1">
-												<div className="flex items-center gap-2">
-													<strong className="text-xs text-(--foreground)">
-														{persona.label}
-													</strong>
-													{selected ? (
-														<Badge tone="warning">Active</Badge>
-													) : null}
-												</div>
-												<p className="mb-0 mt-1 text-xs text-(--muted)">
-													{persona.note}
-												</p>
+										<UserRoundCheck
+											className="size-4 shrink-0 text-(--muted)"
+											aria-hidden="true"
+										/>
+										<div className="min-w-0 flex-1">
+											<div className="flex items-center gap-2">
+												<strong className="text-xs text-(--foreground)">
+													{persona.label}
+												</strong>
+												{selected ? <Badge tone="warning">Active</Badge> : null}
 											</div>
-											<ConfirmAction
-												confirmLabel="Start identity"
-												description={`Secure the current actor on-device, clear owner-bound caches, and continue as ${persona.label}.`}
-												isDisabled={
-													selected || !canRunAction('identity', 'start')
-												}
-												onConfirm={() =>
-													void runAction(
-														'identity',
-														'start',
-														{ personaId: persona.id },
-														`Testing as ${persona.label}.`
-													)
-												}
-												title={`Start ${persona.label}?`}
-												tone="warning"
-												triggerLabel={selected ? 'Active' : 'Start'}
-												triggerVariant="secondary"
-											/>
-										</Card.Content>
-									</Card>
+											<p className="mb-0 mt-1 text-xs text-(--muted)">
+												{persona.note}
+											</p>
+										</div>
+										<ConfirmAction
+											confirmLabel="Start identity"
+											description={`Secure the current actor on-device, clear owner-bound caches, and continue as ${persona.label}.`}
+											isDisabled={
+												selected || !canRunAction('identity', 'start')
+											}
+											onConfirm={() =>
+												void runAction(
+													'identity',
+													'start',
+													{ personaId: persona.id },
+													`Testing as ${persona.label}.`
+												)
+											}
+											title={`Start ${persona.label}?`}
+											tone="warning"
+											triggerLabel={selected ? 'Active' : 'Start'}
+											triggerVariant="secondary"
+										/>
+									</li>
 								);
 							})}
-						</div>
+						</ul>
 						{!active && startReason ? (
 							<p className="mt-3 text-xs text-(--text-3)">
 								Starting an identity is unavailable: {startReason}

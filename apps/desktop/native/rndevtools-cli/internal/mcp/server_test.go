@@ -185,15 +185,115 @@ func TestToolCallBuildsValidatesAndAttributes(t *testing.T) {
 	}
 }
 
-func TestToolCallFallsBackToClientNameForAttribution(t *testing.T) {
-	server, calls := newTestServer(t, func(r protocol.Request) (protocol.Response, error) { return okResponse(r, `{"simulators":[]}`) }, nil, nil)
+func TestAnonymousIOSOwnerIsStableOnlyWithinOneMCPServer(t *testing.T) {
+	start := func(env map[string]string) string {
+		t.Helper()
+		server, calls := newTestServer(t, func(r protocol.Request) (protocol.Response, error) { return okResponse(r, `{}`) }, nil, env)
+		exchange(t, server,
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Codex CLI","version":"1"}}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lane","arguments":{"operation":"up","worktree":"/app"}}}`,
+		)
+		// A fresh desktop socket or repeated initialization must not change the owner.
+		exchange(t, server,
+			`{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"clientInfo":{"name":"Codex CLI","version":"1"}}}`,
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"input","arguments":{"udid":"`+udid+`","kind":"button","button":"home"}}}`,
+			`{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"rndevtools://lanes"}}`,
+			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"lane","arguments":{"operation":"down","worktree":"/app"}}}`,
+		)
+		owner := callWith(t, *calls, `"operation":"up"`).request.Agent
+		id, _ := owner["sessionId"].(string)
+		if len(*calls) != 4 || (env == nil && !strings.HasPrefix(id, "mcp-")) {
+			t.Fatalf("unexpected lane owner or request count: %v, %d", owner, len(*calls))
+		}
+		for _, call := range *calls {
+			if got := call.request.Agent; got["sessionId"] != id || got["kind"] != "codex" {
+				t.Fatalf("%s changed the owner from %v to %v", call.request.Command, owner, got)
+			}
+		}
+		return id
+	}
+	if start(nil) == start(nil) {
+		t.Fatal("two anonymous instances of one client shared a Simulator owner")
+	}
+	for range 2 {
+		if id := start(map[string]string{"CODEX_THREAD_ID": "thread-a"}); id != "thread-a" {
+			t.Fatalf("identified session could not reconnect: %s", id)
+		}
+	}
+}
+
+func TestCodexThreadIsScopedToEachCall(t *testing.T) {
+	server, calls := newTestServer(t, func(r protocol.Request) (protocol.Response, error) {
+		return okResponse(r, `{}`)
+	}, nil, map[string]string{"CODEX_THREAD_ID": "parent"})
 	exchange(t, server,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Codex CLI","version":"1"}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"simulators","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex-mcp-client"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lane","_meta":{"threadId":"thread-a","progressToken":2},"arguments":{"operation":"up","worktree":"/Users/dev/app-a"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lane","_meta":{"threadId":"thread-b"},"arguments":{"operation":"launch","lane-id":"lane-11111111-2222-4333-8444-555555555555"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"release","_meta":{"threadId":"thread-b"},"arguments":{"all":true}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"rndevtools://agents","_meta":{"threadId":"thread-a"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"simulators","arguments":{}}}`,
 	)
-	agent := (*calls)[0].request.Agent
-	if agent["kind"] != "codex" || agent["sessionId"] != "mcp-Codex-CLI" {
-		t.Fatalf("fallback attribution: %v", agent)
+	for fragment, thread := range map[string]string{
+		`"operation":"up"`: "thread-a", `"operation":"launch"`: "thread-b",
+		`"kind":"release"`: "thread-b", `"kind":"agents"`: "thread-a", `"kind":"simulators"`: "parent",
+	} {
+		request := callWith(t, *calls, fragment).request
+		if request.Agent["kind"] != "codex" || request.Agent["sessionId"] != thread {
+			t.Fatalf("%s attributed to %v instead of %s", fragment, request.Agent, thread)
+		}
+		if strings.Contains(string(request.Command), `"kind":"lane"`) && !strings.Contains(string(request.Command), `"agent":{"kind":"codex","sessionId":"`+thread+`"}`) {
+			t.Fatalf("lane owner differs from request: %s", request.Command)
+		}
+	}
+}
+
+func TestThreadMetadataIsSpecificToCodex(t *testing.T) {
+	for _, tc := range []struct {
+		client           string
+		env              map[string]string
+		wantKind, wantID string
+	}{
+		{"codex-mcp-client", nil, "codex", "thread-a"},
+		{"claude-code", map[string]string{"CLAUDE_CODE_SESSION_ID": "claude-a"}, "claude", "claude-a"},
+		{"other-client", nil, "other", ""},
+	} {
+		server, calls := newTestServer(t, func(r protocol.Request) (protocol.Response, error) {
+			return okResponse(r, `{}`)
+		}, nil, tc.env)
+		exchange(t, server,
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"`+tc.client+`"}}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agents","_meta":{"threadId":"thread-a"},"arguments":{}}}`,
+		)
+		agent := callWith(t, *calls, `"kind":"agents"`).request.Agent
+		if tc.wantID == "" {
+			tc.wantID = server.fallbackID
+		}
+		if agent["kind"] != tc.wantKind || agent["sessionId"] != tc.wantID {
+			t.Fatalf("%s attributed to %v", tc.client, agent)
+		}
+	}
+}
+
+func TestInvalidThreadOrToolSuppliedAgentCannotChangeOwnership(t *testing.T) {
+	server, calls := newTestServer(t, func(r protocol.Request) (protocol.Response, error) {
+		return okResponse(r, `{}`)
+	}, nil, map[string]string{"CODEX_THREAD_ID": "parent"})
+	exchange(t, server, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex-mcp-client"}}}`)
+	for _, invalid := range []string{`null`, `123`, `""`, `" thread"`, `"mcp-client"`, `"` + strings.Repeat("a", 129) + `"`} {
+		responses := exchange(t, server, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agents","_meta":{"threadId":`+invalid+`},"arguments":{}}}`)
+		if responses[0]["error"].(map[string]any)["code"] != float64(codeInvalidParams) {
+			t.Fatalf("invalid metadata accepted: %v", responses)
+		}
+	}
+	for _, field := range []string{`"agent":{"kind":"codex","sessionId":"other"}`, `"_meta":{"threadId":"other"}`, `"threadId":"other"`} {
+		responses := exchange(t, server, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lane","_meta":{"threadId":"thread-a"},"arguments":{"operation":"up","worktree":"/Users/dev/app",`+field+`}}}`)
+		if responses[0]["result"].(map[string]any)["isError"] != true {
+			t.Fatalf("unexpected identity field accepted: %v", responses)
+		}
+	}
+	if len(*calls) != 0 {
+		t.Fatal("invalid thread or argument reached the desktop")
 	}
 }
 
@@ -396,9 +496,9 @@ func TestLaneToolTakesRestartAndTheInstructionsSayWhen(t *testing.T) {
 		}
 	}
 	// A lane's first dev-client launch restarts the app by itself, as far as
-	// app.json names the app and the Simulator lets it.
+	// the worktree names the app and the Simulator lets it.
 	for _, phrase := range []string{
-		"first dev-client launch restarts the app (only with ios.bundleIdentifier in app.json; the result's warnings say when it could not, " + heldBack + ")",
+		"first dev-client launch restarts the app (only with a bundle identifier from lane.ios or app.json; the result's warnings say when it could not, " + heldBack + ")",
 		"pass restart to up or launch", "names the lane and the command that retries it", "(lane-id, url, restart)",
 		// A parked lane up completes: the desktop parks the start as a
 		// receipt with a deviceRequest and no lane.
@@ -416,7 +516,7 @@ func TestLaneToolTakesRestartAndTheInstructionsSayWhen(t *testing.T) {
 	if udid, _ := properties["udid"].(map[string]any)["description"].(string); !strings.Contains(udid, "Omit it to let RN Devtools pick a free iPhone") {
 		t.Fatalf("udid description: %s", udid)
 	}
-	for _, phrase := range []string{"leave udid out and the desktop picks a free device", "pass udid when the user named a device or is using one", "Pass restart to lane (operation up or launch)", "started by another lane or by hand", "restarts its app on its first dev-client launch by itself", "launch, terminate, or io directly"} {
+	for _, phrase := range []string{"leave udid out and the desktop picks a free device", "exact simulatorUdid", "embedded viewer", "operation status", "Pass restart to lane (operation up or launch)", "started by another lane or by hand", "restarts its app on its first dev-client launch by itself", "launch, terminate, or io directly"} {
 		if !strings.Contains(instructions, phrase) {
 			t.Fatalf("instructions lack %q: %s", phrase, instructions)
 		}
@@ -730,7 +830,7 @@ func TestOnlyToolsThatOnlyObserveAreReadOnly(t *testing.T) {
 		readOnly[tool.Name] = tool.Annotations["readOnlyHint"] == true
 	}
 	// jobs can cancel another session's job; slimming applies profiles.
-	for _, name := range []string{"simulator", "jobs", "slimming", "lane", "input", "act", "claim", "release", "record", "network", "recipe", "native", "supabase"} {
+	for _, name := range []string{"simulator", "android", "jobs", "slimming", "lane", "input", "act", "claim", "release", "record", "network", "recipe", "native", "supabase"} {
 		if readOnly[name] {
 			t.Errorf("%s changes state but is marked read-only", name)
 		}
@@ -858,7 +958,7 @@ func TestNativeToolGivesTheBuildWithoutAPort(t *testing.T) {
 		}
 		for _, phrase := range []string{
 			"names no port", "Expo CLI refuses --port with --no-bundler", "lane with operation launch, the lane-id, and restart",
-			"leaves restart out for a lane started without an ios.bundleIdentifier", "a url for a lane started without a URL scheme",
+			"leaves restart out for a lane started without a bundle identifier", "a url for a lane started without a URL scheme",
 		} {
 			if !strings.Contains(tool.Description, phrase) {
 				t.Fatalf("native description lacks %q: %s", phrase, tool.Description)

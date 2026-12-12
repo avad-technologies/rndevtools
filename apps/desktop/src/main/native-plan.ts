@@ -1,7 +1,10 @@
 import { spawn } from 'node:child_process';
+import { lstat, realpath } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { childEnvironmentStrip } from './agent-harness-env';
+import { readProjectEnv, stripProjectVariable } from './lane-metro';
 import {
 	findNodeDirectory,
 	NODE_LOOKUP_MESSAGE,
@@ -9,7 +12,14 @@ import {
 	resolveToolPath,
 	type ToolPathResolver,
 } from './lane-tool-path';
+import { readExpoIdentity } from './lane-worktree';
 import { sanitizeDialogText } from './security';
+import { runSimulatorCommand } from './simulator-command-runner';
+import {
+	isPathStrictlyWithin,
+	readBoundedText,
+	STATIC_READ_LIMIT_BYTES,
+} from './supabase/bounded-read';
 import { redactTerminalText } from './supabase/cli-redact';
 
 /**
@@ -55,12 +65,15 @@ export const nativePlanResultSchema = z.strictObject({
 			cacheEntry: z.string().optional(),
 		})
 		.optional(),
-	cache: z.enum(['hit', 'miss', 'no-provider']),
+	cache: z.enum(['hit', 'miss', 'unknown', 'no-provider']),
 	artifactPath: z.string().optional(),
 	bundleIdentifier: z.string().optional(),
 	scheme: z.string().optional(),
 });
-export type NativePlanResult = z.infer<typeof nativePlanResultSchema>;
+export type NativePlanResult = z.infer<typeof nativePlanResultSchema> & {
+	/** The lane's static launch target differs from Expo's evaluated app. */
+	laneIdentityMismatch?: true;
+};
 
 /**
  * Runs inside the project with `node -e`. Kept as a string so the desktop
@@ -97,25 +110,40 @@ const req = (id) => require(require.resolve(id, { paths: [projectRoot] }));
     fingerprintHash = fingerprint.hash;
     sourceCount = Array.isArray(fingerprint.sources) ? fingerprint.sources.length : 0;
   }
-  let cache = provider ? 'miss' : 'no-provider'; let artifactPath;
+  // Resolving a provider can acquire a build lock, delete old entries or
+  // download a remote build. Only a read-only lookup can establish a miss.
+  let cache = declared ? 'unknown' : 'no-provider'; let artifactPath;
   if (provider && fingerprintHash && typeof plugin.entryDirectory === 'function') {
     // rndevtools provider: inspect the entry without taking the build lock.
     const context = { projectRoot, platform, runOptions, fingerprintHash };
     const entry = plugin.entryDirectory(context, providerOptions);
     provider.cacheEntry = entry;
+    cache = 'miss';
     try {
-      const meta = JSON.parse(fs.readFileSync(path.join(entry, 'artifact.json'), 'utf8'));
+      const metadata = path.join(entry, 'artifact.json');
+      const info = fs.lstatSync(metadata);
+      if (!info.isFile() || info.size > 16384) throw new Error();
+      const meta = JSON.parse(fs.readFileSync(metadata, 'utf8'));
       if (typeof meta.artifact === 'string' && meta.artifact === path.basename(meta.artifact)) {
         const candidate = path.join(entry, meta.artifact);
-        const stat = fs.statSync(candidate);
-        const shapeOk = candidate.endsWith('.app') ? stat.isDirectory() : candidate.endsWith('.apk') ? stat.isFile() : true;
+        const stat = fs.lstatSync(candidate);
+        const shapeOk = platform === 'ios' ? candidate.endsWith('.app') && stat.isDirectory() : candidate.endsWith('.apk') && stat.isFile();
         if (shapeOk) { cache = 'hit'; artifactPath = candidate; }
       }
-    } catch { cache = 'miss'; }
+    } catch (error) { if (error.code !== 'ENOENT') cache = 'unknown'; }
+  } else if (provider?.plugin === 'expo-build-disk-cache' && fingerprintHash) {
+    // Only the explicit local layout is inspected. Never call resolveBuildCache.
+    const dir = process.env.DISK_CACHE_CACHE_DIR || providerOptions?.cacheDir;
+    const enabled = process.env.DISK_CACHE_ENABLE || providerOptions?.enable;
+    if (typeof dir === 'string' && dir.trim() && !dir.startsWith('~') &&
+        (enabled == null || /^(true|1|on|yes)$/i.test(String(enabled))) &&
+        !providerOptions?.remotePlugin && !process.env.DISK_CACHE_REMOTE_PLUGIN) {
+      provider.cacheEntry = path.resolve(projectRoot, dir);
+    }
   }
   const ios = exp.ios || {}; const android = exp.android || {};
   const bundleIdentifier = platform === 'ios' ? ios.bundleIdentifier : android.package;
-  const schemes = Array.isArray(exp.scheme) ? exp.scheme : exp.scheme ? [exp.scheme] : [];
+  const schemes = [exp.scheme, platform === 'ios' ? ios.scheme : android.scheme].flat().filter(Boolean);
   // A line of its own, even after output project code left unfinished.
   process.stdout.write('\\n' + ${JSON.stringify(PLAN_RESULT_PREFIX)} + JSON.stringify({
     projectRoot, platform, configuration, fingerprintHash, sourceCount,
@@ -143,23 +171,30 @@ export type NativePlanRunner = (
  * prints timings to stdout and `debug` loggers fill stderr, where the
  * script's result and error go. The plan evaluates the worktree's
  * app.config.js, which must not see the identity and tokens of the agent
- * session the desktop was launched from (agent-harness-env.ts). Everything
- * else stays, RNDEVTOOLS_BUILD_CACHE_DIR included: the plan must find the
- * cache entry `expo run:ios` would.
+ * session the desktop was launched from (agent-harness-env.ts). Use the
+ * same declared app settings as Metro, keeping the cache directory override.
  */
 function planEnvironment(
 	inherited: NodeJS.ProcessEnv,
 	stripped: (name: string) => boolean,
-	searchPath: string | undefined
+	searchPath: string | undefined,
+	projectEnv: Record<string, string>
 ): NodeJS.ProcessEnv {
 	const kept: NodeJS.ProcessEnv = {};
 	for (const [name, value] of Object.entries(inherited)) {
-		if (value !== undefined && name !== 'DEBUG' && !stripped(name)) {
+		if (
+			value !== undefined &&
+			name !== 'DEBUG' &&
+			!stripped(name) &&
+			(name === 'RNDEVTOOLS_BUILD_CACHE_DIR' || !stripProjectVariable(name))
+		) {
 			kept[name] = value;
 		}
 	}
 	return {
 		...kept,
+		...projectEnv,
+		...(Object.keys(projectEnv).length > 0 ? { EXPO_NO_DOTENV: '1' } : {}),
 		...(searchPath !== undefined ? { PATH: searchPath } : {}),
 		CI: '1',
 		EXPO_NO_TELEMETRY: '1',
@@ -336,19 +371,190 @@ function parsePlanOutput(
 	return parsed.data;
 }
 
+const clientDependencies = z.object({
+	'expo-dev-client': z.string().optional(),
+});
+const diskCachePackage = z.object({
+	'disk-cache': z.never().optional(),
+	cosmiconfig: z.never().optional(),
+	dependencies: clientDependencies.optional(),
+	devDependencies: clientDependencies.optional(),
+});
+const simulatorBundle = z.object({
+	CFBundleIdentifier: z.string(),
+	CFBundleSupportedPlatforms: z.array(z.string()),
+	CFBundleExecutable: z.string().min(1).max(255),
+});
+
+async function cachePathInfo(file: string) {
+	try {
+		return await lstat(file);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+		throw error;
+	}
+}
+
+/**
+ * expo-build-disk-cache 0.8 merges cosmiconfig files over Expo options.
+ * Detect alternate settings without loading YAML, imports or user code.
+ * Their precedence, including per-machine overrides, belongs to the provider.
+ */
+async function hasDiskCacheOverrides(root: string): Promise<boolean> {
+	const home = os.homedir();
+	const xdg = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+	const configRoot =
+		process.platform === 'darwin'
+			? path.join(home, 'Library', 'Preferences')
+			: xdg;
+	const stems = [
+		'disk-cache',
+		'.disk-cache',
+		'expo-build-disk-cache/disk-cache',
+		'.config/disk-cache',
+		'.config/expo-build-disk-cache/disk-cache',
+		'Library/Preferences/expo-build-disk-cache/disk-cache',
+	];
+	const paths = stems.flatMap((stem) =>
+		['json', 'yaml', 'yml'].map((ext) => `${stem}.${ext}`)
+	);
+	for (let directory = root; ; directory = path.dirname(directory)) {
+		if (directory !== root) {
+			const manifest = await readBoundedText(
+				path.join(directory, 'package.json'),
+				STATIC_READ_LIMIT_BYTES,
+				{ noFollow: true }
+			);
+			if (
+				manifest.status !== 'missing' &&
+				(manifest.status !== 'ok' ||
+					Object.hasOwn(JSON.parse(manifest.text), 'disk-cache'))
+			)
+				return true;
+		}
+		const configs = await Promise.all(
+			paths.map((file) => cachePathInfo(path.join(directory, file)))
+		);
+		if (configs.some(Boolean)) return true;
+		if (directory === home || directory === path.dirname(directory)) break;
+	}
+	const global = path.join(configRoot, 'disk-cache', 'config');
+	const extra = [
+		...['.json', '.yaml', '.yml'].map((ext) =>
+			path.join(xdg, 'expo-build-disk-cache', `disk-cache${ext}`)
+		),
+		...['', '.json', '.yaml', '.yml', '.js', '.ts', '.cjs'].map(
+			(ext) => global + ext
+		),
+	];
+	return (await Promise.all(extra.map(cachePathInfo))).some(Boolean);
+}
+
+/**
+ * expo-build-disk-cache stores a file per hash, unlike the RN Devtools
+ * provider's artifact.json. Its normal read hook runs garbage collection.
+ * Inspect the exact in-project path without running that hook or searching
+ * sibling worktrees. A disabled, external or unreadable cache stays unknown.
+ */
+async function inspectDiskCache(
+	plan: NativePlanResult,
+	runCommand: typeof runSimulatorCommand,
+	signal?: AbortSignal
+): Promise<NativePlanResult> {
+	const { projectRoot, platform, fingerprintHash, configuration } = plan;
+	const directory = plan.provider?.cacheEntry;
+	if (plan.cache !== 'unknown' || plan.artifactPath !== undefined) {
+		throw new Error('Unexpected disk cache path from Expo.');
+	}
+	if (
+		!directory ||
+		!isPathStrictlyWithin(projectRoot, directory) ||
+		!fingerprintHash ||
+		!/^[a-z0-9_-]{1,128}$/i.test(fingerprintHash)
+	)
+		return plan;
+	const manifest = await readBoundedText(
+		path.join(projectRoot, 'package.json'),
+		STATIC_READ_LIMIT_BYTES,
+		{ noFollow: true }
+	);
+	if (manifest.status !== 'ok') return plan;
+	try {
+		const pkg = diskCachePackage.parse(JSON.parse(manifest.text));
+		const dev =
+			configuration === 'Debug' &&
+			(pkg.dependencies?.['expo-dev-client'] ||
+				pkg.devDependencies?.['expo-dev-client']);
+		const extension = platform === 'ios' ? 'app' : 'apk';
+		const file = `fingerprint.${fingerprintHash}${dev ? '.dev-client' : ''}.${extension}`;
+		const artifactPath = path.join(directory, file);
+		const root = await realpath(projectRoot);
+		if (await hasDiskCacheOverrides(root)) return plan;
+		// lstat every component. realpath alone would treat a dangling
+		// symlink or an absent child of an escaping symlink as a miss.
+		let current = root;
+		for (const part of path.relative(projectRoot, directory).split(path.sep)) {
+			current = path.join(current, part);
+			const info = await cachePathInfo(current);
+			if (!info) return { ...plan, cache: 'miss' };
+			if (!info.isDirectory()) return plan;
+		}
+		const stat = await cachePathInfo(artifactPath);
+		if (!stat) return { ...plan, cache: 'miss' };
+		if (platform === 'ios') {
+			if (!stat.isDirectory() || !plan.bundleIdentifier) return plan;
+			const plist = path.join(artifactPath, 'Info.plist');
+			const info = await lstat(plist);
+			if (!info.isFile() || info.size > STATIC_READ_LIMIT_BYTES) return plan;
+			const { stdout } = await runCommand(
+				'/usr/bin/plutil',
+				['-convert', 'json', '-o', '-', '--', plist],
+				{
+					maxOutputBytes: STATIC_READ_LIMIT_BYTES,
+					timeoutMs: 5_000,
+					...(signal ? { signal } : {}),
+				}
+			);
+			const app = simulatorBundle.parse(JSON.parse(stdout));
+			if (
+				app.CFBundleIdentifier !== plan.bundleIdentifier ||
+				path.basename(app.CFBundleExecutable) !== app.CFBundleExecutable ||
+				!app.CFBundleSupportedPlatforms.includes('iPhoneSimulator')
+			)
+				return plan;
+			const binary = await lstat(
+				path.join(artifactPath, app.CFBundleExecutable)
+			);
+			if (!binary.isFile() || !binary.size || !(binary.mode & 0o111))
+				return plan;
+		} else if (!stat.isFile() || !stat.size) return plan;
+		return { ...plan, cache: 'hit', artifactPath };
+	} catch {
+		signal?.throwIfAborted();
+		return plan;
+	}
+}
+
 /**
  * The native plan with `toolPath` deciding the PATH its Node is found on and
  * runs with; the desktop's own PATH may hold no Node at all.
  */
 export function createNativePlanRunner({
 	toolPath = resolveToolPath,
+	runCommand = runSimulatorCommand,
 }: {
 	toolPath?: ToolPathResolver;
+	runCommand?: typeof runSimulatorCommand;
 } = {}): NativePlanRunner {
 	return async (input, signal) => {
 		const projectRoot = path.resolve(input.projectRoot);
 		// A malformed list of what to strip fails the plan before anything runs.
 		const stripped = childEnvironmentStrip(process.env);
+		const projectEnv = await readProjectEnv(projectRoot, stripped);
+		const identity =
+			input.platform === 'ios'
+				? await readExpoIdentity(projectRoot)
+				: undefined;
 		const projectNode = projectNodeDirectory(projectRoot);
 		const inheritedPath = stripped('PATH') ? undefined : process.env.PATH;
 		const searchPath = projectNode
@@ -356,7 +562,7 @@ export function createNativePlanRunner({
 			: await toolPath(inheritedPath);
 		const nodeDirectory = findNodeDirectory(searchPath);
 		if (!nodeDirectory) throw new Error(NODE_LOOKUP_MESSAGE);
-		const env = planEnvironment(process.env, stripped, searchPath);
+		const env = planEnvironment(process.env, stripped, searchPath, projectEnv);
 		const result = await runProjectNode(
 			path.join(nodeDirectory, 'node'),
 			[
@@ -376,10 +582,30 @@ export function createNativePlanRunner({
 				result.stderr.trim().split('\n').slice(0, 3).join(' ')
 			);
 			throw new Error(
-				`Fingerprinting ${projectRoot} failed: ${detail || `exit ${result.exitCode}`}. Is @expo/fingerprint installed in the worktree?`
+				`Fingerprinting ${projectRoot} failed: ${detail || `exit ${result.exitCode}`}. Check the worktree's Expo dependencies. For required app settings, declare lane.envNames in .rndevtools.json next to app.json and populate this worktree's .env.local.`
 			);
 		}
-		return parsePlanOutput(result.stdout, result.stdoutCut, projectRoot);
+		let plan = parsePlanOutput(result.stdout, result.stdoutCut, projectRoot);
+		if (
+			plan.projectRoot !== projectRoot ||
+			plan.platform !== input.platform ||
+			plan.configuration !== input.configuration
+		) {
+			throw new Error(
+				'Expo reported a plan for a different app, platform or configuration.'
+			);
+		}
+		if (plan.provider?.plugin === 'expo-build-disk-cache') {
+			plan = await inspectDiskCache(plan, runCommand, signal);
+		}
+		if (
+			identity?.bundleIdentifier &&
+			plan.bundleIdentifier &&
+			identity.bundleIdentifier !== plan.bundleIdentifier
+		) {
+			return { ...plan, laneIdentityMismatch: true };
+		}
+		return plan;
 	};
 }
 

@@ -72,8 +72,10 @@ These anchors bind the build to the reviewed snapshot, but they run offline and
 cannot show that the snapshot is the published release. On a machine with
 module downloads enabled, `go mod download`, `go mod verify`, and
 `go mod vendor` must leave `git diff --exit-code vendor/` clean; that ties the
-vendored bytes to `go.sum` and the Go checksum database. No such run is
-recorded for the current snapshot.
+vendored bytes to `go.sum` and the Go checksum database. On 2026-12-11, Go
+1.27.5 reproduced all 37 vendored files, including `modules.txt`, in a
+disposable copy with an empty module cache and the public checksum database
+enabled. The module files and vendored tree matched byte for byte.
 
 ### Updating go-toml
 

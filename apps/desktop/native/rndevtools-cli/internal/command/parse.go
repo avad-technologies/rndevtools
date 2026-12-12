@@ -59,6 +59,23 @@ var commandFields = map[protocol.Command][]fieldSpec{
 		{flagName: "operation", path: []string{"operation"}, kind: fieldString, usage: "boot or shutdown. Requires a Simulator this session already holds."},
 		{flagName: "udid", path: []string{"udid"}, kind: fieldString, usage: "Exact Simulator UDID, required."},
 	},
+	protocol.CommandAndroid: {
+		{flagName: "operation", path: []string{"operation"}, kind: fieldString, usage: "ls, boot, shutdown, up, status, launch, down, install, capture, or input."},
+		{flagName: "avd", path: []string{"avd"}, kind: fieldString, usage: "Android Virtual Device name from ls. Required for boot, optional for up."},
+		{flagName: "serial", path: []string{"serial"}, kind: fieldString, usage: "Running emulator serial from ls, e.g. emulator-5554. Required for shutdown, install, capture, and input."},
+		{flagName: "worktree", path: []string{"worktreePath"}, kind: fieldString, usage: "Absolute Expo app directory. Required for up. For status, launch, or down use either worktree or serial.", cwdRelative: true},
+		{flagName: "apk", path: []string{"apkPath"}, kind: fieldString, usage: "Absolute path to an existing .apk file for install.", cwdRelative: true},
+		{flagName: "launch", path: []string{"launch"}, kind: fieldBoolean, usage: "Open the installed dev client during up (default true)."},
+		{flagName: "restart", path: []string{"restart"}, kind: fieldBoolean, usage: "Stop the app before opening it for up or launch."},
+		{flagName: "kind", path: []string{"inputKind"}, kind: fieldString, usage: "Input action (tap, swipe, home, or back)."},
+		{flagName: "x", path: []string{"x"}, kind: fieldNumber, usage: "Tap X as a 0..1 ratio of the screen width."},
+		{flagName: "y", path: []string{"y"}, kind: fieldNumber, usage: "Tap Y as a 0..1 ratio of the screen height."},
+		{flagName: "from-x", path: []string{"fromX"}, kind: fieldNumber, usage: "Swipe start X ratio (0..1)."},
+		{flagName: "from-y", path: []string{"fromY"}, kind: fieldNumber, usage: "Swipe start Y ratio (0..1)."},
+		{flagName: "to-x", path: []string{"toX"}, kind: fieldNumber, usage: "Swipe end X ratio (0..1)."},
+		{flagName: "to-y", path: []string{"toY"}, kind: fieldNumber, usage: "Swipe end Y ratio (0..1)."},
+		{flagName: "duration-ms", path: []string{"durationMs"}, kind: fieldInteger, usage: "Swipe duration in milliseconds (50..5000, default 300)."},
+	},
 	protocol.CommandApps: {
 		{flagName: "udid", path: []string{"udid"}, kind: fieldString, usage: "Simulator UDID."},
 	},
@@ -112,16 +129,16 @@ var commandFields = map[protocol.Command][]fieldSpec{
 		{flagName: "profile-id", path: []string{"profileId"}, kind: fieldString, usage: "Profile identifier, required for preview, verify, and apply."},
 	},
 	protocol.CommandLane: {
-		{flagName: "operation", path: []string{"operation"}, kind: fieldString, usage: "up, down, ls, launch, or log."},
+		{flagName: "operation", path: []string{"operation"}, kind: fieldString, usage: "up, down, ls, status, launch, or log. Use status to find the exact Simulator and check its app connection without relaunching."},
 		{flagName: "worktree", path: []string{"worktreePath"}, kind: fieldString, usage: "Absolute worktree path (up; or to address a lane).", cwdRelative: true},
-		{flagName: "udid", path: []string{"udid"}, kind: fieldString, usage: "Simulator UDID the lane runs on (up). Omit it to let RN Devtools pick a free iPhone; when none is free the result carries a deviceRequest for the user to settle in the app."},
+		{flagName: "udid", path: []string{"udid"}, kind: fieldString, usage: "Simulator UDID the lane runs on (up). Omit it to let RN Devtools pick a free iPhone that is shut down. Pass the exact UDID to share a running device with an embedded viewer. When none is free the result carries a deviceRequest for the user to settle in the app."},
 		{flagName: "environment", path: []string{"environment"}, kind: fieldString, usage: "Lane environment id; selects the Metro port range (up)."},
 		{flagName: "preferred-port", path: []string{"preferredPort"}, kind: fieldInteger, usage: "Specific Metro port inside the environment range (up)."},
 		{flagName: "launch", path: []string{"launch"}, kind: fieldBoolean, usage: "Open the dev client once Metro is ready (up; default true)."},
-		{flagName: "restart", path: []string{"restart"}, kind: fieldBoolean, usage: "Terminate the lane's app on its Simulator before the dev client (or url) opens, so it starts fresh with this lane's Metro alone (up, launch); a terminate that fails fails the launch. A lane does that on its first dev-client launch by itself, as far as it can (the result's warnings say when it could not, or, for a launch held back for the local backend, only the lane's log); pass restart when a lane whose dev client already opened resumes or relaunches an app another lane or a person started: a dev client only re-pointed at a new Metro stays registered as a debug target on the Metro it came from. launch with a deep-link url and without restart keeps the app's state and leaves that first restart to the next dev-client launch; a url that opens the dev client against this lane's Metro is that dev-client launch, as for a lane started without a URL scheme. Needs ios.bundleIdentifier in the worktree's app.json when the lane starts."},
+		{flagName: "restart", path: []string{"restart"}, kind: fieldBoolean, usage: "Terminate the lane's app on its Simulator before the dev client (or url) opens, so it starts fresh with this lane's Metro alone (up, launch); a terminate that fails fails the launch. A lane does that on its first dev-client launch by itself, as far as it can (the result's warnings say when it could not, or, for a launch held back for the local backend, only the lane's log); pass restart when a lane whose dev client already opened resumes or relaunches an app another lane or a person started: a dev client only re-pointed at a new Metro stays registered as a debug target on the Metro it came from. launch with a deep-link url and without restart keeps the app's state and leaves that first restart to the next dev-client launch; a url that opens the dev client against this lane's Metro is that dev-client launch, as for a lane started without a URL scheme. Needs lane.ios.bundleIdentifier in .rndevtools.json or ios.bundleIdentifier in the worktree's app.json when the lane starts."},
 		{flagName: "slim", path: []string{"slimProfileId"}, kind: fieldString, usage: "SimSlim profile to apply to the Simulator before Metro starts (up). Applied when SimSlim is enabled in RN Devtools and the device is free or yours; otherwise lane.slim says why it was skipped."},
 		{flagName: "backend", path: []string{"backend"}, kind: fieldString, usage: "This worktree's local Supabase (up): auto (the development default) starts it when RN Devtools manages the worktree's Supabase project and hands Metro its URL and publishable key; required fails the lane when it cannot start; off skips it. lane.backend in the result says ready, starting (the app launches once it is ready; follow its jobId with wait when it has one, otherwise call up again in a few seconds), skipped, shadowed (the app's own .env files override the URL), refused, or failed, and why."},
-		{flagName: "lane-id", path: []string{"laneId"}, kind: fieldString, usage: "Lane identifier (down, launch, log)."},
+		{flagName: "lane-id", path: []string{"laneId"}, kind: fieldString, usage: "Lane identifier (status, down, launch, log)."},
 		{flagName: "url", path: []string{"url"}, kind: fieldString, usage: "Path or full URL to open through the lane scheme (launch)."},
 		{flagName: "max-characters", path: []string{"maxCharacters"}, kind: fieldInteger, usage: "Log tail size (log; 256..64000)."},
 	},
@@ -180,6 +197,20 @@ const (
 )
 
 var agentSessionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+// CodexThreadLookup gives one MCP request the same attribution as the CLI
+// in that thread's shell. A parent process may belong to another session.
+func CodexThreadLookup(threadID string) func(string) string {
+	if !agentSessionPattern.MatchString(threadID) || strings.HasPrefix(threadID, "mcp-") {
+		return nil
+	}
+	return func(name string) string {
+		if name == envCodexThread {
+			return threadID
+		}
+		return ""
+	}
+}
 
 // AgentFromEnvironment reports the coding-agent session that owns this
 // process, or nil when none is detectable.

@@ -40,13 +40,13 @@ and install the dev clients through their native plans.
 [`supabase/`](supabase/config.toml) is the repository setup RN Devtools
 recommends for per-worktree local Supabase. It does three things:
 
-- It opts into the Supabase CLI's managed stack backend (`[experimental] stack = true`).
+- It enables the CLI v3 managed stack backend with `enabled = true` under `[experimental.stack]`.
 - It pins no ports, so every worktree gets its own automatic ones.
 - It turns Studio and analytics off in config, so even a start an agent runs by hand stays lean and has no unauthenticated SQL endpoint.
 
 With local Supabase turned on in the desktop app's Supabase tab, a lane started on this app gets its own native stack. Its Metro receives only the stack's public URL and publishable key, under the variable names configured in that tab.
 
-RN Devtools runs the worktree's own CLI and never a global one. This example includes `supabase` as a devDependency, pinned to the verified 2.121.0 release through the workspace catalog. The package age exceptions cover only that exact release and its platform binaries.
+RN Devtools runs the worktree's own CLI and never a global one. This example includes `supabase` as a devDependency, pinned to the verified 3.6.0 release through the workspace catalog. The package age exceptions cover only that exact release and its platform binaries.
 
 With RN Devtools running and local Supabase enabled, start the lane and its backend together:
 
@@ -54,7 +54,7 @@ With RN Devtools running and local Supabase enabled, start the lane and its back
 rndevtools lane --operation up --worktree "$PWD/examples/expo-demo" --backend required
 ```
 
-Never use `--runtime auto`: it prefers Docker, whose stacks listen on every interface.
+The desktop selects the native runtime explicitly. On the first start, CLI v3 can write `supabase/supabase.lock` to pin local service versions.
 
 When RN Devtools is not managing this worktree, a standalone start uses `pnpm --dir examples/expo-demo exec supabase start --runtime native`.
 

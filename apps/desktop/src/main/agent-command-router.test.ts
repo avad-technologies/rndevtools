@@ -1911,30 +1911,31 @@ describe('agent command router', () => {
 			};
 		}
 
-		const plan = (cache: 'hit' | 'miss' | 'no-provider') => async () => ({
-			projectRoot: '/Users/dev/app',
-			platform: 'ios' as const,
-			configuration: 'Debug',
-			fingerprintHash: 'f'.repeat(40),
-			sourceCount: 12,
-			...(cache === 'no-provider'
-				? {}
-				: {
-						provider: {
-							plugin: '@rndevtools/react-native/build-cache',
-							cacheEntry: '/Users/dev/Library/Caches/rndevtools/native/x',
-						},
-					}),
-			cache,
-			...(cache === 'hit'
-				? {
-						artifactPath:
-							'/Users/dev/Library/Caches/rndevtools/native/x/ExampleApp.app',
-					}
-				: {}),
-			bundleIdentifier: 'com.example.app',
-			scheme: 'exampleapp',
-		});
+		const plan =
+			(cache: 'hit' | 'miss' | 'unknown' | 'no-provider') => async () => ({
+				projectRoot: '/Users/dev/app',
+				platform: 'ios' as const,
+				configuration: 'Debug',
+				fingerprintHash: 'f'.repeat(40),
+				sourceCount: 12,
+				...(cache === 'no-provider'
+					? {}
+					: {
+							provider: {
+								plugin: '@rndevtools/react-native/build-cache',
+								cacheEntry: '/Users/dev/Library/Caches/rndevtools/native/x',
+							},
+						}),
+				cache,
+				...(cache === 'hit'
+					? {
+							artifactPath:
+								'/Users/dev/Library/Caches/rndevtools/native/x/ExampleApp.app',
+						}
+					: {}),
+				bundleIdentifier: 'com.example.app',
+				scheme: 'exampleapp',
+			});
 
 		it('reports the absent planner with a typed recovery path', async () => {
 			const { dependencies } = fixture();
@@ -1982,6 +1983,133 @@ describe('agent command router', () => {
 			// even with --no-bundler, so the Debug advice leaves the flag out.
 			expect(String(result.recommendation)).not.toMatch(/--configuration/);
 			expect(actions).toHaveLength(0);
+		});
+
+		it.each([
+			['unknown', 'cache_unknown', /verify a local cached binary/],
+			['static mismatch', 'lane_identity_mismatch', /lane.envNames.*lane.ios/],
+			['stale lane', 'lane_identity_mismatch', /lane.envNames.*lane.ios/],
+		] as const)(
+			'withholds install and build advice for %s',
+			async (issue, code, message) => {
+				const { dependencies } = fixture();
+				const { port, actions } = simulatorWithApps([]);
+				const handler = createAgentCommandRouter({
+					...dependencies,
+					simulator: port,
+					lanes: buildLanes(undefined, 'ready', {
+						bundleIdentifier:
+							issue === 'stale lane' ? 'com.example.stale' : 'com.example.app',
+					}),
+					nativePlan: async () => ({
+						...(await plan(issue === 'unknown' ? 'unknown' : 'hit')()),
+						...(issue === 'static mismatch'
+							? { laneIdentityMismatch: true as const }
+							: {}),
+					}),
+				});
+				const input = {
+					kind: 'native',
+					configuration: 'Debug',
+					worktreePath: '/Users/dev/app',
+					udid: UDID,
+				} as const;
+				const result = (await handler(
+					{ ...input, operation: 'plan' },
+					context
+				)) as Record<string, unknown>;
+				expect(result.recommendation).toMatch(message);
+				expect(result.suggestedLaneConfig).toEqual({
+					lane: {
+						ios: {
+							scheme: 'exampleapp',
+							bundleIdentifier: 'com.example.app',
+						},
+					},
+				});
+				expect(result.recommendation).not.toMatch(
+					/expo run:ios|--operation install/
+				);
+				await expect(
+					handler({ ...input, operation: 'install' }, context)
+				).rejects.toMatchObject({ code });
+				expect(actions.map(({ action }) => action.kind)).toEqual(['app.list']);
+			}
+		);
+
+		it('proposes a validated launch target even when no static or stored identity was available', async () => {
+			const { dependencies } = fixture();
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				nativePlan: plan('hit'),
+			});
+			await expect(
+				handler(
+					{
+						kind: 'native',
+						operation: 'plan',
+						configuration: 'Debug',
+						worktreePath: '/Users/dev/app',
+					},
+					context
+				)
+			).resolves.toMatchObject({
+				suggestedLaneConfig: {
+					lane: {
+						ios: { scheme: 'exampleapp', bundleIdentifier: 'com.example.app' },
+					},
+				},
+			});
+		});
+
+		it('omits a lane configuration proposal if the evaluated scheme is invalid', async () => {
+			const { dependencies } = fixture();
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				nativePlan: async () => ({
+					...(await plan('hit')()),
+					laneIdentityMismatch: true,
+					scheme: 'invalid://example.com',
+				}),
+			});
+			await expect(
+				handler(
+					{
+						kind: 'native',
+						operation: 'plan',
+						configuration: 'Debug',
+						worktreePath: '/Users/dev/app',
+					},
+					context
+				)
+			).resolves.not.toHaveProperty('suggestedLaneConfig');
+		});
+
+		it('distinguishes a cache miss from a missing app for JavaScript-only work', async () => {
+			const { dependencies } = fixture();
+			const { port } = simulatorWithApps(['com.example.app']);
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				simulator: port,
+				lanes: buildLanes(),
+				nativePlan: plan('miss'),
+			});
+			await expect(
+				handler(
+					{
+						kind: 'native',
+						operation: 'plan',
+						configuration: 'Debug',
+						worktreePath: '/Users/dev/app',
+						udid: UDID,
+					},
+					context
+				)
+			).resolves.toMatchObject({
+				cache: 'miss',
+				installed: true,
+				recommendation: expect.stringContaining('JavaScript-only'),
+			});
 		});
 
 		it('names a configuration other than Debug in the build advice', async () => {
@@ -2072,7 +2200,7 @@ describe('agent command router', () => {
 				context
 			)) as Record<string, unknown>;
 			expect(miss.recommendation).toBe(
-				`build: no cached binary for this fingerprint; run \`${build}\` once (the build cache will store it for every other worktree), ${restart}.`
+				`build: no cached binary for this fingerprint; run \`${build}\` from this app directory, ${restart}.`
 			);
 			const uncached = (await route('no-provider')(
 				{ ...native, operation: 'plan' },
@@ -2087,6 +2215,12 @@ describe('agent command router', () => {
 				code: 'cache_miss',
 				recovery: `Run \`${build}\`, ${restart}.`,
 			});
+			await expect(
+				route('no-provider')({ ...native, operation: 'install' }, context)
+			).rejects.toMatchObject({
+				code: 'no_cache_provider',
+				recovery: expect.stringContaining('check for an installed client'),
+			});
 			// The command itself never names a port.
 			for (const text of [miss.recommendation, uncached.recommendation]) {
 				expect(text).not.toMatch(/`npx expo run:ios[^`]*--port/);
@@ -2097,7 +2231,7 @@ describe('agent command router', () => {
 			// The lane service refuses a restart for a lane whose app.json named
 			// no ios.bundleIdentifier when it started: it has nothing to
 			// terminate the app by.
-			const afterward = `then \`rndevtools lane --operation launch --lane-id ${BUILD_LANE_ID}\`: the build opens the app against port 8081, since Expo refuses --port with --no-bundler. Lane ${BUILD_LANE_ID} cannot restart the app, as the worktree's app.json declared no ios.bundleIdentifier when the lane started, so quit the app before that launch with \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data; the launch then opens it with lane ${BUILD_LANE_ID}'s Metro on port 8107. Or declare ios.bundleIdentifier in app.json and replace the lane with \`rndevtools lane --operation down --lane-id ${BUILD_LANE_ID}\` and \`rndevtools lane --operation up --worktree /Users/dev/app\`, whose first launch restarts the app, or ask the user to quit the app before that launch`;
+			const afterward = `then \`rndevtools lane --operation launch --lane-id ${BUILD_LANE_ID}\`: the build opens the app against port 8081, since Expo refuses --port with --no-bundler. Lane ${BUILD_LANE_ID} cannot restart the app, as neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started, so quit the app before that launch with \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data; the launch then opens it with lane ${BUILD_LANE_ID}'s Metro on port 8107. Or set lane.ios in .rndevtools.json, or ios.bundleIdentifier in app.json, and replace the lane with \`rndevtools lane --operation down --lane-id ${BUILD_LANE_ID}\` and \`rndevtools lane --operation up --worktree /Users/dev/app\`, whose first launch restarts the app, or ask the user to quit the app before that launch`;
 			const build = `npx expo run:ios --device ${UDID} --no-bundler`;
 			const { dependencies } = fixture();
 			const { port } = simulatorWithApps([]);
@@ -2119,7 +2253,7 @@ describe('agent command router', () => {
 				context
 			)) as Record<string, unknown>;
 			expect(miss.recommendation).toBe(
-				`build: no cached binary for this fingerprint; run \`${build}\` once (the build cache will store it for every other worktree), ${afterward}.`
+				`build: no cached binary for this fingerprint; run \`${build}\` from this app directory, ${afterward}.`
 			);
 			const uncached = (await route('no-provider')(
 				{ ...native, operation: 'plan' },
@@ -2152,7 +2286,7 @@ describe('agent command router', () => {
 				// A lane reads its scheme from app.json only when it starts, and
 				// one with none opens its dev client only through a full URL.
 				const url = `'${scheme}://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8107&disableOnboarding=1&disableAutoLaunch=1'`;
-				const afterward = `then \`rndevtools lane --operation launch --lane-id ${BUILD_LANE_ID} --url ${url} --restart\`: the build opens the app against port 8081, since Expo refuses --port with --no-bundler, and the restart reopens it with lane ${BUILD_LANE_ID}'s Metro on port 8107. Lane ${BUILD_LANE_ID} has no URL scheme, as the worktree's app.json gave none when the lane started, so that launch names its dev client's full URL${placeholder}`;
+				const afterward = `then \`rndevtools lane --operation launch --lane-id ${BUILD_LANE_ID} --url ${url} --restart\`: the build opens the app against port 8081, since Expo refuses --port with --no-bundler, and the restart reopens it with lane ${BUILD_LANE_ID}'s Metro on port 8107. Lane ${BUILD_LANE_ID} has no URL scheme, as neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so that launch names its dev client's full URL${placeholder}`;
 				const build = `npx expo run:ios --device ${UDID} --no-bundler`;
 				const { dependencies } = fixture();
 				const { port } = simulatorWithApps([]);
@@ -2178,7 +2312,7 @@ describe('agent command router', () => {
 					context
 				)) as Record<string, unknown>;
 				expect(planned.recommendation).toBe(
-					`build: no cached binary for this fingerprint; run \`${build}\` once (the build cache will store it for every other worktree), ${afterward}.`
+					`build: no cached binary for this fingerprint; run \`${build}\` from this app directory, ${afterward}.`
 				);
 				await expect(
 					route({ ...native, operation: 'install' }, context)
@@ -2687,6 +2821,7 @@ describe('agent command router', () => {
 				({ action }) => action.kind === 'app.install'
 			);
 			expect(install?.context).toEqual({
+				assertLifecycleOwnership: expect.any(Function),
 				selectedPath:
 					'/Users/dev/Library/Caches/rndevtools/native/x/ExampleApp.app',
 			});
@@ -2851,6 +2986,30 @@ describe('agent command router', () => {
 		}
 		const session = { kind: 'claude' as const, sessionId: 'claude-1' };
 
+		it('observes the exact caller before discovery can expire its holds, including reads without a device', async () => {
+			const { dependencies } = fixture();
+			const { port } = agentsPort();
+			const events: unknown[] = [];
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				agents: {
+					...port,
+					noteSessionActivity: (agent) => events.push(agent),
+					refresh: async () => {
+						events.push('refresh');
+						return port.refresh();
+					},
+				},
+			});
+			await handler({ kind: 'agents' }, { ...context, agent: session });
+			await handler({ kind: 'agents' }, context);
+			await handler(
+				{ kind: 'release', all: true },
+				{ ...context, agent: session }
+			);
+			expect(events).toEqual([session, 'refresh', 'refresh']);
+		});
+
 		it('lists sessions and per-device attachments', async () => {
 			const { dependencies } = fixture();
 			const { port } = agentsPort();
@@ -2870,7 +3029,7 @@ describe('agent command router', () => {
 		});
 
 		it('claims and releases only as the session the CLI is running inside', async () => {
-			const { dependencies } = fixture();
+			const { dependencies, setSimulator } = fixture();
 			const { port, operations } = agentsPort();
 			const handler = createAgentCommandRouter({
 				...dependencies,
@@ -2895,8 +3054,14 @@ describe('agent command router', () => {
 			});
 			expect(claimed).toMatchObject({ udid: UDID, you: session });
 			expect((claimed.agents as unknown[]).length).toBe(1);
+			// A removed device can no longer be claimed. Its owner can still
+			// release that claim alone without releasing other running lanes.
+			setSimulator({ ...simulatorState(), devices: [] });
+			await expect(
+				handler({ kind: 'claim', udid: UDID }, { ...context, agent: session })
+			).rejects.toMatchObject({ code: 'target_not_found' });
 			await handler(
-				{ kind: 'release', udid: UDID },
+				{ kind: 'release', udid: UDID.toLowerCase() },
 				{ ...context, agent: session }
 			);
 			expect(operations[1]).toEqual({
@@ -3240,6 +3405,15 @@ describe('agent command router', () => {
 				agents: port,
 				lanes,
 			});
+
+			// A second anonymous server cannot release the first server's lane.
+			await expect(
+				handler(
+					{ kind: 'release', all: true, sessionCwd: '/Users/dev/app-a' },
+					{ ...context, agent: { kind: 'codex', sessionId: 'mcp-other' } }
+				)
+			).resolves.toMatchObject({ stoppedLanes: [], releasedClaims: [] });
+			expect(operations).toEqual([]);
 
 			// The session-end hook reports the thread's own id and where it worked.
 			await expect(
@@ -3603,6 +3777,122 @@ describe('agent command router', () => {
 		});
 	});
 
+	it('looks up the viewer target without launching or taking ownership and requires a unique live app match', async () => {
+		const { dependencies, setDesktop, simulatorActions, setSimulator } =
+			fixture();
+		const lane: Lane = {
+			id: 'lane-11111111-2222-4333-8444-555555555555',
+			worktreePath: '/Users/dev/app',
+			appPath: '/Users/dev/app/mobile',
+			branch: 'feature',
+			simulatorUdid: UDID,
+			bundleIdentifier: 'com.example.app',
+			environment: 'development',
+			port: 8100,
+			metro: 'ready',
+			logPath: '/Users/dev/lane.log',
+			startedAt: now,
+			agent: { kind: 'claude', sessionId: 'owner', lastSeenAt: now },
+		};
+		const state: LaneState = {
+			revision: 1,
+			updatedAt: now,
+			environments: [...DEFAULT_LANE_ENVIRONMENTS],
+			lanes: [lane],
+			worktrees: [],
+			repositories: [],
+			deviceRequests: [],
+		};
+		const unused = () => {
+			throw new Error('unexpected mutation or touch');
+		};
+		const handler = createAgentCommandRouter({
+			...dependencies,
+			lanes: { getState: () => state, refresh: unused, runOperation: unused },
+			agents: {
+				getState: unused,
+				refresh: unused,
+				runOperation: unused,
+				touch: unused,
+			},
+		});
+		const status = () =>
+			handler(
+				{
+					kind: 'lane',
+					operation: 'status',
+					worktreePath: '/Users/dev/app/mobile/',
+				},
+				{ ...context, agent: { kind: 'codex', sessionId: 'reader' } }
+			);
+		const demo = createDemoDevice(now);
+		const exact: DeviceSession = {
+			...demo,
+			status: 'online',
+			info: {
+				...demo.info,
+				id: 'app-session',
+				simulatorUdid: UDID,
+				bundleIdentifier: 'com.example.app',
+			},
+		};
+		const desktop = desktopState();
+		desktop.devices = [
+			{ ...exact, status: 'simulated' },
+			{ ...exact, status: 'offline' },
+			{ ...exact, info: { ...exact.info, simulatorUdid: OTHER_UDID } },
+			{
+				...exact,
+				info: { ...exact.info, bundleIdentifier: 'com.example.other' },
+			},
+		];
+		setDesktop(desktop);
+		await expect(status()).resolves.toMatchObject({
+			laneId: lane.id,
+			simulatorUdid: UDID,
+			simulatorState: 'booted',
+			metro: 'ready',
+			port: 8100,
+			appConnection: 'unconfirmed',
+		});
+		desktop.devices.push(exact);
+		await expect(status()).resolves.toMatchObject({
+			appConnection: 'connected',
+			deviceId: 'app-session',
+		});
+		desktop.devices.push({
+			...exact,
+			info: { ...exact.info, id: 'another-session' },
+		});
+		await expect(status()).resolves.toMatchObject({
+			appConnection: 'ambiguous',
+		});
+		expect(await status()).not.toHaveProperty('deviceId');
+		setSimulator({ ...simulatorState(), devices: [] });
+		await expect(status()).resolves.toMatchObject({
+			simulatorState: 'unknown',
+			appConnection: 'unconfirmed',
+		});
+		expect(simulatorActions).toEqual([]);
+		state.lanes.push({
+			...lane,
+			id: 'lane-22222222-2222-4333-8444-555555555555',
+			appPath: '/Users/dev/app/other',
+			simulatorUdid: OTHER_UDID,
+		});
+		for (const operation of ['status', 'launch', 'down', 'log'] as const) {
+			await expect(
+				handler(
+					{ kind: 'lane', operation, worktreePath: lane.worktreePath },
+					context
+				)
+			).rejects.toMatchObject({ code: 'ambiguous_target' });
+		}
+		await expect(
+			handler({ kind: 'lane', operation: 'status', laneId: lane.id }, context)
+		).resolves.toMatchObject({ simulatorUdid: UDID });
+	});
+
 	it('reports absent lane support with a typed recovery path', async () => {
 		const { handler } = fixture();
 		await expect(
@@ -3642,20 +3932,22 @@ describe('agent command router', () => {
 		};
 		const operations: LaneOperation[] = [];
 		const inputs: unknown[] = [];
+		let handoffBeforeDispatch = false;
+		let holder: typeof owner | typeof stranger = owner;
 		const access = (
 			udid: string,
 			requester?: { kind: string; sessionId: string }
 		) =>
-			!requester || requester.sessionId === owner.sessionId
+			!requester || requester.sessionId === holder.sessionId
 				? ({ allowed: true } as const)
 				: ({
 						allowed: false,
-						reason: `Simulator ${udid} is held by claude session owner-session through lane ${lane.id}.`,
+						reason: `Simulator ${udid} is held by ${holder.kind} session ${holder.sessionId} through lane ${lane.id}.`,
 						hold: {
 							simulatorUdid: udid,
 							via: 'lane' as const,
 							laneId: lane.id,
-							holder: owner,
+							holder,
 							holderLive: true,
 						},
 					} as const);
@@ -3675,7 +3967,9 @@ describe('agent command router', () => {
 					};
 				},
 			},
-			simulatorInput: async (input) => {
+			simulatorInput: async (input, _signal, assertAccess) => {
+				if (handoffBeforeDispatch) holder = stranger;
+				assertAccess();
 				inputs.push(input);
 				return {
 					udid: input.udid,
@@ -3761,6 +4055,17 @@ describe('agent command router', () => {
 			'lane.stop',
 		]);
 		expect(operations[0]).toMatchObject({ agent: owner });
+		expect(inputs).toHaveLength(1);
+		handoffBeforeDispatch = true;
+		await expect(
+			handler(
+				{
+					kind: 'input',
+					input: { kind: 'button', udid: UDID, button: 'home' },
+				},
+				asOwner
+			)
+		).rejects.toMatchObject({ code: 'device_held' });
 		expect(inputs).toHaveLength(1);
 	});
 
@@ -4630,7 +4935,7 @@ describe('agent command router', () => {
 			);
 			expect(launch.message).toBe(`Lane ${lane.id} did not launch: ${error}`);
 			expect(launch.recovery).toBe(
-				`Lane ${lane.id} requires its local backend, and the launch operation does not start it. Once the cause is fixed, run \`${upAgain}\` to start the backend and open the dev client. ${log}`
+				`Lane ${lane.id} requires its local backend, and the launch operation does not start it. Once the cause is fixed, run \`${upAgain} --backend required\` to start the backend and open the dev client. ${log}`
 			);
 		});
 
@@ -4654,10 +4959,10 @@ describe('agent command router', () => {
 
 		it('sends a lane with no URL scheme to a launch with a full URL, which lane up cannot take', async () => {
 			const { scheme: _scheme, ...bare } = lane;
-			const error = `Lane ${lane.id} has no URL scheme: the worktree's app.json gave none when the lane started, so its dev client has no launch URL. Open it with \`${launchAgain} --url <full launch URL>\`; the up operation takes no URL.`;
+			const error = `Lane ${lane.id} has no URL scheme: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so its dev client has no launch URL. Open it with \`${launchAgain} --url <full launch URL>\`; the up operation takes no URL.`;
 			const url =
 				"'<scheme>://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8100&disableOnboarding=1&disableAutoLaunch=1'";
-			const recovery = `Lane ${lane.id} has no URL scheme for its dev client: the worktree's app.json gave none when the lane started, and a lane keeps what it started with. Only a launch with a full URL opens it: \`${launchAgain} --url ${url}\`, with <scheme> the URL scheme the app registers. Or declare a scheme in app.json and replace the lane: \`rndevtools lane --operation down --lane-id ${lane.id}\`, then \`${upAgain}\`. ${log}`;
+			const recovery = `Lane ${lane.id} has no URL scheme for its dev client: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, and a lane keeps what it started with. Only a launch with a full URL opens it: \`${launchAgain} --url ${url}\`, with <scheme> the URL scheme the app registers. Or set lane.ios in .rndevtools.json, or a scheme in app.json, and replace the lane: \`rndevtools lane --operation down --lane-id ${lane.id}\`, then \`${upAgain}\`. ${log}`;
 			const up = await failure(
 				{ completed: false, error, lane: bare },
 				upCommand
@@ -4762,7 +5067,7 @@ describe('agent command router', () => {
 				deepLink
 			);
 			expect(backendFailed.recovery).toBe(
-				`Lane ${lane.id} requires its local backend, and the launch operation does not start it. Once the cause is fixed, run \`${upAgain} --launch=false\` to start the backend, then open its dev client with \`${launchAgain} --url ${url}\`, with <scheme> the URL scheme the app registers, and then \`${launchAgain}\` with the same --url: the up operation cannot open the dev client of a lane with no URL scheme. ${log}`
+				`Lane ${lane.id} requires its local backend, and the launch operation does not start it. Once the cause is fixed, run \`${upAgain} --backend required --launch=false\` to start the backend, then open its dev client with \`${launchAgain} --url ${url}\`, with <scheme> the URL scheme the app registers, and then \`${launchAgain}\` with the same --url: the up operation cannot open the dev client of a lane with no URL scheme. ${log}`
 			);
 		});
 
@@ -5670,6 +5975,288 @@ describe('agent command router', () => {
 				recovery: expect.stringContaining('backend auto'),
 			});
 			expect(operations[2]).toMatchObject({ backend: 'required' });
+
+			// The app lists a name the backend sets: the user decides, so the
+			// recovery asks them and offers no switch of the lane's backend.
+			backend = {
+				policy: 'required',
+				status: 'skipped',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+				warnings: ['dotenv-shadowed'],
+				reasonText:
+					'.rndevtools.json lane.envNames lists EXAMPLE_API_URL, which the local backend sets.',
+			};
+			// What the local backend needs is the message's: while local
+			// Supabase is off, that includes turning it on. The retry asks for
+			// the backend by name: a Metro restart of a lane that runs auto or
+			// required ends a refused ask, and a plain lane up then asks for the
+			// lane's own policy.
+			await expect(
+				handler({ ...up, backend: 'required' }, context)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery:
+					'The message names what the app sets itself, in .rndevtools.json lane.envNames. Ask the user whether to start the lane with `--backend auto` or `--backend off`, which keeps what the app sets, or to use the local backend, which needs them to take the steps the message gives: once they have, run `rndevtools lane --operation up --worktree <app directory> --backend required`. Switch the backend only on their word, and leave the .env files to them.',
+			});
+			await expect(
+				handler({ ...up, backend: 'required' }, context)
+			).rejects.toMatchObject({
+				recovery: expect.not.stringContaining('to start the lane without it'),
+			});
+
+			// An app .env file sets a name the app does not list: the stack
+			// serves the lane, but Expo reads the file's value under any
+			// backend, so the user decides and no switch to auto is offered.
+			backend = {
+				policy: 'required',
+				status: 'shadowed',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+				warnings: ['dotenv-shadowed'],
+				reasonText:
+					".env:1 sets EXAMPLE_API_URL; Expo reads it instead of the lane's value. Remove it from the app's .env files.",
+			};
+			await expect(
+				handler({ ...up, backend: 'required' }, context)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery:
+					"An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take the names the message gives out of the app's .env files themselves, after which run `rndevtools lane --operation up --worktree <app directory> --backend required`, or to start the lane with `--backend off`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.",
+			});
+		});
+
+		it("retries a lane up refused over the app's files as the lane up it was, with backend required", async () => {
+			const { dependencies } = fixture();
+			const lane: Lane = {
+				id: 'lane-11111111-2222-4333-8444-555555555555',
+				worktreePath: WORKTREE,
+				branch: 'feat-checkout',
+				simulatorUdid: UDID,
+				environment: 'staging',
+				port: 8_200,
+				metro: 'ready',
+				logPath: '/Users/dev/lane.log',
+				startedAt: now,
+			};
+			const state: LaneState = {
+				revision: 1,
+				updatedAt: now,
+				environments: [...DEFAULT_LANE_ENVIRONMENTS],
+				lanes: [],
+				worktrees: [],
+				repositories: [],
+				deviceRequests: [],
+			};
+			let backend: LaneOperationReceipt['backend'];
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				lanes: {
+					getState: () => state,
+					refresh: async () => state,
+					runOperation: async (operation: LaneOperation) => ({
+						actionId: operation.actionId,
+						kind: operation.kind,
+						completed: false,
+						lane,
+						...(backend ? { backend } : {}),
+					}),
+				},
+			});
+			const up = {
+				kind: 'lane',
+				operation: 'up',
+				worktreePath: WORKTREE,
+				environment: 'staging',
+				backend: 'required',
+			} as const;
+			const retry = `rndevtools lane --operation up --worktree ${WORKTREE} --environment staging --backend required`;
+			backend = {
+				policy: 'required',
+				status: 'shadowed',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+				warnings: ['dotenv-shadowed'],
+				reasonText:
+					"Remove EXAMPLE_API_URL from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets EXAMPLE_API_URL.",
+			};
+			// A lane up that asked for no launch is retried without one.
+			await expect(
+				handler({ ...up, launch: false }, context)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery: expect.stringContaining(
+					`run \`${retry} --launch=false\`, or`
+				),
+			});
+			// One that restarted the app is retried with a restart.
+			await expect(
+				handler({ ...up, restart: true }, context)
+			).rejects.toMatchObject({
+				recovery: expect.stringContaining(`run \`${retry} --restart\`, or`),
+			});
+			backend = {
+				policy: 'required',
+				status: 'skipped',
+				reason: 'dotenv-shadowed',
+				appEnvNames: [],
+				warnings: ['dotenv-shadowed'],
+				reasonText:
+					'.rndevtools.json lane.envNames lists EXAMPLE_API_URL, which the local backend sets.',
+			};
+			await expect(
+				handler({ ...up, launch: false }, context)
+			).rejects.toMatchObject({
+				recovery: expect.stringContaining(
+					`once they have, run \`${retry} --launch=false\`.`
+				),
+			});
+		});
+
+		it("retries a first lane up refused over the app's files with the flags it was given", async () => {
+			const { dependencies } = fixture();
+			const state: LaneState = {
+				revision: 1,
+				updatedAt: now,
+				environments: [...DEFAULT_LANE_ENVIRONMENTS],
+				lanes: [],
+				worktrees: [],
+				repositories: [],
+				deviceRequests: [],
+			};
+			// A first lane up refused for its backend stores no lane.
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				lanes: {
+					getState: () => state,
+					refresh: async () => state,
+					runOperation: async (operation: LaneOperation) => ({
+						actionId: operation.actionId,
+						kind: operation.kind,
+						completed: false,
+						backend: {
+							policy: 'required',
+							status: 'shadowed',
+							reason: 'dotenv-shadowed',
+							appEnvNames: [],
+							warnings: ['dotenv-shadowed'],
+							reasonText:
+								"Remove EXAMPLE_API_URL from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets EXAMPLE_API_URL.",
+						},
+					}),
+				},
+			});
+			// Its retry starts the lane it asked for: in its environment, on its
+			// Simulator and port, with its profile.
+			await expect(
+				handler(
+					{
+						kind: 'lane',
+						operation: 'up',
+						worktreePath: WORKTREE,
+						environment: 'staging',
+						udid: OTHER_UDID,
+						preferredPort: 8_210,
+						slimProfileId: 'example-profile',
+						backend: 'required',
+						launch: false,
+					},
+					context
+				)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery: expect.stringContaining(
+					`run \`rndevtools lane --operation up --worktree <app directory> --environment staging --udid ${OTHER_UDID} --preferred-port 8210 --slim example-profile --backend required --launch=false\`, or`
+				),
+			});
+		});
+
+		it('retries a lane up whose stack cannot start as the lane up it was, with backend auto', async () => {
+			const { dependencies } = fixture();
+			const state: LaneState = {
+				revision: 1,
+				updatedAt: now,
+				environments: [...DEFAULT_LANE_ENVIRONMENTS],
+				lanes: [],
+				worktrees: [],
+				repositories: [],
+				deviceRequests: [],
+			};
+			let lane: Lane | undefined;
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				lanes: {
+					getState: () => state,
+					refresh: async () => state,
+					runOperation: async (operation: LaneOperation) => ({
+						actionId: operation.actionId,
+						kind: operation.kind,
+						completed: false,
+						...(lane ? { lane } : {}),
+						backend: {
+							policy: 'required',
+							status: 'failed',
+							reason: 'failed',
+							appEnvNames: [],
+							warnings: [],
+							reasonText: "This worktree's local Supabase did not start.",
+						},
+					}),
+				},
+			});
+			// A first lane up stored no lane: its retry starts the lane it asked
+			// for, in its environment, on its Simulator and port, with its
+			// profile, and asks the same of its launch.
+			await expect(
+				handler(
+					{
+						kind: 'lane',
+						operation: 'up',
+						worktreePath: WORKTREE,
+						environment: 'staging',
+						udid: OTHER_UDID,
+						preferredPort: 8_210,
+						slimProfileId: 'example-profile',
+						backend: 'required',
+						launch: false,
+					},
+					context
+				)
+			).rejects.toMatchObject({
+				code: 'lane_failed',
+				recovery: expect.stringContaining(
+					`run \`rndevtools lane --operation up --worktree <app directory> --environment staging --udid ${OTHER_UDID} --preferred-port 8210 --slim example-profile --backend auto --launch=false\` to start the lane without it.`
+				),
+			});
+			// A stored lane's retry is its own lane up.
+			lane = {
+				id: 'lane-11111111-2222-4333-8444-555555555555',
+				worktreePath: WORKTREE,
+				branch: 'feat-checkout',
+				simulatorUdid: UDID,
+				environment: 'staging',
+				port: 8_200,
+				metro: 'ready',
+				logPath: '/Users/dev/lane.log',
+				startedAt: now,
+			};
+			await expect(
+				handler(
+					{
+						kind: 'lane',
+						operation: 'up',
+						worktreePath: WORKTREE,
+						environment: 'staging',
+						backend: 'required',
+						restart: true,
+					},
+					context
+				)
+			).rejects.toMatchObject({
+				recovery: expect.stringContaining(
+					`run \`rndevtools lane --operation up --worktree ${WORKTREE} --environment staging --backend auto --restart\` to start the lane without it.`
+				),
+			});
 		});
 	});
 });

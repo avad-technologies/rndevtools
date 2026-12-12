@@ -250,7 +250,9 @@ export function SettingsPanel() {
 			busy: false,
 			lines: receipt.completed
 				? (receipt.summary ?? ['Setup completed.'])
-				: [receipt.error ?? 'Setup failed.'],
+				: receipt.cancelled
+					? ['No settings changed.']
+					: [receipt.error ?? 'Setup failed.'],
 		});
 	};
 	const capabilities = useMemo(
@@ -332,15 +334,11 @@ export function SettingsPanel() {
 									<strong>Local agent CLI</strong>
 								</header>
 								<p>
-									Packaged startup verifies the signed CLI before opening its
-									private socket. Set up coding agents registers the CLI as an
-									MCP server with Claude Code, Codex, Cursor, and Kiro, installs
-									the lanes skill where each discovers skills, links the CLI
-									into <code className="sim-inline-code">~/.local/bin</code>,
-									and adds a Claude Code hook that steers raw{' '}
-									<code className="sim-inline-code">simctl</code> back here.
-									Existing configuration is preserved; nothing else on your
-									shell path changes.
+									Register MCP and install skills and instructions for Claude
+									Code and Codex. Setup includes Cursor and Kiro when present
+									and links the CLI in{' '}
+									<code className="sim-inline-code">~/.local/bin</code>.
+									Installing shell hooks and command rules is optional.
 								</p>
 								<div className="sim-settings-actions">
 									<Button

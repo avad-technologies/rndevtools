@@ -106,6 +106,7 @@ export function createSupabaseDemoService(
 			},
 		}),
 		detachLane: () => undefined,
+		yieldLane: () => undefined,
 		describeWorktree: () => undefined,
 		runAgentOperation: async () => {
 			throw new AgentCliError({

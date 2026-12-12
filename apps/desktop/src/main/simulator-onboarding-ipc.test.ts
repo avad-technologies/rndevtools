@@ -115,10 +115,12 @@ describe('Simulator onboarding IPC', () => {
 		const assertTrustedRenderer = vi.fn();
 		const openPrivacySettings = vi.fn(async () => undefined);
 		const revealAgentCli = vi.fn(async () => undefined);
-		const setupAgentCli = vi.fn(async () => [
-			'Updated ~/.claude.json',
-			'Agents can reach RN Devtools now.',
-		]);
+		const setupAgentCli = vi.fn(
+			async (_event: IpcMainInvokeEvent): Promise<string[] | undefined> => [
+				'Updated ~/.claude.json',
+				'Agents can reach RN Devtools now.',
+			]
+		);
 		const handlers = createSimulatorOnboardingIpcHandlers({
 			assertTrustedRenderer,
 			selectXcodeApplication: vi.fn(async () => undefined),
@@ -151,8 +153,15 @@ describe('Simulator onboarding IPC', () => {
 		});
 		expect(openPrivacySettings).toHaveBeenCalledWith('screen_recording');
 		expect(revealAgentCli).toHaveBeenCalledOnce();
-		expect(setupAgentCli).toHaveBeenCalledOnce();
-		expect(assertTrustedRenderer).toHaveBeenCalledTimes(3);
+		expect(setupAgentCli).toHaveBeenCalledWith(event);
+		setupAgentCli.mockResolvedValueOnce(undefined);
+		await expect(
+			handlers.runOperation(event, {
+				actionId: 'cancel',
+				kind: 'agentCli.setup',
+			})
+		).resolves.toMatchObject({ completed: false, cancelled: true });
+		expect(assertTrustedRenderer).toHaveBeenCalledTimes(4);
 		await expect(
 			handlers.runOperation(event, {
 				actionId: 'unsafe',

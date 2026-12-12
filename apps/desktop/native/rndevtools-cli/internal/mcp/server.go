@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -58,9 +59,8 @@ type Transport func(ctx context.Context, request protocol.Request, timeout time.
 type Config struct {
 	Version   string
 	Transport Transport
-	// Lookup reads environment variables (os.Getenv). Agent attribution comes
-	// from it: Claude Code and Codex pass their session identifiers to the
-	// MCP servers they spawn.
+	// Lookup reads session variables (os.Getenv) for clients such as Claude Code.
+	// Codex also supplies the current thread on individual requests.
 	Lookup func(string) string
 	// ReadFile loads a capture for embedding; defaults to os.ReadFile.
 	ReadFile func(string) ([]byte, error)
@@ -69,6 +69,10 @@ type Config struct {
 // Server is one stdio MCP session.
 type Server struct {
 	config Config
+	// A client name identifies a product, never a session. Keep a single
+	// synthetic owner across this server's calls and desktop reconnects.
+	// The mcp- prefix retains the desktop's scoped cleanup and recovery rules.
+	fallbackID string
 	// lock guards clientName: initialize sets it on the reader while calls
 	// read it on their own goroutines.
 	lock       sync.Mutex
@@ -85,7 +89,7 @@ func New(config Config) *Server {
 	if config.ReadFile == nil {
 		config.ReadFile = os.ReadFile
 	}
-	return &Server{config: config, linger: cancelLinger}
+	return &Server{config: config, fallbackID: "mcp-" + rand.Text(), linger: cancelLinger}
 }
 
 // SocketTransport sends requests over the desktop's private socket.
@@ -302,7 +306,7 @@ func (session *session) writeError() error {
 	return session.writeErr
 }
 
-// sequencer keeps the order in which calls naming the same Simulator
+// sequencer keeps the order in which calls naming the same device
 // arrived, where that order shows: a call starts only after the earlier
 // calls that may change one of its devices have finished, so a swipe's steps
 // and the screenshot after them run in the agent's order. A read-only call
@@ -363,6 +367,20 @@ func callScope(request rpcRequest) (devices []string, mutating bool) {
 		kind, err := protocol.ParseCommand(call.Name)
 		if err != nil {
 			return nil, false
+		}
+		if kind == protocol.CommandAndroid {
+			// Keep a capture behind a tap to the same serial, and a launch behind
+			// an up for the same worktree, without blocking other emulators.
+			for _, selector := range []string{"serial", "avd", "worktree"} {
+				if value, ok := call.Arguments[selector].(string); ok && value != "" {
+					if selector == "worktree" {
+						value = filepath.Clean(value)
+					}
+					devices = append(devices, "android:"+selector+":"+value)
+				}
+			}
+			op, _ := call.Arguments["operation"].(string)
+			return devices, op != "ls" && op != "status" && op != "capture"
 		}
 		return namedDevices(call.Arguments), !toolMeta[kind].readOnly
 	case "resources/read":
@@ -514,7 +532,9 @@ func (server *Server) initialize(params json.RawMessage) (any, *rpcError) {
 // instructions is what the client shows its model about this server as a
 // whole. It carries the rules a tool description cannot: when to reach for
 // these tools at all, and what never to do instead.
-const instructions = `RN Devtools controls the iOS Simulators on this Mac and, when the user has ` +
+const instructions = `For Android emulators use android with operation ls, then operation up and an absolute worktree. ` +
+	`Use its exact serial for capture and input. Use operation down to release the Android lane. Avoid direct adb commands. ` +
+	`RN Devtools also controls the iOS Simulators on this Mac and, when the user has ` +
 	`turned it on, each git worktree's local Supabase. Use these tools for anything involving a ` +
 	`Simulator: booting one for a git worktree or branch, starting Metro without colliding with ` +
 	`another agent, launching the dev client, reading or driving the running app, tapping or typing ` +
@@ -527,8 +547,10 @@ const instructions = `RN Devtools controls the iOS Simulators on this Mac and, w
 	`it started itself; act and network are not gated, so a hold does not keep other sessions out ` +
 	`of the app itself. Start with lane ` +
 	`(operation "up") for a worktree; leave udid out and the desktop picks a free device, or parks a ` +
-	`deviceRequest for the user when none is free (then poll lane with operation ls). A booted Simulator nobody holds can ` +
-	`still be one a person is using, so pass udid when the user named a device or is using one. Pass ` +
+	`deviceRequest for the user when none is free (then poll lane with operation ls). A new lane skips running devices. ` +
+	`Use lane with operation status to view an existing lane without relaunching. Attach an embedded viewer to its ` +
+	`exact simulatorUdid. Keep lifecycle and Metro in RN Devtools and use one input controller at a time. Pass udid for ` +
+	`a specific device intended for this lane. Pass ` +
 	`restart to lane (operation up or launch) when the app on the lane's Simulator was started by another lane or by ` +
 	`hand: a dev client only re-pointed at a new Metro stays registered as a debug target on the Metro it ` +
 	`came from (a lane restarts its app on its first dev-client launch by itself). To recover a Simulator this exact session ` +
@@ -541,6 +563,8 @@ const instructions = `RN Devtools controls the iOS Simulators on this Mac and, w
 	`never start or stop a stack RN Devtools manages by hand, and never run supabase stop --all, ` +
 	`stack destroy, or kill postgres, which hit other agents' stacks. When your task is done, call ` +
 	`release with all=true so your devices go back to the pool and your stacks stop (data kept). ` +
+	`Without a thread or session ID, stop your lanes with operation down before restarting MCP. ` +
+	`After a restart, use the desktop to release any remaining anonymous lanes. ` +
 	`Errors carry "recovery" text and native (operation plan) carries a "recommendation"; follow them before ` +
 	`improvising.`
 
@@ -571,6 +595,18 @@ func Tools() []Tool {
 			if kind == protocol.CommandSimulator && field.Name == "operation" {
 				property["enum"] = []string{"boot", "shutdown"}
 			}
+			if kind == protocol.CommandAndroid {
+				switch field.Name {
+				case "operation":
+					property["enum"] = []string{"ls", "boot", "shutdown", "up", "status", "launch", "down", "install", "capture", "input"}
+				case "kind":
+					property["enum"] = []string{"tap", "swipe", "home", "back"}
+				case "x", "y", "from-x", "from-y", "to-x", "to-y":
+					property["minimum"], property["maximum"] = 0, 1
+				case "duration-ms":
+					property["minimum"], property["maximum"] = 50, 5000
+				}
+			}
 			properties[field.Name] = property
 		}
 		schema := map[string]any{
@@ -587,11 +623,11 @@ func Tools() []Tool {
 			Title:       meta.title,
 			Description: meta.description,
 			InputSchema: schema,
-			// Simulator shutdown interrupts running state. MCP reads an absent
+			// Simulator and emulator shutdown interrupt running state. MCP reads an absent
 			// destructiveHint as true.
 			Annotations: map[string]any{
 				"readOnlyHint":    meta.readOnly,
-				"destructiveHint": kind == protocol.CommandSimulator,
+				"destructiveHint": kind == protocol.CommandSimulator || kind == protocol.CommandAndroid,
 				"idempotentHint":  meta.readOnly,
 				"openWorldHint":   false,
 			},
@@ -600,10 +636,34 @@ func Tools() []Tool {
 	return tools
 }
 
+type requestMeta struct {
+	ThreadID json.RawMessage `json:"threadId"`
+}
+
+// Codex sends _meta.threadId outside the tool's arguments. Resolve it per
+// request: simultaneous calls can belong to different chats, and an inherited
+// thread ID can be the parent's. Other clients own their metadata namespace.
+func (server *Server) requestLookup(meta requestMeta) (func(string) string, *rpcError) {
+	server.lock.Lock()
+	clientName := server.clientName
+	server.lock.Unlock()
+	if len(meta.ThreadID) == 0 || !strings.EqualFold(clientName, "codex-mcp-client") {
+		return server.config.Lookup, nil
+	}
+	var threadID string
+	if json.Unmarshal(meta.ThreadID, &threadID) == nil {
+		if lookup := command.CodexThreadLookup(threadID); lookup != nil {
+			return lookup, nil
+		}
+	}
+	return nil, &rpcError{Code: codeInvalidParams, Message: "invalid Codex _meta.threadId"}
+}
+
 func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rpcError) {
 	var call struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
+		Meta      requestMeta    `json:"_meta"`
 	}
 	if err := json.Unmarshal(params, &call); err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: "tools/call needs name and arguments"}
@@ -615,13 +675,17 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 	if call.Arguments == nil {
 		call.Arguments = map[string]any{}
 	}
-	parsed, err := command.Build(kind, call.Arguments, server.config.Lookup)
+	lookup, rpcErr := server.requestLookup(call.Meta)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	parsed, err := command.Build(kind, call.Arguments, lookup)
 	if err != nil {
 		// Argument problems are reported as a tool error, not a protocol error,
 		// so the model sees the message and can correct the call.
 		return toolError("invalid_arguments", err.Error(), false, fmt.Sprintf("Check the %s tool's input schema.", kind)), nil
 	}
-	response, err := server.send(ctx, parsed)
+	response, err := server.send(ctx, parsed, lookup)
 	if err != nil {
 		return toolError(classifyTransportError(err)), nil
 	}
@@ -629,18 +693,16 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 		remote := response.Error
 		return toolError(remote.Code, remote.Message, remote.Retryable, remote.Recovery), nil
 	}
-	return server.toolSuccess(kind, response.Result), nil
+	capture := kind == protocol.CommandCapture || (kind == protocol.CommandAndroid && call.Arguments["operation"] == "capture")
+	return server.toolSuccess(response.Result, capture), nil
 }
 
-func (server *Server) send(ctx context.Context, parsed command.Parsed) (protocol.Response, error) {
+func (server *Server) send(ctx context.Context, parsed command.Parsed, lookup func(string) string) (protocol.Response, error) {
 	requestID, err := protocol.NewRequestID("mcp-")
 	if err != nil {
 		return protocol.Response{}, err
 	}
-	request := protocol.Request{Protocol: protocol.Name, ID: requestID, Command: parsed.Command}
-	if agent := server.agent(); agent != nil {
-		request.Agent = agent
-	}
+	request := protocol.Request{Protocol: protocol.Name, ID: requestID, Command: parsed.Command, Agent: server.agent(lookup)}
 	if _, err := protocol.EncodeRequest(request); err != nil {
 		return protocol.Response{}, err
 	}
@@ -650,51 +712,29 @@ func (server *Server) send(ctx context.Context, parsed command.Parsed) (protocol
 // agent attributes requests to the coding-agent session that spawned this
 // server. The session variables win; failing those, the MCP client's name
 // identifies at least which agent product is calling.
-func (server *Server) agent() map[string]any {
-	if agent := command.AgentFromEnvironment(server.config.Lookup); agent != nil {
+func (server *Server) agent(lookup func(string) string) map[string]any {
+	if agent := command.AgentFromEnvironment(lookup); agent != nil {
 		return agent
 	}
 	server.lock.Lock()
 	clientName := server.clientName
 	server.lock.Unlock()
-	if clientName != "" {
-		kind := "other"
-		lower := strings.ToLower(clientName)
-		switch {
-		case strings.Contains(lower, "claude"):
-			kind = "claude"
-		case strings.Contains(lower, "codex"):
-			kind = "codex"
-		}
-		return map[string]any{"kind": kind, "sessionId": "mcp-" + sanitizeSession(clientName)}
+	kind := "other"
+	lower := strings.ToLower(clientName)
+	switch {
+	case strings.Contains(lower, "claude"):
+		kind = "claude"
+	case strings.Contains(lower, "codex"):
+		kind = "codex"
 	}
-	return nil
-}
-
-func sanitizeSession(value string) string {
-	var builder strings.Builder
-	for _, r := range value {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
-			builder.WriteRune(r)
-		default:
-			builder.WriteRune('-')
-		}
-		if builder.Len() >= 100 {
-			break
-		}
-	}
-	if builder.Len() == 0 {
-		return "client"
-	}
-	return builder.String()
+	return map[string]any{"kind": kind, "sessionId": server.fallbackID}
 }
 
 // toolSuccess renders a result. Screenshots are embedded as an image content
 // block alongside the JSON so the model can look at the device directly.
-func (server *Server) toolSuccess(kind protocol.Command, result json.RawMessage) map[string]any {
+func (server *Server) toolSuccess(result json.RawMessage, capture bool) map[string]any {
 	content := []any{map[string]any{"type": "text", "text": compact(result)}}
-	if kind == protocol.CommandCapture {
+	if capture {
 		if image := server.embeddedCapture(result); image != nil {
 			content = append(content, image)
 		}

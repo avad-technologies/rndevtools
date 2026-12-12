@@ -14,8 +14,8 @@ licensed package archive, source maps, or authentication tokens. See
 ## SimSlim
 
 The bundled simulator helper includes and links the complete non-test root Go
-package and license from SimSlim v0.14.0 commit
-`7e374b3839d49608a681d1f8b9ca0dd83d35189e`, with the separately recorded
+package and license from SimSlim v0.16.0 commit
+`364ace333750c62980e13365a8abc1c98fd2135b`, with the separately recorded
 patch set `rndevtools.1`. That patch narrows clone process inspection, preserves boot
 state during cancelled disk cleanup, and exports SimSlim's existing launchd
 status parser for the bounded adapter. SimSlim's CLI, GUI, and their unrelated

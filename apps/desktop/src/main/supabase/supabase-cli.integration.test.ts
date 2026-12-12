@@ -6,6 +6,7 @@ import {
 	link,
 	mkdir,
 	mkdtemp,
+	readFile,
 	realpath,
 	rm,
 	writeFile,
@@ -176,23 +177,46 @@ describe.skipIf(!enabled)('Supabase CLI adapter against a real binary', () => {
 		await mkdir(path.join(repository, 'supabase', 'migrations'), {
 			recursive: true,
 		});
-		await writeFile(
-			path.join(repository, 'supabase', 'config.toml'),
-			'project_id = "example-app"\n\n[experimental]\nstack = true\n'
+		// Only copy the tracked example files. No real worktree state,
+		// lockfile, project link, credentials or personal settings enter the test.
+		const demo = new URL(
+			'../../../../../examples/expo-demo/supabase/',
+			import.meta.url
 		);
-		await writeFile(
-			path.join(
-				repository,
-				'supabase',
-				'migrations',
-				'20260101000000_items.sql'
-			),
-			'create table public.items (\n  id bigint generated always as identity primary key,\n  label text not null\n);\nalter table public.items enable row level security;\n'
-		);
-		await writeFile(
-			path.join(repository, 'supabase', 'seed.sql'),
-			"insert into public.items (label) select 'item ' || g from generate_series(1, 25) g;\n"
-		);
+		for (const file of [
+			'config.toml',
+			'migrations/20261017000000_notes.sql',
+			'seed.sql',
+		]) {
+			await copyFile(
+				new URL(file, demo),
+				path.join(repository, 'supabase', file)
+			);
+		}
+		const sourceBinary = await realpath(BINARY);
+		const probe = await runner.run({
+			binaryPath: sourceBinary,
+			argv: buildSupabaseArgv(null, { kind: 'version' }),
+			readOnly: true,
+			cwd,
+			timeoutMs: 10_000,
+			environment,
+		});
+		expect(probe.succeeded).toBe(true);
+		const version = probe.takeStdout().trim();
+		if (version.startsWith('2.')) {
+			// The demo uses the v3 table. Legacy clients only understand the boolean.
+			const config = path.join(repository, 'supabase', 'config.toml');
+			const toml = await readFile(config, 'utf8');
+			expect(toml).toContain('[experimental.stack]\nenabled = true');
+			await writeFile(
+				config,
+				toml.replace(
+					'[experimental.stack]\nenabled = true',
+					'[experimental]\nstack = true'
+				)
+			);
+		}
 		await writeFile(path.join(repository, '.gitignore'), 'node_modules\n');
 		await git(scratch, ['init', '-q', '-b', 'main', repository]);
 		await git(repository, ['add', '-A']);
@@ -205,17 +229,6 @@ describe.skipIf(!enabled)('Supabase CLI adapter against a real binary', () => {
 
 		// The adapter only runs a CLI installed in the worktree, so install the
 		// binary the way npm lays it out.
-		const sourceBinary = await realpath(BINARY);
-		const probe = await runner.run({
-			binaryPath: sourceBinary,
-			argv: buildSupabaseArgv(null, { kind: 'version' }),
-			readOnly: true,
-			cwd,
-			timeoutMs: 10_000,
-			environment,
-		});
-		expect(probe.succeeded).toBe(true);
-		const version = probe.takeStdout().trim();
 		const shimRoot = path.join(repository, 'node_modules', 'supabase');
 		const platformRoot = path.join(
 			repository,
@@ -310,10 +323,29 @@ describe.skipIf(!enabled)('Supabase CLI adapter against a real binary', () => {
 				started.credentials.publishableKey ?? started.credentials.anonKey
 			).toBeDefined();
 			expect(JSON.stringify(started)).not.toMatch(SECRET_SHAPED);
-			expect(stderr).toContain('20260101000000_items.sql');
+			expect(stderr).toContain('20261017000000_notes.sql');
 			expect(stderr).not.toMatch(SECRET_SHAPED);
 		},
 		FIRST_START_TEST_TIMEOUT_MS
+	);
+
+	it(
+		'serves both demo seed rows through the loopback REST API',
+		async () => {
+			const url = started?.publicEndpoints?.apiUrl;
+			const apikey =
+				started?.credentials.publishableKey ?? started?.credentials.anonKey;
+			if (!url || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url) || !apikey)
+				throw new Error('Missing local API credentials');
+			const response = await fetch(`${url}/rest/v1/notes?select=id`, {
+				headers: { apikey },
+				redirect: 'error',
+				signal: AbortSignal.timeout(30_000),
+			});
+			expect(response.status).toBe(200);
+			expect(await response.json()).toHaveLength(2);
+		},
+		STEP_TIMEOUT_MS
 	);
 
 	it(
@@ -423,7 +455,7 @@ describe.skipIf(!enabled)('Supabase CLI adapter against a real binary', () => {
 					parseSupabaseInspectTableStats
 				)
 			);
-			expect(tables.map((table) => table.name)).toContain('public.items');
+			expect(tables.map((table) => table.name)).toContain('public.notes');
 			const stats = expectOk(
 				interpretSupabaseResult(
 					await run({

@@ -121,7 +121,7 @@ describe('supabaseLaneDefaults', () => {
 describe('supabaseCliReadiness', () => {
 	it('counts verified and unverified CLIs across tracked repositories', () => {
 		expect(supabaseCliReadiness(createSupabaseDemoState())).toEqual({
-			text: '1 verified, 1 not',
+			text: '1 verified · 1 unverified',
 			status: 'needs-fix',
 		});
 		expect(supabaseCliReadiness({ repositories: [] })).toEqual({

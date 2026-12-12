@@ -62,17 +62,45 @@ export function findNodeDirectory(
 	);
 }
 
-/** Find an executable Node pinned by the app or a parent workspace. */
-export function projectNodeDirectory(projectRoot: string): string | undefined {
+/**
+ * A workspace can hoist its tools. A linked checkout under the main
+ * checkout, however, must not borrow the main checkout's node_modules.
+ * Both a .git directory and a linked worktree's .git file end the search.
+ */
+function projectToolDirectory(
+	projectRoot: string,
+	tool: 'node' | 'expo'
+): string | undefined {
 	let current = path.resolve(projectRoot);
 	for (let depth = 0; depth < 6; depth += 1) {
 		const directory = path.join(current, 'node_modules', '.bin');
-		if (isExecutableFile(path.join(directory, 'node'))) return directory;
+		const binary = path.join(directory, tool);
+		if (isExecutableFile(binary)) return directory;
+		if (tool === 'expo' && existsSync(binary)) {
+			throw new Error(
+				'The worktree’s Expo CLI is not executable. Reinstall dependencies in this worktree.'
+			);
+		}
+		if (existsSync(path.join(current, '.git'))) break;
 		const parent = path.dirname(current);
 		if (parent === current) break;
 		current = parent;
 	}
 	return undefined;
+}
+
+export function projectNodeDirectory(projectRoot: string): string | undefined {
+	return projectToolDirectory(projectRoot, 'node');
+}
+
+export function resolveExpoBinary(projectRoot: string): string {
+	const directory = projectToolDirectory(projectRoot, 'expo');
+	if (!directory) {
+		throw new Error(
+			'Expo CLI was not found in this worktree. Install dependencies here, then retry the lane.'
+		);
+	}
+	return path.join(directory, 'expo');
 }
 
 export const NODE_LOOKUP_MESSAGE =

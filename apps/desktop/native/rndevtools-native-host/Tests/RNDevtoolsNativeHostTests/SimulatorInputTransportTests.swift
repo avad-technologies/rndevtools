@@ -22,6 +22,69 @@ func selectsDTUHIDFromXcode27() {
   #expect(SimulatorInputTransportKind.compareVersions("1155", "1155.0") == 0)
 }
 
+// MARK: - DTUHID connection setup
+
+private final class StartingDevice: NSObject {
+  private(set) var lookups = 0
+
+  @objc(lookup:error:)
+  func lookup(_ service: String, error: AutoreleasingUnsafeMutablePointer<AnyObject?>?) -> UInt32 {
+    lookups += 1
+    return UInt32(MACH_PORT_NULL)
+  }
+}
+
+private var hasSimulatorXPC: Bool {
+  guard let handle = dlopen(nil, RTLD_NOW) else { return false }
+  defer { dlclose(handle) }
+  return dlsym(handle, "xpc_endpoint_create_mach_port_4sim") != nil
+    && dlsym(handle, "xpc_connection_enable_sim2host_4sim") != nil
+}
+
+@Test(
+  "A digitizer that has not registered yet gets the same retries as an unanswered probe",
+  .enabled(if: hasSimulatorXPC))
+func retriesBeforeServiceRegistration() {
+  let device = StartingDevice()
+  var waits = 0
+  let failure = #expect(throws: NativeHostError.self) {
+    try DTUHIDTransport(device: device, cancellation: NeverCancelled()) { delay in
+      #expect(delay == 4_000)
+      waits += 1
+    }
+  }
+  #expect(failure?.retryable == true)
+  #expect(failure?.code == "simulator_input_failed")
+  #expect(device.lookups == DTUHIDTransport.Timing.livenessAttempts)
+  #expect(waits == DTUHIDTransport.Timing.livenessAttempts - 1)
+}
+
+@Test(
+  "Cancelling while the service is starting prevents any further connections",
+  .enabled(if: hasSimulatorXPC))
+func cancelsDuringConnectionBackoff() {
+  let device = StartingDevice()
+  let cancellation = CancellationToken()
+  let failure = #expect(throws: NativeHostError.self) {
+    try DTUHIDTransport(device: device, cancellation: cancellation) { _ in
+      cancellation.cancel()
+    }
+  }
+  #expect(failure?.code == "cancelled")
+  #expect(device.lookups == 1)
+}
+
+@Test("An unsupported service lookup fails without calling a missing Objective-C selector")
+func unavailableServiceLookup() {
+  let failure = #expect(throws: NativeHostError.self) {
+    try DTUHIDTransport(device: NSObject(), cancellation: NeverCancelled()) { _ in
+      Issue.record("Unsupported toolchains must not retry")
+    }
+  }
+  #expect(failure?.code == "simulator_input_unavailable")
+  #expect(failure?.retryable == false)
+}
+
 // MARK: - DTUHID payloads (the shape dtuhidd's Codable decode expects)
 
 @Test("A digitizer event carries one contact as ratios with its phase, edge, and target")

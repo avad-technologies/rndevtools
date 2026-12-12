@@ -161,6 +161,28 @@ test('Keep running and Unpin round-trip on the demo state', async () => {
 	await expect(keep).toBeVisible();
 });
 
+test('empty search recovers with the keyboard and a refresh keeps the selection', async () => {
+	const { window } = harness;
+	await selectStack(window, 'feat-checkout');
+	const search = window.getByRole('searchbox', {
+		name: 'Search Supabase stacks by branch, port or agent',
+	});
+	await search.fill('no-matching-worktree-in-this-project');
+	await expect(window.getByText('No stacks match these filters')).toBeVisible();
+	const reset = window.getByRole('button', { name: 'Clear filters' });
+	await reset.press('Enter');
+	await expect(search).toHaveValue('');
+	await selectStack(window, 'feat-checkout');
+	await window
+		.getByRole('button', { name: 'Refresh Supabase stacks' })
+		.press('Enter');
+	await expect(window.locator('.supabase-detail h2')).toHaveText(
+		'feat-checkout'
+	);
+	await expect(search).toHaveValue('feat-checkout');
+	await search.fill('');
+});
+
 test('Repositories and Requests list the demo repository and request', async () => {
 	const { window } = harness;
 	await harness.openPanel('simulator/supabase');
@@ -210,9 +232,40 @@ test('the gear opens Supabase settings and returns to the view', async () => {
 	await expect(
 		window.getByRole('heading', { name: 'Capacity and idle' })
 	).toBeVisible();
-	await expect(
-		window.getByText('No unsaved changes. Change a value to apply.')
-	).toBeVisible();
+	await expect(window.getByText('No pending changes')).toBeVisible();
+	const limit = window.getByRole('textbox', {
+		name: 'Max running',
+		exact: true,
+	});
+	const apply = window.getByRole('button', { name: 'Apply', exact: true });
+	await expect(limit).toHaveAccessibleDescription(/safe ceiling/);
+	await expect(apply).toBeDisabled();
+	await limit.fill('0');
+	await expect(limit).toHaveAttribute('aria-invalid', 'true');
+	await expect(apply).toBeDisabled();
+	await window.getByRole('button', { name: 'Reset', exact: true }).click();
+	await expect(limit).toHaveValue('12');
+	await limit.fill('10');
+	await expect(apply).toBeEnabled();
+	await apply.click();
+	await expect(limit).toHaveValue('10');
+	await expect(apply).toBeDisabled();
+	const saved = window
+		.getByRole('status')
+		.filter({ hasText: 'Supabase settings saved' });
+	await expect(saved).toBeVisible();
+	const bounds = await saved.boundingBox();
+	const footer = await window
+		.locator('.supabase-settings-footer')
+		.boundingBox();
+	if (!bounds || !footer)
+		throw new Error('Settings feedback must remain visible');
+	expect(bounds.y + bounds.height).toBeLessThanOrEqual(footer.y);
+	await saved.getByRole('button', { name: 'Dismiss' }).click();
+	await limit.fill('12');
+	await apply.click();
+	await expect(apply).toBeDisabled();
+	await saved.getByRole('button', { name: 'Dismiss' }).click();
 	for (const name of [
 		'Per-stack keys',
 		'Pinned-ports compatibility',
@@ -255,9 +308,13 @@ test('fits 1040x700 without horizontal overflow, in every view', async () => {
 				.first()
 				.click();
 			expect(await horizontalOverflow(window), view).toEqual([]);
+			await harness.screenshot(
+				`simulator-supabase-${view.toLowerCase()}-1040x700`
+			);
 		}
 		await window.getByRole('button', { name: 'Supabase settings' }).click();
 		expect(await horizontalOverflow(window), 'Settings').toEqual([]);
+		await harness.screenshot('simulator-supabase-settings-1040x700');
 		await window.getByRole('button', { name: 'Supabase settings' }).click();
 		await window.getByRole('button', { name: 'Stacks', exact: true }).click();
 	} finally {
@@ -277,8 +334,17 @@ test('turning off shows the off state, and turning on lists the stacks again', a
 	await expect(toggle).not.toBeChecked();
 	await gear.click();
 	await expect(
-		window.getByText('Off means off: nothing runs or polls.')
+		window.getByText('While off, RN Devtools leaves existing stacks alone.')
 	).toBeVisible();
+	await expect(window.locator('.supabase-metric-grid')).toHaveCount(0);
+	await window
+		.getByRole('button', { name: 'Repositories', exact: true })
+		.click();
+	await expect(
+		window.getByRole('button', { name: 'Turn on local Supabase…' })
+	).toBeVisible();
+	await window.getByRole('button', { name: 'Stacks', exact: true }).click();
+	await harness.screenshot('simulator-supabase-off');
 	await window.getByRole('button', { name: 'Turn on local Supabase…' }).click();
 	await expect(
 		window.getByRole('grid', { name: 'Supabase stacks' })

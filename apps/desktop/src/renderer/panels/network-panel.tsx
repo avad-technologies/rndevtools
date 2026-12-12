@@ -22,7 +22,7 @@ import {
 	WifiOff,
 	X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
 	Badge,
 	CodePreview,
@@ -314,6 +314,19 @@ export function NetworkPanel() {
 	const segmentCounts = useMemo(() => networkSegmentCounts(entries), [entries]);
 	const selected =
 		filtered.find((entry) => entry.id === selectedId) ?? filtered[0] ?? null;
+	// The inspector also shows size and start time. Keep the request path readable
+	// in small windows and restore the extra columns when the sidebar closes.
+	const list = useRef<HTMLDivElement>(null);
+	const [wide, setWide] = useState(false);
+	useEffect(() => {
+		const element = list.current;
+		if (!element) return;
+		const observer = new ResizeObserver(([entry]) => {
+			if (entry) setWide(entry.contentRect.width >= 700);
+		});
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, []);
 	const columns = useMemo<DataGridColumn<NetworkEntry>[]>(
 		() => [
 			{
@@ -326,7 +339,7 @@ export function NetworkPanel() {
 			{
 				id: 'request',
 				header: 'Request',
-				minWidth: 340,
+				minWidth: 180,
 				cell: (entry) => {
 					const target = targetFor(entry);
 					return (
@@ -362,7 +375,7 @@ export function NetworkPanel() {
 			{
 				id: 'duration',
 				header: 'Duration',
-				width: 150,
+				width: wide ? 140 : 118,
 				cell: (entry) => {
 					const tone = durationTone(entry);
 					return (
@@ -403,7 +416,16 @@ export function NetworkPanel() {
 				),
 			},
 		],
-		[badgeFor, targetFor]
+		[badgeFor, targetFor, wide]
+	);
+	const visibleColumns = useMemo(
+		() =>
+			wide
+				? columns
+				: columns.filter(
+						(column) => column.id !== 'at' && column.id !== 'size'
+					),
+		[columns, wide]
 	);
 
 	const selectedTarget = selected ? targetFor(selected) : undefined;
@@ -539,82 +561,84 @@ export function NetworkPanel() {
 						</Button>
 					</span>
 				) : null}
-				<div className="network-profile">
-					<div className="sim-toolbar-field">
-						<span>Fetch profile</span>
-						<NativeSelect className="sim-filter-select" fullWidth={false}>
-							<NativeSelect.Trigger
-								aria-label="Instrumented fetch network profile"
-								value={profileId}
-								onChange={(event) =>
-									setProfileId(event.currentTarget.value as NetworkProfileId)
-								}
-							>
-								{NETWORK_PROFILES.map((profile) => (
-									<NativeSelect.Option key={profile.id} value={profile.id}>
-										{profile.name}
-									</NativeSelect.Option>
-								))}
-								<NativeSelect.Indicator>
-									<ChevronDown className="h-3 w-3" />
-								</NativeSelect.Indicator>
-							</NativeSelect.Trigger>
-						</NativeSelect>
+				{!setProfileReason || currentProfile?.active ? (
+					<div className="network-profile">
+						<div className="sim-toolbar-field">
+							<span>Fetch profile</span>
+							<NativeSelect className="sim-filter-select" fullWidth={false}>
+								<NativeSelect.Trigger
+									aria-label="Instrumented fetch network profile"
+									value={profileId}
+									onChange={(event) =>
+										setProfileId(event.currentTarget.value as NetworkProfileId)
+									}
+								>
+									{NETWORK_PROFILES.map((profile) => (
+										<NativeSelect.Option key={profile.id} value={profile.id}>
+											{profile.name}
+										</NativeSelect.Option>
+									))}
+									<NativeSelect.Indicator>
+										<ChevronDown className="h-3 w-3" />
+									</NativeSelect.Indicator>
+								</NativeSelect.Trigger>
+							</NativeSelect>
+						</div>
+						<Button
+							{...(setProfileReason
+								? { 'aria-describedby': 'network-set-reason' }
+								: {})}
+							isDisabled={!canRunAction('network', 'setProfile')}
+							size="sm"
+							variant="secondary"
+							onPress={() =>
+								void runAction(
+									'network',
+									'setProfile',
+									{ profileId },
+									`${NETWORK_PROFILES.find((profile) => profile.id === profileId)?.name ?? profileId} fetch profile applied.`
+								)
+							}
+						>
+							<Wifi className="h-3.5 w-3.5" /> Set
+						</Button>
+						<Button
+							{...(currentProfile?.active
+								? {}
+								: { 'aria-describedby': 'network-clear-reason' })}
+							isDisabled={
+								!canRunAction('network', 'clearProfile') ||
+								!currentProfile?.active
+							}
+							size="sm"
+							variant="ghost"
+							onPress={() =>
+								void runAction(
+									'network',
+									'clearProfile',
+									{},
+									'Instrumented fetch profile cleared.'
+								)
+							}
+						>
+							<WifiOff className="h-3.5 w-3.5" /> Clear profile
+						</Button>
+						{setProfileReason ? (
+							<span className="sr-only" id="network-set-reason">
+								{setProfileReason}
+							</span>
+						) : !currentProfile?.active ? (
+							<span className="sr-only" id="network-clear-reason">
+								No profile active
+							</span>
+						) : null}
 					</div>
-					<Button
-						{...(setProfileReason
-							? { 'aria-describedby': 'network-set-reason' }
-							: {})}
-						isDisabled={!canRunAction('network', 'setProfile')}
-						size="sm"
-						variant="secondary"
-						onPress={() =>
-							void runAction(
-								'network',
-								'setProfile',
-								{ profileId },
-								`${NETWORK_PROFILES.find((profile) => profile.id === profileId)?.name ?? profileId} fetch profile applied.`
-							)
-						}
-					>
-						<Wifi className="h-3.5 w-3.5" /> Set
-					</Button>
-					<Button
-						{...(currentProfile?.active
-							? {}
-							: { 'aria-describedby': 'network-clear-reason' })}
-						isDisabled={
-							!canRunAction('network', 'clearProfile') ||
-							!currentProfile?.active
-						}
-						size="sm"
-						variant="ghost"
-						onPress={() =>
-							void runAction(
-								'network',
-								'clearProfile',
-								{},
-								'Instrumented fetch profile cleared.'
-							)
-						}
-					>
-						<WifiOff className="h-3.5 w-3.5" /> Clear
-					</Button>
-					{setProfileReason ? (
-						<span className="sr-only" id="network-set-reason">
-							{setProfileReason}
-						</span>
-					) : !currentProfile?.active ? (
-						<span className="sr-only" id="network-clear-reason">
-							No profile active
-						</span>
-					) : null}
-				</div>
+				) : null}
 			</Toolbar>
 			<PanelNotice
 				title={
 					setProfileReason
-						? 'Fetch profiles are not available for this app'
+						? 'Fetch profiles unavailable'
 						: currentProfile?.active
 							? `${currentProfile.name} is active · instrumented requests only`
 							: 'Network simulation is off'
@@ -624,13 +648,13 @@ export function NetworkPanel() {
 				{setProfileReason ? `${setProfileReason} ` : null}
 				{currentProfile?.active
 					? `${currentProfile.name} is active for instrumented fetch only. `
-					: 'No network profile is currently active. '}
+					: ''}
 				Profiles do not change Simulator-wide networking, native SDK traffic,
 				WebSockets, or requests from other apps.
 			</PanelNotice>
 
 			<div className="split-panel">
-				<div className="min-w-0 overflow-hidden">
+				<div className="min-w-0 overflow-hidden" ref={list}>
 					{filtered.length === 0 ? (
 						<EmptyPanel
 							icon={<Radio className="h-5 w-5" />}
@@ -641,7 +665,7 @@ export function NetworkPanel() {
 						<DataGrid
 							aria-label="Captured network requests"
 							className="desktop-grid"
-							columns={columns}
+							columns={visibleColumns}
 							data={filtered}
 							getRowId={(entry) => entry.id}
 							headingHeight={36}

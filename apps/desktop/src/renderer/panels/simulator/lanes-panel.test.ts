@@ -71,21 +71,24 @@ describe('defaultLaneWorktree', () => {
 });
 
 describe('laneDeviceOptions', () => {
-	it('lists booted devices first and disables devices another lane owns', () => {
+	it('offers an idle device before a running viewer or another lane’s device', () => {
 		const options = laneDeviceOptions(
 			[
 				device(A, 'Zed', 'shutdown'),
 				device(B, 'Alpha', 'booted'),
-				device(C, 'Gone', 'shutdown', false),
+				device(C, 'Ready', 'shutdown'),
+				device('missing', 'Gone', 'shutdown', false),
 			],
 			[lane(A.toLowerCase(), 'feature')]
 		);
 		expect(options.map((option) => option.device.name)).toEqual([
+			'Ready',
 			'Alpha',
 			'Zed',
 		]);
 		expect(options[0]?.disabledReason).toBeUndefined();
-		expect(options[1]?.disabledReason).toBe('lane feature');
+		expect(options[1]?.disabledReason).toBeUndefined();
+		expect(options[2]?.disabledReason).toBe('lane feature');
 	});
 });
 

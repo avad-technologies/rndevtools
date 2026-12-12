@@ -1,12 +1,20 @@
-import { readFile, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { laneSchemeSchema, METRO_ENV_NAME } from '../shared/lane-protocol';
+import { androidPackageSchema } from '../shared/android-protocol';
+import {
+	laneBundleIdentifierSchema,
+	laneSchemeSchema,
+	METRO_ENV_NAME,
+} from '../shared/lane-protocol';
 import {
 	runSimulatorCommand,
 	SimulatorCommandError,
 } from './simulator-command-runner';
-import { readBoundedText } from './supabase/bounded-read';
+import {
+	type BoundedTextResult,
+	readBoundedText,
+} from './supabase/bounded-read';
 
 const GIT_PATH = '/usr/bin/git';
 const GIT_TIMEOUT_MS = 10_000;
@@ -28,24 +36,51 @@ export type WorktreeExpoIdentity = {
 	bundleIdentifier?: string;
 };
 
-const worktreeConfigSchema = z.strictObject({
+export const worktreeConfigSchema = z.strictObject({
 	lane: z.strictObject({
 		envNames: z
 			.array(z.string().regex(METRO_ENV_NAME))
 			.min(1)
 			.max(32)
+			// A name listed twice is one name in every check and message after
+			// this schema, whose limit of 32 counts the entries as listed.
+			.transform((names) => [...new Set(names)])
+			.optional(),
+		android: z
+			.strictObject({ scheme: laneSchemeSchema, package: androidPackageSchema })
 			.optional(),
 		ios: z
 			.strictObject({
 				scheme: laneSchemeSchema,
-				bundleIdentifier: z
-					.string()
-					.max(256)
-					.regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/),
+				bundleIdentifier: laneBundleIdentifierSchema,
 			})
 			.optional(),
 	}),
 });
+
+/**
+ * Why a lane cannot use one of the app's files, for every way
+ * readBoundedText refuses it but a missing file. Names the file, its limit
+ * and an errno code at most, never its content. `purpose` ends the sentence.
+ */
+export function laneFileProblem(
+	file: string,
+	result: Exclude<BoundedTextResult, { status: 'ok' | 'missing' }>,
+	limit: string,
+	purpose = ''
+): string {
+	const subject = `The app worktree's ${file}`;
+	switch (result.status) {
+		case 'too-large':
+			return `${subject} is larger than ${limit}. RN Devtools reads at most ${limit} there${purpose}.`;
+		case 'not-a-file':
+			return `${subject} is not a regular file. RN Devtools reads only a regular file there${purpose}.`;
+		case 'error':
+			return result.code === 'ELOOP'
+				? `${subject} is a symlink. RN Devtools reads only a regular file there${purpose}.`
+				: `${subject} could not be read${result.code ? ` (${result.code})` : ''}.`;
+	}
+}
 
 /** Optional lane settings next to the Expo config, outside the app manifest. */
 export async function readWorktreeLaneConfig(
@@ -58,13 +93,24 @@ export async function readWorktreeLaneConfig(
 	);
 	if (file.status === 'missing') return {};
 	if (file.status !== 'ok') {
-		throw new Error(
-			`Read ${LANE_CONFIG_FILE} as a regular file of at most 16 KiB.`
-		);
+		throw new Error(laneFileProblem(LANE_CONFIG_FILE, file, '16 KiB'));
 	}
 	try {
-		return worktreeConfigSchema.parse(JSON.parse(file.text)).lane;
-	} catch {
+		// An editor may save the file with a byte order mark; JSON has none.
+		return worktreeConfigSchema.parse(
+			JSON.parse(file.text.replace(/^\uFEFF/, ''))
+		).lane;
+	} catch (error) {
+		if (
+			error instanceof z.ZodError &&
+			error.issues.some(
+				({ path }) => path[0] === 'lane' && path[1] === 'android'
+			)
+		) {
+			throw new Error(
+				`Invalid ${LANE_CONFIG_FILE}. Check the lane.android scheme and package.`
+			);
+		}
 		throw new Error(
 			`Invalid ${LANE_CONFIG_FILE}. Check lane.envNames and the lane.ios scheme and bundle identifier.`
 		);
@@ -227,27 +273,63 @@ export async function readExpoIdentity(
 ): Promise<WorktreeExpoIdentity> {
 	const { ios } = await readWorktreeLaneConfig(worktreePath);
 	if (ios) return ios;
-	for (const file of ['app.json', 'app.config.json']) {
+	return readStaticIdentity(worktreePath, 'ios');
+}
+
+export async function readAndroidIdentity(
+	worktreePath: string
+): Promise<{ scheme?: string; packageName?: string }> {
+	const { android } = await readWorktreeLaneConfig(worktreePath);
+	if (android) return { scheme: android.scheme, packageName: android.package };
+	const { scheme, bundleIdentifier } = await readStaticIdentity(
+		worktreePath,
+		'android'
+	);
+	const pkg = androidPackageSchema.safeParse(bundleIdentifier);
+	return {
+		...(scheme ? { scheme } : {}),
+		...(pkg.success ? { packageName: pkg.data } : {}),
+	};
+}
+
+async function readStaticIdentity(
+	worktreePath: string,
+	platform: 'ios' | 'android'
+): Promise<WorktreeExpoIdentity> {
+	// Expo prefers app.config.json when both exist. A wrapped Expo config
+	// can omit its slug and still declare a valid development identity.
+	for (const file of ['app.config.json', 'app.json']) {
+		const raw = await readBoundedText(
+			path.join(worktreePath, file),
+			MAX_CONFIG_BYTES,
+			{ noFollow: true }
+		);
+		if (raw.status !== 'ok') continue;
 		try {
-			const raw = await readFile(path.join(worktreePath, file), {
-				encoding: 'utf8',
-			});
-			if (raw.length > MAX_CONFIG_BYTES) continue;
-			const parsed: unknown = JSON.parse(raw);
+			const parsed: unknown = JSON.parse(raw.text.replace(/^\uFEFF/, ''));
 			const expo =
-				stringAt(parsed, ['expo', 'slug']) !== undefined
-					? (parsed as { expo: unknown }).expo
+				parsed && typeof parsed === 'object' && 'expo' in parsed
+					? parsed.expo
 					: parsed;
-			const declared = (expo as { scheme?: unknown } | undefined)?.scheme;
+			const config = expo as
+				| {
+						scheme?: unknown;
+						ios?: { scheme?: unknown };
+						android?: { scheme?: unknown };
+				  }
+				| undefined;
 			const slug = stringAt(expo, ['slug']);
 			const resolvedScheme = [
-				...(Array.isArray(declared) ? declared : [declared]),
+				...[config?.scheme, config?.[platform]?.scheme].flat(),
 				slug === undefined ? undefined : devClientDefaultScheme(slug),
 			].find(
 				(candidate): candidate is string =>
 					laneSchemeSchema.safeParse(candidate).success
 			);
-			const bundleIdentifier = stringAt(expo, ['ios', 'bundleIdentifier']);
+			const bundleIdentifier = stringAt(expo, [
+				platform,
+				platform === 'ios' ? 'bundleIdentifier' : 'package',
+			]);
 			return {
 				...(resolvedScheme ? { scheme: resolvedScheme } : {}),
 				...(bundleIdentifier ? { bundleIdentifier } : {}),

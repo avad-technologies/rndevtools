@@ -33,7 +33,10 @@ function createDeviceInfo(): DesktopDeviceInfoSnapshot {
 		model: Device.modelName ?? undefined,
 		osVersion: Device.osVersion ?? undefined,
 		appVersion: Constants.expoConfig?.version ?? '0.0.0',
-		bundleIdentifier: Constants.expoConfig?.ios?.bundleIdentifier ?? undefined,
+		bundleIdentifier:
+			Platform.OS === 'android'
+				? (Constants.expoConfig?.android?.package ?? undefined)
+				: (Constants.expoConfig?.ios?.bundleIdentifier ?? undefined),
 		// Reporting the Simulator UDID lets the desktop link this session to the
 		// Simulator row and the lane that launched it, and lets an agent address
 		// both with one `--udid`. It is derived from the app's own container

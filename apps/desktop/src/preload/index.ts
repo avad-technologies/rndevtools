@@ -7,6 +7,13 @@ import {
 	agentStateSchema,
 } from '../shared/agent-protocol';
 import {
+	type AndroidBridge,
+	androidApkTargetSchema,
+	androidOperationSchema,
+	androidResultSchema,
+	androidStateSchema,
+} from '../shared/android-protocol';
+import {
 	type AppearanceBridge,
 	type AppearancePreference,
 	appearancePreferenceSchema,
@@ -149,6 +156,11 @@ import {
 	supabaseOperationSchema,
 	supabaseStateSchema,
 } from '../shared/supabase-protocol';
+import {
+	type UpdateBridge,
+	type UpdateState,
+	updateStateSchema,
+} from '../shared/update-protocol';
 
 type StateParseResult<T> =
 	| { success: true; data: T }
@@ -220,10 +232,12 @@ function subscribeToState<T>(
 const bridge: DesktopBridge &
 	FailureBridge &
 	AppearanceBridge &
+	UpdateBridge &
 	SimulatorBridge &
 	SlimmingBridge &
 	RecipeBridge &
 	BuildInsightsBridge &
+	AndroidBridge &
 	LaneBridge &
 	AgentBridge &
 	SimulatorInputBridge &
@@ -478,6 +492,28 @@ const bridge: DesktopBridge &
 			)
 		) as BuildInsightsOperationReceipt;
 	},
+	getAndroidState: async () =>
+		androidStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.androidState)
+		),
+	runAndroidOperation: async (operation) =>
+		androidResultSchema.parse(
+			await ipcRenderer.invoke(
+				IPC_CHANNELS.androidOperation,
+				androidOperationSchema.parse(operation)
+			)
+		),
+	selectAndroidProject: async () =>
+		androidStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.androidSelectProject)
+		),
+	selectAndroidApk: async (serial, transportId) =>
+		androidResultSchema.parse(
+			await ipcRenderer.invoke(
+				IPC_CHANNELS.androidSelectApk,
+				androidApkTargetSchema.parse({ serial, transportId })
+			)
+		),
 	getLaneState: async () =>
 		laneStateSchema.parse(
 			await ipcRenderer.invoke(IPC_CHANNELS.getLaneState)
@@ -564,6 +600,21 @@ const bridge: DesktopBridge &
 			'Stream status',
 			(value) => simulatorStreamStatusSchema.safeParse(value),
 			listener
+		),
+	getUpdateState: async () =>
+		updateStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.getUpdateState)
+		),
+	subscribeUpdateState: (listener: (state: UpdateState) => void) =>
+		subscribeToState(
+			IPC_CHANNELS.updateStateChanged,
+			'Update state',
+			(value) => updateStateSchema.safeParse(value),
+			listener
+		),
+	installUpdate: async () =>
+		updateStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.installUpdate)
 		),
 	getSupabaseState: async () =>
 		supabaseStateSchema.parse(

@@ -181,6 +181,18 @@ async function verifyApp(appPath, settings, team) {
 		appPath,
 	]);
 	const nativeDirectory = join(appPath, 'Contents', 'Resources', 'native');
+	for (const script of ['setup-macos.sh', 'setup-macos-state.js']) {
+		const bundled = readFileSync(
+			join(appPath, 'Contents', 'Resources', 'updater', script)
+		);
+		if (
+			!bundled.equals(
+				readFileSync(join(desktopDirectory, '../../scripts', script))
+			)
+		) {
+			throw new Error(`The packaged updater is out of date: ${script}`);
+		}
+	}
 	const nativeManifest = verifyNative(nativeDirectory);
 	for (const helper of Object.values(nativeManifest.helpers)) {
 		assertNoBuildHome(readFileSync(join(nativeDirectory, helper.file)));
@@ -338,6 +350,7 @@ export async function main(args = process.argv.slice(2)) {
 		),
 		publish: 'never',
 		config: {
+			electronVersion: require('./builder-config.cjs').electronVersion,
 			forceCodeSigning: true,
 			artifactName: settings.artifactName,
 			directories: { output },

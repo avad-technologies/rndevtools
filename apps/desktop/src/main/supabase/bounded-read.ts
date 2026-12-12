@@ -14,12 +14,13 @@ export const STATIC_READ_LIMIT_BYTES = 256 * 1024;
 
 type PathKind = 'file' | 'directory' | 'other' | 'missing' | 'error';
 
-type BoundedTextResult =
+export type BoundedTextResult =
 	| { status: 'ok'; text: string }
 	| { status: 'missing' }
 	| { status: 'not-a-file' }
 	| { status: 'too-large' }
-	| { status: 'error' };
+	/** `code`: the open's errno code, such as ELOOP for a refused symlink. */
+	| { status: 'error'; code?: string };
 
 /** The filesystem calls static detection needs, so tests can substitute them. */
 export type StaticFileSystem = {
@@ -53,7 +54,8 @@ async function canonical(target: string): Promise<string | undefined> {
 
 /**
  * Reads a regular file of at most `maxBytes` as UTF-8, BOM included. With
- * `noFollow`, a final symlink is refused (an `error`, as the open fails).
+ * `noFollow`, a final symlink is refused (an `error` with code ELOOP, as the
+ * open fails).
  */
 export async function readBoundedText(
 	target: string,
@@ -71,7 +73,11 @@ export async function readBoundedText(
 				(options.noFollow ? (constants.O_NOFOLLOW ?? 0) : 0)
 		);
 	} catch (error) {
-		return isMissing(error) ? { status: 'missing' } : { status: 'error' };
+		if (isMissing(error)) return { status: 'missing' };
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		return typeof code === 'string' && /^E[A-Z0-9]{1,15}$/.test(code)
+			? { status: 'error', code }
+			: { status: 'error' };
 	}
 	try {
 		const info = await handle.stat();

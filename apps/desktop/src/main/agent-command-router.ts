@@ -71,16 +71,19 @@ import {
 	supabaseDoctorInfoSchema,
 } from '../shared/supabase-protocol';
 import { AgentCliError, type AgentCliHandler } from './agent-cli-service';
+import type { AndroidService } from './android-service';
 import { type JobService, TERMINAL_JOB_STATUSES, waitForJob } from './job-wait';
 import {
 	type LaneLaunchAsk,
 	laneRetryRecovery,
+	laneUpCommand,
 	laneVerb,
 	shellWord,
 } from './lane-agent-text';
+import { worktreeConfigSchema } from './lane-worktree';
 import { NativeHostResponseError } from './native-host-client';
 import type { NativePlanResult } from './native-plan';
-import { sanitizeDialogText } from './security';
+import { safeErrorText, sanitizeDialogText } from './security';
 import type { SimulatorActionContext } from './simulator-service';
 import { sanitizeSupabaseText } from './supabase/cli-redact';
 import type {
@@ -179,7 +182,8 @@ type SimulatorPort = {
 /** Delivers native HID input to a Simulator; see `native-host-client.ts`. */
 type SimulatorInputPort = (
 	input: SimulatorInput,
-	signal?: AbortSignal
+	signal: AbortSignal,
+	assertAccess: () => void
 ) => Promise<SimulatorInputResult>;
 
 /** Fingerprints a worktree; see `native-plan.ts`. Absent in tests that skip it. */
@@ -213,6 +217,7 @@ type AgentPort = {
 	getState: () => AgentState;
 	refresh: () => Promise<AgentState>;
 	runOperation: (operation: AgentOperation) => Promise<AgentState>;
+	noteSessionActivity?: (agent: SessionIdentity) => void;
 	touch: (
 		agent: { kind: AgentKind; sessionId: string },
 		simulatorUdid: string
@@ -257,6 +262,7 @@ export type AgentSupabasePort = Pick<
 >;
 
 export type AgentCommandRouterDependencies = {
+	android?: Pick<AndroidService, 'runAgent' | 'release'>;
 	agentSetup?: () => Promise<AgentSetupReport>;
 	broker: BrokerPort;
 	simulator: SimulatorPort;
@@ -530,12 +536,13 @@ async function awaitBuildLane(
  * against port 8081: Expo CLI refuses --port with --no-bundler. A lane
  * launch with restart then reopens the app with the lane's own Metro. A
  * restart terminates the app by the bundle identifier the worktree's
- * app.json declared when the lane started, and the lane service refuses one
- * for a lane without it, so such a lane gets the launch alone, once the app
- * is quit: a shutdown and boot of the lane's Simulator, which its session
- * may run and which keeps the lane, its Metro and the Simulator's data, or
- * the user. A lane reads its scheme from app.json only when it starts too,
- * and one with none opens its dev client only through a launch with a full
+ * .rndevtools.json lane.ios or app.json declared when the lane started, and
+ * the lane service refuses one for a lane without it, so such a lane gets
+ * the launch alone, once the app is quit: a shutdown and boot of the lane's
+ * Simulator, which its session may run and which keeps the lane, its Metro
+ * and the Simulator's data, or the user. A lane reads its scheme from the
+ * same files only when it starts too, and one with none opens its dev
+ * client only through a launch with a full
  * URL, built from `planScheme` (the scheme the plan read from the
  * worktree's evaluated Expo config) when that is a URL scheme.
  */
@@ -556,10 +563,10 @@ function afterNativeBuild(
 			: ` --environment ${lane.environment}`;
 	const step = lane.bundleIdentifier
 		? `then \`${launch} --restart\`: ${opened}, and the restart reopens it with lane ${lane.id}'s Metro on port ${lane.port}`
-		: `then \`${launch}\`: ${opened}. Lane ${lane.id} cannot restart the app, as the worktree's app.json declared no ios.bundleIdentifier when the lane started, so quit the app before that launch with \`rndevtools simulator --operation shutdown --udid ${lane.simulatorUdid}\`, then \`rndevtools simulator --operation boot --udid ${lane.simulatorUdid}\`, which keep the lane, its Metro and the Simulator's data; the launch then opens it with lane ${lane.id}'s Metro on port ${lane.port}. Or declare ios.bundleIdentifier in app.json and replace the lane with \`rndevtools lane --operation down --lane-id ${lane.id}\` and \`rndevtools lane --operation up --worktree ${shellWord(laneAppDirectory(lane))}${environment}\`, whose first launch restarts the app, or ask the user to quit the app before that launch`;
+		: `then \`${launch}\`: ${opened}. Lane ${lane.id} cannot restart the app, as neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started, so quit the app before that launch with \`rndevtools simulator --operation shutdown --udid ${lane.simulatorUdid}\`, then \`rndevtools simulator --operation boot --udid ${lane.simulatorUdid}\`, which keep the lane, its Metro and the Simulator's data; the launch then opens it with lane ${lane.id}'s Metro on port ${lane.port}. Or set lane.ios in .rndevtools.json, or ios.bundleIdentifier in app.json, and replace the lane with \`rndevtools lane --operation down --lane-id ${lane.id}\` and \`rndevtools lane --operation up --worktree ${shellWord(laneAppDirectory(lane))}${environment}\`, whose first launch restarts the app, or ask the user to quit the app before that launch`;
 	return lane.scheme
 		? step
-		: `${step}. Lane ${lane.id} has no URL scheme, as the worktree's app.json gave none when the lane started, so that launch names its dev client's full URL${known.success ? '' : ', with <scheme> the URL scheme the app registers'}`;
+		: `${step}. Lane ${lane.id} has no URL scheme, as neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so that launch names its dev client's full URL${known.success ? '' : ', with <scheme> the URL scheme the app registers'}`;
 }
 
 async function runSimulatorAction(
@@ -683,6 +690,8 @@ function releaseMatcher(agent: SessionIdentity, sessionCwd?: string) {
 			return holder.kind === agent.kind && holder.sessionId === agent.sessionId;
 		}
 		if (holder.kind !== agent.kind || cwd === undefined || !lane) return false;
+		if (isSyntheticHolder(agent) && agent.sessionId !== holder.sessionId)
+			return false;
 		const app = laneAppDirectory(lane);
 		return (
 			isPathInside(cwd, lane.worktreePath) &&
@@ -837,7 +846,8 @@ async function releaseEverything(
 	lanes: LanePort | undefined,
 	supabase: AgentSupabasePort | undefined,
 	context: Parameters<AgentCliHandler>[1],
-	sessionCwd: string | undefined
+	sessionCwd: string | undefined,
+	android: AgentCommandRouterDependencies['android']
 ): Promise<AgentReleaseAllResult> {
 	const agent = context.agent;
 	if (!agent) {
@@ -853,6 +863,10 @@ async function releaseEverything(
 	// A shared MCP identity names no one session, so without the directory it
 	// worked in nothing of it is released, stack holds included.
 	const unscoped = isSyntheticHolder(agent) && sessionCwd === undefined;
+	const androidStops =
+		android && !isSyntheticHolder(agent)
+			? settleBy(android.release(agent), deadline)
+			: undefined;
 	const stacks =
 		supabase && !unscoped
 			? settleBy(
@@ -903,6 +917,19 @@ async function releaseEverything(
 	const stackOutcome = stacks
 		? stackReleaseOutcome(await stacks)
 		: { releasedStacks: [], pendingStops: [], errors: [] };
+	const androidOutcome = await androidStops;
+	if (androidStops && !androidOutcome)
+		errors.push(
+			'Android lane cleanup is still pending. Check android --operation ls.'
+		);
+	if (androidOutcome && 'error' in androidOutcome)
+		errors.push(safeErrorText(androidOutcome.error));
+	if (androidOutcome && 'value' in androidOutcome) {
+		errors.push(...androidOutcome.value.errors);
+		outcome.stopped.push(
+			...androidOutcome.value.stopped.map((serial) => `android:${serial}`)
+		);
+	}
 	return {
 		you: agent,
 		stoppedLanes: outcome.stopped,
@@ -1213,13 +1240,22 @@ function laneForTarget(
 	state: LaneState,
 	target: { laneId?: string | undefined; worktreePath?: string | undefined }
 ) {
-	const lane = target.laneId
-		? state.lanes.find((candidate) => candidate.id === target.laneId)
-		: state.lanes.find(
-				(candidate) =>
-					laneAppDirectory(candidate) === target.worktreePath ||
-					candidate.worktreePath === target.worktreePath
-			);
+	const directory = target.worktreePath && posix.resolve(target.worktreePath);
+	const matches = state.lanes.filter((candidate) =>
+		target.laneId
+			? candidate.id === target.laneId
+			: laneAppDirectory(candidate) === directory ||
+				candidate.worktreePath === directory
+	);
+	if (matches.length > 1) {
+		throw new AgentCliError({
+			code: 'ambiguous_target',
+			message: 'This checkout has multiple app lanes.',
+			recovery:
+				'Run `rndevtools lane --operation ls` and retry with the exact --lane-id.',
+		});
+	}
+	const lane = matches[0];
 	if (!lane) {
 		throw new AgentCliError({
 			code: 'lane_not_found',
@@ -1231,6 +1267,49 @@ function laneForTarget(
 		});
 	}
 	return lane;
+}
+
+/** A viewer needs the actual device, not a second launch or a new lease. */
+function laneStatus(
+	lane: Lane,
+	inventory: SimulatorState,
+	desktop: DesktopState
+) {
+	const udid = lane.simulatorUdid.toUpperCase();
+	const device = inventory.devices.find(
+		(item) => item.udid.toUpperCase() === udid
+	);
+	// An accepted URL and a healthy packager say nothing about the app's
+	// connection. Never infer it from a device name, a simulated session,
+	// another app on this phone, or just the last session to connect.
+	const matches = desktop.devices.filter(
+		(session) =>
+			device?.state === 'booted' &&
+			session.status === 'online' &&
+			session.info.simulatorUdid?.toUpperCase() === udid &&
+			lane.bundleIdentifier !== undefined &&
+			session.info.bundleIdentifier === lane.bundleIdentifier
+	);
+	const [match] = matches;
+	return {
+		laneId: lane.id,
+		appDirectory: laneAppDirectory(lane),
+		simulatorUdid: udid,
+		simulatorState: device?.state ?? 'unknown',
+		metro: lane.metro,
+		port: lane.port,
+		...(lane.bundleIdentifier
+			? { bundleIdentifier: lane.bundleIdentifier }
+			: {}),
+		...(lane.lastLaunchedAt ? { lastLaunchedAt: lane.lastLaunchedAt } : {}),
+		...(match && matches.length === 1
+			? { appConnection: 'connected', deviceId: match.info.id }
+			: { appConnection: matches.length > 1 ? 'ambiguous' : 'unconfirmed' }),
+		next:
+			device?.state !== 'booted'
+				? 'Check the device in RN Devtools. Only its owner should boot it.'
+				: 'Select this exact simulatorUdid in the embedded viewer. Keep Metro and lifecycle in RN Devtools. Use doctor to inspect app sessions or capture to verify the screen.',
+	};
 }
 
 /**
@@ -1622,12 +1701,86 @@ function supabaseDoctor(
 	}
 }
 
+/** What a lane up was given besides its app directory, launch and backend. */
+type LaneUpFlags = {
+	environment?: string | undefined;
+	udid?: string | undefined;
+	preferredPort?: number | undefined;
+	slimProfileId?: string | undefined;
+};
+
+/** `flags` as the CLI takes them, each with the space before it. */
+function laneUpFlags(flags: LaneUpFlags): string {
+	return [
+		flags.environment === undefined
+			? ''
+			: ` --environment ${shellWord(flags.environment)}`,
+		flags.udid === undefined ? '' : ` --udid ${shellWord(flags.udid)}`,
+		flags.preferredPort === undefined
+			? ''
+			: ` --preferred-port ${flags.preferredPort}`,
+		flags.slimProfileId === undefined
+			? ''
+			: ` --slim ${shellWord(flags.slimProfileId)}`,
+	].join('');
+}
+
+/**
+ * The refused lane up, to run again with `backend`: with `required` once
+ * the user has fixed what kept it from its required backend, or with
+ * `auto` to start the lane without it. It asks what the refused one
+ * asked of its launch. For a stored lane it is the lane's own lane up,
+ * which resumes the lane on its Simulator. A first lane up stored no
+ * lane, so its retry is given again the `flags` it was given: its
+ * environment, Simulator, port and profile.
+ */
+function laneUpRetry(
+	lane: Lane | undefined,
+	asked: LaneLaunchAsk,
+	flags: LaneUpFlags,
+	backend: 'required' | 'auto'
+): string {
+	const up = lane
+		? laneUpCommand(lane)
+		: `rndevtools lane --operation up --worktree <app directory>${laneUpFlags(flags)}`;
+	const launch =
+		laneVerb(asked) === 'start'
+			? ' --launch=false'
+			: asked.restart
+				? ' --restart'
+				: '';
+	return `${up} --backend ${backend}${launch}`;
+}
+
+/**
+ * For a required lane whose app lists a name the local backend sets: the
+ * app's own value may point at a hosted project, so the user decides, and
+ * takes the steps, which change the app's own files.
+ */
+function laneBackendYieldRecovery(retry: string): string {
+	return `The message names what the app sets itself, in .rndevtools.json lane.envNames. Ask the user whether to start the lane with \`--backend auto\` or \`--backend off\`, which keeps what the app sets, or to use the local backend, which needs them to take the steps the message gives: once they have, run \`${retry}\`. Switch the backend only on their word, and leave the .env files to them.`;
+}
+
+/**
+ * For a required lane whose app's .env file sets a name the local backend
+ * sets that the app does not list: Expo's bundle reads the file's value
+ * over the lane's under any backend, so the user decides.
+ */
+function laneBackendShadowedRecovery(retry: string): string {
+	return `An app .env file sets a name the local backend sets, and Expo reads the file's value over the lane's whatever the lane's backend. Ask the user whether to take the names the message gives out of the app's .env files themselves, after which run \`${retry}\`, or to start the lane with \`--backend off\`, which keeps the app's own values. Switch the backend only on their word, and leave the .env files to them.`;
+}
+
 /**
  * What lane up says about the worktree's local Supabase: the job to follow
  * while it is still starting, and why a lane that required it failed.
- * `asked` is how the lane up asked for its launch (see laneReceiptResult).
+ * `asked` is how the lane up asked for its launch (see laneReceiptResult),
+ * and `flags` what else it was given.
  */
-function laneUpResult(receipt: LaneOperationReceipt, asked: LaneLaunchAsk) {
+function laneUpResult(
+	receipt: LaneOperationReceipt,
+	asked: LaneLaunchAsk,
+	flags: LaneUpFlags
+) {
 	const backend = receipt.backend;
 	if (
 		!receipt.completed &&
@@ -1645,8 +1798,19 @@ function laneUpResult(receipt: LaneOperationReceipt, asked: LaneLaunchAsk) {
 				? `Lane ${receipt.lane.id} did not ${laneVerb(asked)}: ${failure}`
 				: failure,
 			retryable: true,
+			// What the app's own files set is the user's call: a name it lists
+			// that the backend sets (the yield), or one an .env file sets over
+			// the lane's value (`shadowed`, whose stack did start).
 			recovery:
-				'Call supabase --operation up for this worktree to see why its stack cannot start, or run `rndevtools lane --operation up --worktree <app directory> --backend auto` to start the lane without it.',
+				backend.status === 'skipped' && backend.reason === 'dotenv-shadowed'
+					? laneBackendYieldRecovery(
+							laneUpRetry(receipt.lane, asked, flags, 'required')
+						)
+					: backend.status === 'shadowed'
+						? laneBackendShadowedRecovery(
+								laneUpRetry(receipt.lane, asked, flags, 'required')
+							)
+						: `Call supabase --operation up for this worktree to see why its stack cannot start, or run \`${laneUpRetry(receipt.lane, asked, flags, 'auto')}\` to start the lane without it.`,
 		});
 	}
 	const result = laneReceiptResult(receipt, asked);
@@ -1668,6 +1832,11 @@ export function createAgentCommandRouter(
 ): AgentCliHandler {
 	const route = createRoutes(dependencies);
 	return async (command, context) => {
+		// Even a read proves the caller is here. Record it before a command
+		// such as agents refreshes discovery and expires abandoned claims.
+		if (context.agent && command.kind !== 'release') {
+			dependencies.agents?.noteSessionActivity?.(context.agent);
+		}
 		const result = await route(command, context);
 		if (context.agent && dependencies.agents) {
 			for (const udid of touchedSimulators(
@@ -1683,6 +1852,7 @@ export function createAgentCommandRouter(
 }
 
 function createRoutes({
+	android,
 	agentSetup,
 	broker,
 	simulator,
@@ -1697,6 +1867,17 @@ function createRoutes({
 	const recordings = recordingStarters(simulator);
 	return async (command, context) => {
 		switch (command.kind) {
+			case 'android':
+				if (!android) unavailable('Android emulator controls are unavailable.');
+				try {
+					return await android.runAgent(command, context.agent, context.signal);
+				} catch (error) {
+					throw new AgentCliError({
+						code: 'action_failed',
+						message: safeErrorText(error),
+						retryable: false,
+					});
+				}
 			case 'supabase': {
 				if (!supabase) supabaseUnavailable();
 				const mapped = supabaseAgentOperationFromCommand(command);
@@ -1745,11 +1926,14 @@ function createRoutes({
 						recovery: `Boot it with \`rndevtools simulator --operation boot --udid ${target.udid}\` when this session holds it (its lane's or its claim's), or start a lane on it with \`rndevtools lane --operation up --worktree <app directory> --udid ${target.udid}\`, then retry.`,
 					});
 				}
-				assertDeviceAccess(agents, target.udid, context.agent);
+				const assertAccess = () =>
+					assertDeviceAccess(agents, target.udid, context.agent);
+				assertAccess();
 				try {
 					return await simulatorInput(
 						{ ...command.input, udid: target.udid },
-						context.signal
+						context.signal,
+						assertAccess
 					);
 				} catch (error) {
 					if (error instanceof AgentCliError) throw error;
@@ -1820,40 +2004,43 @@ function createRoutes({
 						lanes,
 						supabase,
 						context,
-						command.sessionCwd
+						command.sessionCwd,
+						android
 					);
 				}
-				const target = simulatorByUdid(
-					await simulator.refresh(),
-					command.udid ?? required('release requires udid or all.')
-				);
+				// Release only touches this session's stored claim. An external
+				// viewer may already have removed the device from CoreSimulator.
+				const requested =
+					command.udid ?? required('release requires udid or all.');
+				const udid =
+					command.kind === 'claim'
+						? simulatorByUdid(await simulator.refresh(), requested).udid
+						: requested.toUpperCase();
 				// A claim is a hold, so a device someone else holds is refused.
 				// Nothing is awaited between this check and the claim, so two
 				// sessions racing for a free device cannot both get it.
 				if (command.kind === 'claim') {
-					assertDeviceAccess(agents, target.udid, context.agent);
+					assertDeviceAccess(agents, udid, context.agent);
 				}
 				const state = await agents.runOperation(
 					command.kind === 'claim'
 						? {
 								kind: 'agent.claim',
-								simulatorUdid: target.udid,
+								simulatorUdid: udid,
 								agent: context.agent,
 								...(command.note ? { note: command.note } : {}),
 							}
 						: {
 								kind: 'agent.release',
-								simulatorUdid: target.udid,
+								simulatorUdid: udid,
 								agent: context.agent,
 							}
 				);
 				return {
-					udid: target.udid,
+					udid,
 					you: context.agent,
-					agents: state.byDevice[target.udid] ?? [],
-					claims: state.claims.filter(
-						(claim) => claim.simulatorUdid === target.udid
-					),
+					agents: state.byDevice[udid] ?? [],
+					claims: state.claims.filter((claim) => claim.simulatorUdid === udid),
 				};
 			}
 			case 'native': {
@@ -1953,23 +2140,71 @@ function createRoutes({
 							: 'Call lane with operation up, this worktree, and launch=false to reserve its Simulator and Metro port, then call native with operation plan again.',
 					};
 				};
+				const active = lanes
+					?.getState()
+					.lanes.find(
+						(lane) =>
+							laneAppDirectory(lane) === plan.projectRoot &&
+							(!target || lane.simulatorUdid === target.udid)
+					);
+				const wrongTarget =
+					plan.laneIdentityMismatch ||
+					(active?.bundleIdentifier &&
+						plan.bundleIdentifier &&
+						active.bundleIdentifier !== plan.bundleIdentifier);
+				const problem = wrongTarget
+					? {
+							code: 'lane_identity_mismatch',
+							message:
+								'The lane targets a different iOS bundle than the one reported by Expo.',
+							recovery:
+								'Check the development variant in this app’s ignored .env.local. In .rndevtools.json next to app.json, list its required settings under lane.envNames and set lane.ios to the development scheme and bundleIdentifier from the plan. Recreate only your own lane and retry the plan.',
+						}
+					: plan.cache === 'unknown'
+						? {
+								code: 'cache_unknown',
+								message:
+									'RN Devtools could not verify a local cached binary for this provider and fingerprint.',
+								recovery:
+									'Check the project’s build cache settings and artifact before deciding whether a build is needed.',
+							}
+						: undefined;
 				if (command.operation === 'plan') {
+					// Validate the fragment with the actual config parser. Existing
+					// envNames stay local. A plan never writes to the app checkout.
+					// Dynamic-only apps may have no static identity to compare.
+					const suggested = worktreeConfigSchema.safeParse({
+						lane: {
+							ios: {
+								scheme: plan.scheme,
+								bundleIdentifier: plan.bundleIdentifier,
+							},
+						},
+					});
 					let advice: string;
-					if (plan.cache === 'hit') {
+					if (problem) {
+						advice = `${problem.message} ${problem.recovery}`;
+					} else if (plan.cache === 'hit') {
 						advice = target
 							? `install: a cached binary matches this fingerprint; run \`rndevtools native --operation install --worktree ${shellWord(command.worktreePath)} --udid ${target.udid}${configurationFlag}\` to put it on the Simulator without building.`
 							: 'cached: a binary for this fingerprint exists; pass --udid to install it.';
+					} else if (installed) {
+						advice =
+							'This bundle is installed. Reuse it for JavaScript-only changes if its native inputs match. The installed bundle identifier alone cannot verify its fingerprint.';
 					} else {
 						const step = await buildStep();
 						advice =
 							'first' in step
 								? `build: ${step.first}`
 								: plan.cache === 'miss'
-									? `build: no cached binary for this fingerprint; run \`${step.command}\` once (the build cache will store it for every other worktree), ${step.afterward}.`
+									? `build: no cached binary for this fingerprint; run \`${step.command}\` from this app directory, ${step.afterward}.`
 									: `build: this project declares no buildCacheProvider, so every worktree builds; run \`${step.command}\`, ${step.afterward}.`;
 					}
 					return {
 						...plan,
+						...(suggested.success
+							? { suggestedLaneConfig: suggested.data }
+							: {}),
 						...(target ? { simulatorUdid: target.udid } : {}),
 						...(installed !== undefined ? { installed } : {}),
 						recommendation: installedUnknown
@@ -1981,6 +2216,16 @@ function createRoutes({
 				// Installing can replace the dev client a lane runs, so only the
 				// device's holder may.
 				assertDeviceAccess(agents, target.udid, context.agent);
+				if (problem) throw new AgentCliError(problem);
+				if (plan.cache === 'no-provider') {
+					throw new AgentCliError({
+						code: 'no_cache_provider',
+						message:
+							'This project declares no buildCacheProvider for a cached install.',
+						recovery:
+							'Call native with operation plan and the same device to check for an installed client before considering a build.',
+					});
+				}
 				// app.list proves a bundle exists, not its native fingerprint.
 				// An explicit install must refresh an older binary of that bundle.
 				if (plan.cache !== 'hit' || !plan.artifactPath) {
@@ -2005,7 +2250,11 @@ function createRoutes({
 						},
 						context.signal,
 						true,
-						{ selectedPath: plan.artifactPath }
+						{
+							selectedPath: plan.artifactPath,
+							assertLifecycleOwnership: () =>
+								assertDeviceAccess(agents, target.udid, context.agent),
+						}
 					)) as SimulatorJob
 				);
 				return {
@@ -2035,6 +2284,15 @@ function createRoutes({
 					.map(compactConnectedSession);
 				return {
 					broker: brokerSummary,
+					...(lanes
+						? {
+								laneFeatures: {
+									worktreeConfig: true,
+									status: true,
+									autoSelect: 'shutdown',
+								},
+							}
+						: {}),
 					...(setupCheck ? { agentSetup: setupCheck } : {}),
 					connectedDevices: connectedSessions.length,
 					connectedSessions,
@@ -2515,12 +2773,19 @@ function createRoutes({
 					);
 				}
 				const operationId = actionId(context.requestId);
-				// The CLI fills `agent` from the session variables. Over MCP, Codex
-				// passes none, and the envelope's synthetic `mcp-*` id is all there
-				// is; without it the lane would belong to the operator and refuse
+				// The CLI fills `agent` from the session variables. When MCP has no
+				// session or thread ID it supplies a per-server `mcp-*` owner; without it the lane would belong to the operator and refuse
 				// the very session that started it.
 				const laneAgent = command.agent ?? context.agent;
 				switch (command.operation) {
+					case 'status': {
+						const inventory = await simulator.refresh();
+						return laneStatus(
+							laneForTarget(lanes.getState(), command),
+							inventory,
+							broker.getState()
+						);
+					}
 					case 'ls': {
 						const state = await lanes.refresh();
 						return {
@@ -2575,11 +2840,20 @@ function createRoutes({
 								next: `No free Simulator: ${receipt.deviceRequest.message} RN Devtools is asking the user to start this lane on an existing Simulator or a new clone. Poll \`rndevtools lane --operation ls\`; the deviceRequests entry with id ${receipt.deviceRequest.id} reports fulfilled with a laneId, or dismissed. A fulfilled request whose lane did not launch says so in its message, with the command that launches it again.`,
 							};
 						}
-						return laneUpResult(receipt, {
-							operation: 'up',
-							launch: command.launch ?? true,
-							restart: command.restart,
-						});
+						return laneUpResult(
+							receipt,
+							{
+								operation: 'up',
+								launch: command.launch ?? true,
+								restart: command.restart,
+							},
+							{
+								environment: command.environment,
+								udid: command.udid,
+								preferredPort: command.preferredPort,
+								slimProfileId: command.slimProfileId,
+							}
+						);
 					}
 					case 'launch': {
 						const lane = laneForTarget(lanes.getState(), command);

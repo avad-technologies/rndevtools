@@ -20,6 +20,7 @@ import {
 
 const CONFIG_TOML = path.join('supabase', 'config.toml');
 const CONFIG_JSON = path.join('supabase', 'config.json');
+const CONFIG_JSONC = path.join('supabase', 'config.jsonc');
 
 /**
  * `config.toml` keys that pin a public listener port at CLI 2.121.0
@@ -136,12 +137,13 @@ export type SupabaseProjectDetection =
 			/** Realpaths of the inputs. */
 			appRoot: string;
 			worktreeRoot: string;
-			/** Nearest directory at or above the app holding supabase/config.toml. */
+			/** Nearest directory containing a Supabase configuration. */
 			projectRoot: string;
 			configPath: string;
 			stackFlag: StackFlag;
-			/** `supabase/config.json` exists; CLI routing would prefer it. */
+			/** A JSON or JSONC config would override TOML in the CLI. */
 			configConflict: boolean;
+			conflictFile?: 'config.json' | 'config.jsonc';
 			/** config.toml declares storage buckets (`[storage.buckets.<name>]`). */
 			bucketsConfigured?: true;
 			projectId?: string;
@@ -203,8 +205,10 @@ function booleanAt(
 }
 
 function stackFlagFrom(assignments: readonly TomlAssignment[]): StackFlag {
-	const matches = assignments.filter((entry) =>
-		samePath(entry.path, ['experimental', 'stack'])
+	const matches = assignments.filter(
+		(entry) =>
+			samePath(entry.path, ['experimental', 'stack']) ||
+			samePath(entry.path, ['experimental', 'stack', 'enabled'])
 	);
 	const [first, second] = matches;
 	if (!first) return { optedIn: false, reason: 'missing' };
@@ -303,17 +307,32 @@ async function detect(
 	}
 
 	const directories = directoriesUpTo(appRoot, worktreeRoot);
-	const configKinds = await Promise.all(
-		directories.map((directory) => fs.kind(path.join(directory, CONFIG_TOML)))
+	// Stop at the same nearest project as the CLI. JSON and JSONC take
+	// precedence over TOML, even if a parent worktree has opted in.
+	const configs = await Promise.all(
+		directories.map(async (directory) => {
+			const [toml, json, jsonc] = await Promise.all([
+				fs.kind(path.join(directory, CONFIG_TOML)),
+				fs.kind(path.join(directory, CONFIG_JSON)),
+				fs.kind(path.join(directory, CONFIG_JSONC)),
+			]);
+			return { directory, toml, json, jsonc };
+		})
 	);
-	// Like the CLI's upward search, any non-directory entry counts as found.
-	const projectRoot =
-		directories[
-			configKinds.findIndex(
-				(kind) => kind !== 'missing' && kind !== 'directory'
-			)
-		];
-	if (!projectRoot) return { status: 'none', reason: 'no-config' };
+	const nearest = configs.find(
+		({ toml, json, jsonc }) =>
+			(toml !== 'missing' && toml !== 'directory') ||
+			json !== 'missing' ||
+			jsonc !== 'missing'
+	);
+	if (!nearest) return { status: 'none', reason: 'no-config' };
+	const projectRoot = nearest.directory;
+	const conflictFile =
+		nearest.json !== 'missing'
+			? 'config.json'
+			: nearest.jsonc !== 'missing'
+				? 'config.jsonc'
+				: undefined;
 
 	const reads = new Map<string, Promise<ReadResult>>();
 	const read = (file: string): Promise<ReadResult> => {
@@ -337,14 +356,12 @@ async function detect(
 		names.size > 0
 			? EXPO_DOTENV_FILES.map((file) => path.join(appRoot, file))
 			: [];
-	const [config, conflictKind, supabaseDotenv, appDotenv, runner] =
-		await Promise.all([
-			read(configPath),
-			fs.kind(path.join(projectRoot, CONFIG_JSON)),
-			Promise.all(supabaseDotenvFiles.map(read)),
-			Promise.all(appDotenvFiles.map(read)),
-			findRunner(fs, directories),
-		]);
+	const [config, supabaseDotenv, appDotenv, runner] = await Promise.all([
+		read(configPath),
+		Promise.all(supabaseDotenvFiles.map(read)),
+		Promise.all(appDotenvFiles.map(read)),
+		findRunner(fs, directories),
+	]);
 
 	const assignments =
 		config.status === 'ok' ? scanTomlAssignments(config.text) : undefined;
@@ -415,7 +432,8 @@ async function detect(
 		stackFlag: assignments
 			? stackFlagFrom(assignments)
 			: { optedIn: false, reason: 'unreadable-config' },
-		configConflict: conflictKind !== 'missing',
+		configConflict: conflictFile !== undefined,
+		...(conflictFile ? { conflictFile } : {}),
 		...(bucketsConfigured ? { bucketsConfigured } : {}),
 		...(projectId !== undefined ? { projectId } : {}),
 		...(studioEnabled !== undefined ? { studioEnabled } : {}),
@@ -432,7 +450,7 @@ async function detect(
  * Finds the Supabase project an app in a worktree would use: the nearest
  * `supabase/config.toml` at or above `appPath`, stopping at `worktreePath`.
  * Reports the `[experimental] stack` opt-in (a TOML boolean only), a
- * `config.json` conflict, pinned listener ports with file and line, app
+ * JSON configuration conflict, pinned listener ports with file and line, app
  * dotenv lines that would shadow mapped Metro variables, and the package
  * runner implied by the nearest lockfile. Never throws.
  */

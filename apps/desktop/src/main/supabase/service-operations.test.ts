@@ -401,6 +401,16 @@ describe('lifecycle operations', () => {
 		expect(h.engine.stackStore.record(next)?.pinned).toBe(true);
 	});
 
+	it('never stops a running stack when asked to pre-download legacy services', async () => {
+		const { h, stackId } = await started();
+		const repositoryId = h.engine.getState().repositories[0]?.id;
+		await runToEnd(h, { kind: 'prepare', repositoryId });
+		await h.settle();
+		expect(h.cli.callsOf('stack prepare')).toHaveLength(0);
+		expect(h.cli.callsOf('stack stop')).toHaveLength(0);
+		expect(h.cli.stacks.get(stackId)?.running).toBe(true);
+	});
+
 	it('prepares services once on a managed worktree, then stops the stack', async () => {
 		const { h, stackId } = await setup();
 		const repositoryId = h.engine.getState().repositories[0]?.id;
@@ -1273,9 +1283,21 @@ describe('settings', () => {
 		expect(stackOf(h, stackId)?.lanes[0]?.needsMetroRestart).toBe(true);
 		const receipt = await run(h, { kind: 'restart-metro', laneId: LANE_ID });
 		expect(receipt.completed).toBe(true);
+		expect(receipt.message).toBe("Metro restarted with the lane's database.");
 		expect(h.lanes.metroRestarts).toEqual([
 			{ laneId: LANE_ID, reason: 'operator' },
 		]);
+		// A lane whose app came to list a name the backend sets yields at the
+		// restart, since the lane service asks the backend again: its Metro
+		// restarts without the backend's values.
+		h.lanes.restartMetroImpl = async (laneId) => {
+			h.engine.yieldLane(laneId);
+		};
+		const yielded = await run(h, { kind: 'restart-metro', laneId: LANE_ID });
+		expect(yielded.completed).toBe(true);
+		expect(yielded.message).toBe(
+			"Metro restarted without the local backend's values: the app sets a name the backend maps in .rndevtools.json lane.envNames."
+		);
 	});
 });
 

@@ -2,7 +2,7 @@
 
 # RN Devtools
 
-A desktop workspace for React Native diagnostics, iOS Simulators, and parallel development across git worktrees.
+A desktop workspace for React Native diagnostics, iOS Simulators, Android emulators, and parallel development across git worktrees.
 
 **[Download the macOS preview](https://github.com/avad-technologies/rndevtools/releases/download/desktop-v0.2.1/RN-Devtools-0.2.1-arm64.dmg)** · Apple silicon · Version 0.2.1
 
@@ -12,8 +12,13 @@ Signed and notarized. No HeroUI account or license is needed to run the app. [Re
 
 ## Features
 
+The 0.3.0 desktop adds Android and in-app updates. If you have the original
+0.2.1 preview, install a new DMG manually to get the updater.
+
+- **Android emulators.** Start a local virtual device, install a development APK, and control it from the desktop, CLI or MCP. Each worktree has its own emulator and Metro port.
+- **Desktop updates.** Click **Update available** at the bottom left to verify and install a new release.
 - **Parallel Simulator lanes.** Give each worktree its own Simulator and Metro port. Reuse native builds when fingerprints match.
-- **Local Supabase per worktree.** Manage native Postgres, REST, Auth, Storage, Realtime, and Functions. Inspect services, logs, and migrations. This integration is alpha.
+- **Local Supabase per worktree.** Run Postgres, REST, Auth, Storage, Realtime, and Functions locally without Docker. Inspect services, logs, and migrations. This integration is alpha.
 - **Connected app diagnostics.** Inspect network requests, console output, storage, React Query, Zustand, navigation, performance, environment, and components.
 - **Simulator automation.** Control apps, deep links, and permissions; capture screenshots and recordings; run recipes through the desktop app, bundled CLI, or MCP.
 - **Experimental SimSlim profiles.** Reduce background Simulator services with compatibility checks, verification, checkpoints, and undo.
@@ -33,7 +38,8 @@ For first-run agent setup and a two-lane check on another Mac, follow the
 | Feature | Requires |
 | --- | --- |
 | Desktop app | Apple silicon Mac with macOS 14 or later |
-| Simulator management | Xcode and an installed iOS Simulator runtime |
+| iOS Simulator management | Xcode and an installed iOS Simulator runtime |
+| [Android emulators](apps/desktop/README.md#android-emulators) | Android SDK Platform-Tools, Android Emulator and a local virtual device. Expo launches require a compatible development APK. |
 | Worktree lanes | Git, Node.js, project dependencies, and a compatible Expo development build installed on each Simulator |
 | Local Supabase | The project's pinned Supabase CLI with the native runtime |
 | Connected diagnostics | An app using the [React Native host integration](packages/react-native/README.md) |
@@ -42,7 +48,7 @@ Local Supabase uses separate databases with shared default signing keys. Enable 
 
 ## Try the demo
 
-The [Expo example](examples/expo-demo/README.md) includes diagnostic plugins, the desktop connection, native build caching, and a local Supabase project. Use Node.js 24, pnpm 12.4.1, and Xcode:
+The [Expo example](examples/expo-demo/README.md) includes diagnostic plugins, the desktop connection, native build caching, and a local Supabase project. Use Node.js 26.15.0, pnpm 12.27.0, and Xcode:
 
 ```sh
 git clone https://github.com/avad-technologies/rndevtools.git
@@ -55,7 +61,7 @@ Open RN Devtools alongside the demo. To connect your own app, follow the [React 
 
 ## Build the desktop app from source
 
-Source builds use Node.js 24, pnpm 12.4.1, Go 1.27, and Xcode's Swift toolchain. **Desktop source builders need a [HeroUI Pro](https://heroui.pro/) license and `HEROUI_AUTH_TOKEN`.** The React Native packages and the demo do not.
+Source builds use Node.js 26.15.0, pnpm 12.27.0, Go 1.27, and Xcode's Swift toolchain. **Desktop source builders need a [HeroUI Pro](https://heroui.pro/) license and `HEROUI_AUTH_TOKEN`.** The React Native packages and the demo do not.
 
 ```sh
 pnpm install

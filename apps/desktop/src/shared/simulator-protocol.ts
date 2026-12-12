@@ -13,6 +13,12 @@ const optionalShortTextSchema = shortTextSchema.optional();
 const timestampSchema = z.number().finite().nonnegative();
 /** A Simulator UDID, in either letter case. */
 export const UDID_PATTERN = /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/i;
+/**
+ * An iOS bundle identifier as simctl is given one and a lane record holds
+ * it: letters, digits, dots and hyphens, starting with a letter or digit, at
+ * most 255 characters.
+ */
+export const BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/;
 export const udidSchema = z
 	.string()
 	.regex(UDID_PATTERN, 'Invalid simulator UDID.');

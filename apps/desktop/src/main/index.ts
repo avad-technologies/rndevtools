@@ -16,6 +16,12 @@ import {
 	shell,
 } from 'electron';
 import { agentOperationSchema } from '../shared/agent-protocol';
+import {
+	androidApkTargetSchema,
+	androidOperationSchema,
+	androidResultSchema,
+	androidStateSchema,
+} from '../shared/android-protocol';
 import { IPC_CHANNELS } from '../shared/ipc';
 import {
 	DEFAULT_BROKER_HOST,
@@ -68,6 +74,7 @@ import { runAgentCliSetup } from './agent-cli-setup';
 import { createAgentCommandRouter } from './agent-command-router';
 import { AgentService } from './agent-service';
 import { AgentSetupCheckService } from './agent-setup-check';
+import { AndroidService } from './android-service';
 import {
 	createAppearanceIpcHandlers,
 	windowChromeColors,
@@ -77,7 +84,9 @@ import { createBuildInsightsIpcHandlers } from './build-insights-ipc';
 import { BuildInsightsService } from './build-insights-service';
 import { BuildInsightsStore } from './build-insights-store';
 import { desktopActionConfirmationCopy } from './desktop-action-confirmation';
+import { installationDirectory } from './desktop-install';
 import { DesktopSettingsStore } from './desktop-settings-store';
+import { DesktopUpdater } from './desktop-updater';
 import { FailureHandoff, handoffOpens } from './failure-handoff';
 import { createFailureIpcHandlers } from './failure-ipc';
 import { FailureService } from './failure-service';
@@ -101,6 +110,7 @@ import {
 	PACKAGED_RENDERER_SCHEME,
 	PACKAGED_RENDERER_URL,
 	packagedRendererAssetPath,
+	safeErrorText,
 	trustedDevelopmentRendererUrl,
 	trustedLoopbackHttpUrl,
 	urlsMatchWithoutHash,
@@ -127,14 +137,15 @@ import { slimmingConfirmationCopy } from './slimming-confirmation';
 import { SlimmingService } from './slimming-service';
 import { StagedCertificateStore } from './staged-certificate-store';
 import { shouldUseSupabaseDemo } from './supabase/demo-mode';
-import type {
-	SupabaseAgentPort,
-	SupabaseClipboardPort,
-	SupabaseDialogPort,
-	SupabaseLanePort,
-	SupabaseServiceApi,
-	SupabaseServiceDeps,
-	SupabaseShellPort,
+import {
+	laneBackendAppEnvNames,
+	type SupabaseAgentPort,
+	type SupabaseClipboardPort,
+	type SupabaseDialogPort,
+	type SupabaseLanePort,
+	type SupabaseServiceApi,
+	type SupabaseServiceDeps,
+	type SupabaseShellPort,
 } from './supabase/service-ports';
 import { createSupabaseService } from './supabase/supabase-service';
 import {
@@ -174,6 +185,9 @@ const broker = new DesktopBroker({
 	includeDemoDevice: process.env.RNDEVTOOLS_DEMO === 'true',
 });
 const windows = new Set<BrowserWindow>();
+const updater = new DesktopUpdater(app.getVersion(), (state) =>
+	broadcast(IPC_CHANNELS.updateStateChanged, state)
+);
 const confirmationStore = new ActionConfirmationStore();
 let brokerStopped = false;
 let shutdownStarted = false;
@@ -658,7 +672,8 @@ function supabaseLanePort(lanes: LaneService): SupabaseLanePort {
 			lanes.getState().lanes.find((lane) => lane.id === laneId),
 		worktrees: () => lanes.getState().worktrees,
 		repositories: () => lanes.getState().repositories,
-		restartMetro: (laneId, reason) => lanes.restartMetro(laneId, reason),
+		restartMetro: (laneId, reason, request) =>
+			lanes.restartMetro(laneId, reason, request),
 		launchDeferred: (laneId) => lanes.launchDeferred(laneId),
 		subscribe: (listener) => lanes.subscribe(() => listener()),
 	};
@@ -727,6 +742,7 @@ function registerIpc(
 	recipes: RecipeService,
 	buildInsights: BuildInsightsService,
 	lanes: LaneService,
+	android: AndroidService | undefined,
 	nativeHost: NativeHostClient,
 	certificates: StagedCertificateStore,
 	nativeResourceDirectory: string,
@@ -772,6 +788,97 @@ function registerIpc(
 	// Isolated fixture homes are allowed only in unpackaged demo tests.
 	const agentFixtures =
 		!app.isPackaged && process.env.RNDEVTOOLS_DEMO === 'true';
+	const androidState = async () =>
+		androidStateSchema.parse(
+			android ? await android.state() : { devices: [], lanes: [], projects: [] }
+		);
+	const confirmAndroid =
+		(event: IpcMainInvokeEvent) => async (message: string) => {
+			const result = await showMessageBox(ownerWindow(event), {
+				type: 'warning',
+				message,
+				buttons: ['Cancel', 'Continue'],
+				defaultId: 0,
+				cancelId: 0,
+			});
+			assertTrustedRenderer(event);
+			return result.response === 1;
+		};
+	ipcMain.handle(IPC_CHANNELS.androidState, (event) => {
+		assertTrustedRenderer(event);
+		return androidState();
+	});
+	ipcMain.handle(
+		IPC_CHANNELS.androidOperation,
+		async (event, input: unknown) => {
+			assertTrustedRenderer(event);
+			if (!android)
+				return {
+					state: await androidState(),
+					error: 'Android is unavailable in demo mode.',
+				};
+			const operation = androidOperationSchema.safeParse(input);
+			if (!operation.success)
+				return {
+					state: await androidState(),
+					error: 'Invalid Android operation.',
+				};
+			return androidResultSchema.parse(
+				await android.runDesktop(operation.data, confirmAndroid(event))
+			);
+		}
+	);
+	ipcMain.handle(IPC_CHANNELS.androidSelectProject, async (event) => {
+		assertTrustedRenderer(event);
+		if (!android) return androidState();
+		const pick = await showOpenDialog(ownerWindow(event), {
+			title: 'Choose an Expo app directory',
+			properties: ['openDirectory'],
+		});
+		assertTrustedRenderer(event);
+		if (!pick.canceled && pick.filePaths[0]) {
+			try {
+				await android.addProject(pick.filePaths[0]);
+			} catch (error) {
+				return {
+					...(await androidState()),
+					error: safeErrorText(error).slice(0, 1024),
+				};
+			}
+		}
+		return androidState();
+	});
+	ipcMain.handle(
+		IPC_CHANNELS.androidSelectApk,
+		async (event, input: unknown) => {
+			assertTrustedRenderer(event);
+			const target = androidApkTargetSchema.safeParse(input);
+			if (!android || !target.success || !target.data.transportId)
+				return {
+					state: await androidState(),
+					error: 'Select a running emulator.',
+				};
+			const pick = await showOpenDialog(ownerWindow(event), {
+				title: `Install APK on ${target.data.serial}`,
+				properties: ['openFile'],
+				filters: [{ name: 'Android package', extensions: ['apk'] }],
+			});
+			assertTrustedRenderer(event);
+			if (pick.canceled || !pick.filePaths[0])
+				return { state: await androidState() };
+			return androidResultSchema.parse(
+				await android.runDesktop(
+					{
+						operation: 'install',
+						serial: target.data.serial,
+						transportId: target.data.transportId,
+						apkPath: pick.filePaths[0],
+					},
+					confirmAndroid(event)
+				)
+			);
+		}
+	);
 	const agentConfigHome = agentFixtures
 		? (process.env.RNDEVTOOLS_AGENT_CHECK_HOME ?? app.getPath('home'))
 		: app.getPath('home');
@@ -837,7 +944,23 @@ function registerIpc(
 			});
 			shell.showItemInFolder(cli.executablePath);
 		},
-		setupAgentCli: async () => {
+		setupAgentCli: async (event) => {
+			const owner = ownerWindow(event);
+			if (!owner) return;
+			const choice = await showMessageBox(owner, {
+				type: 'question',
+				message: 'Set up RN Devtools for coding agents?',
+				detail:
+					'This registers MCP and installs skills and instructions for Claude Code and Codex across projects. It also registers Cursor and Kiro if present and links the CLI in ~/.local/bin. Existing viewers stay in place.',
+				buttons: ['Cancel', 'Set up'],
+				defaultId: 0,
+				cancelId: 0,
+				checkboxLabel:
+					'Also install Claude Code hooks and Codex command rules for Simulator and Metro commands',
+				checkboxChecked: false,
+				noLink: true,
+			});
+			if (choice.response !== 1 || owner.isDestroyed()) return;
 			// The verified CLI edits the operator's own agent configuration; the
 			// desktop only launches it and relays its report. Mutations stay in
 			// the Go code, which is tested against each file format.
@@ -847,6 +970,7 @@ function registerIpc(
 			});
 			return runAgentCliSetup(cli.executablePath, agentConfigHome, {
 				doctor: agentSetupDoctor,
+				installShellRules: choice.checkboxChecked,
 			});
 		},
 	});
@@ -860,6 +984,27 @@ function registerIpc(
 	});
 	ipcMain.handle(IPC_CHANNELS.getAppearance, appearanceHandlers.getAppearance);
 	ipcMain.handle(IPC_CHANNELS.setAppearance, appearanceHandlers.setAppearance);
+	ipcMain.handle(IPC_CHANNELS.getUpdateState, (event) => {
+		assertTrustedRenderer(event);
+		return updater.state;
+	});
+	ipcMain.handle(IPC_CHANNELS.installUpdate, (event) => {
+		assertTrustedRenderer(event);
+		const owner = ownerWindow(event);
+		if (!owner) return updater.state;
+		return updater.request(async (version) => {
+			const answer = await showMessageBox(owner, {
+				type: 'question',
+				message: `Update RN Devtools to ${version}?`,
+				detail: `This replaces version ${app.getVersion()} with the signed release from AVAD Technologies. RN Devtools will restart and try to restore your active lanes. Running tasks will be interrupted.`,
+				buttons: ['Update and Restart', 'Cancel'],
+				cancelId: 1,
+				defaultId: 1,
+				noLink: true,
+			});
+			return answer.response === 0 && !owner.isDestroyed();
+		});
+	});
 	ipcMain.handle(IPC_CHANNELS.getBootstrap, (event): DesktopBootstrap => {
 		assertTrustedRenderer(event);
 		return {
@@ -1501,7 +1646,9 @@ if (!app.requestSingleInstanceLock()) {
 			});
 			await stagedCertificateStore.start();
 			registerSimulatorCaptureProtocol(captureStore);
+			const simulatorMutationCoordinator = new SimulatorMutationCoordinator();
 			const nativeHostClient = new NativeHostClient({
+				mutationCoordinator: simulatorMutationCoordinator,
 				resourceDirectory: nativeResourceDirectory,
 				appVersion: app.getVersion(),
 				compositionWorkspaceDirectory: path.join(
@@ -1515,7 +1662,6 @@ if (!app.requestSingleInstanceLock()) {
 				appVersion: app.getVersion(),
 				mutationBroker: nativeHostClient,
 			});
-			const simulatorMutationCoordinator = new SimulatorMutationCoordinator();
 			simulatorService = new SimulatorService({
 				captureStore,
 				nativeHostProvider: nativeHostClient,
@@ -1638,6 +1784,9 @@ if (!app.requestSingleInstanceLock()) {
 					detachLane: (laneId) => {
 						supabaseService?.detachLane(laneId);
 					},
+					yieldLane: (laneId) => {
+						supabaseService?.yieldLane(laneId);
+					},
 					// Lanes default to no backend unless the feature is on and the
 					// Mac supports it; otherwise every development lane would ask.
 					defaultPolicy: (environmentId) => {
@@ -1647,6 +1796,8 @@ if (!app.requestSingleInstanceLock()) {
 							? laneDefaultBackend(state.policy, environmentId)
 							: 'off';
 					},
+					appEnvNames: () =>
+						laneBackendAppEnvNames(supabaseService?.getState()),
 					describeSummary: (previous) =>
 						supabaseService?.describeLaneBackend?.(previous) ?? previous,
 					describeWorktree: (worktreePath) =>
@@ -1687,9 +1838,14 @@ if (!app.requestSingleInstanceLock()) {
 				),
 				encode: createNativeImageFrameEncoder(nativeImage),
 			});
+			const android =
+				!app.isPackaged && process.env.RNDEVTOOLS_DEMO === 'true'
+					? undefined
+					: new AndroidService(path.join(app.getPath('userData'), 'android'));
 			agentCliService = new AgentCliService({
 				socketPath: agentSocketPath,
 				handler: createAgentCommandRouter({
+					...(android ? { android } : {}),
 					agentSetup: () =>
 						agentSetupCheckService?.scan('', true) ??
 						Promise.reject(new Error('Agent setup checks are starting.')),
@@ -1700,8 +1856,8 @@ if (!app.requestSingleInstanceLock()) {
 					agents: agentService,
 					supabase: supabaseService,
 					nativePlan: runNativePlan,
-					simulatorInput: (input, signal) =>
-						nativeHostClient.sendSimulatorInput(input, signal),
+					simulatorInput: (input, signal, assertAccess) =>
+						nativeHostClient.sendSimulatorInput(input, signal, assertAccess),
 					recipes: {
 						list: () => recipeService?.getState().recipes ?? [],
 						get: (recipeId) => recipeService?.getRecipe(recipeId) ?? null,
@@ -1741,6 +1897,7 @@ if (!app.requestSingleInstanceLock()) {
 				recipeService,
 				buildInsightsService,
 				laneService,
+				android,
 				nativeHostClient,
 				stagedCertificateStore,
 				nativeResourceDirectory,
@@ -1814,6 +1971,15 @@ if (!app.requestSingleInstanceLock()) {
 				);
 			};
 			openWindow();
+			if (
+				app.isPackaged &&
+				process.platform === 'darwin' &&
+				process.arch === 'arm64' &&
+				process.env.RNDEVTOOLS_DISABLE_UPDATE_CHECK !== 'true' &&
+				installationDirectory(process.resourcesPath)
+			) {
+				void updater.check();
+			}
 
 			app.on('activate', () => {
 				if (!shutdownStarted && BrowserWindow.getAllWindows().length === 0) {
@@ -1839,6 +2005,7 @@ app.on('before-quit', (event) => {
 	event.preventDefault();
 	if (shutdownStarted) return;
 	shutdownStarted = true;
+	updater.stop();
 	supabaseStatePublisher.dispose();
 	// Running recipes cancel first: their teardown still needs the Simulator,
 	// slimming, and broker services, which stop once it has finished.

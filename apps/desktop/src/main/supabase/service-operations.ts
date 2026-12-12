@@ -1706,7 +1706,10 @@ async function handle(
 				);
 			}
 			return done(engine, operation, {
-				message: "Metro restarted with the lane's database.",
+				// A lane that yielded at the restart got none of the backend's values.
+				message: engine.laneYielded(operation.laneId)
+					? "Metro restarted without the local backend's values: the app sets a name the backend maps in .rndevtools.json lane.envNames."
+					: "Metro restarted with the lane's database.",
 			});
 		case 'choose-path':
 			return choosePath(engine, operation, context);
@@ -1800,8 +1803,18 @@ async function prepare(
 			refusedView('No managed worktree in this repository yet.')
 		);
 	}
+	if (
+		operation.stackId !== undefined &&
+		operation.stackId !== facts.expectedStackId
+	) {
+		return failed(
+			operation,
+			refusedView('The worktree changed branches. Refresh and retry.')
+		);
+	}
 	const stackId = facts.expectedStackId;
 	const capabilities = operation.capabilities ?? DEFAULT_PREPARE;
+	const dialect = engine.manageCli(facts)?.dialect;
 	return asJob(
 		engine,
 		operation,
@@ -1811,7 +1824,12 @@ async function prepare(
 				stackIds: [stackId],
 				requestedBy: { kind: 'operator' },
 				cancellable: true,
-				steps: initialSupabaseJobSteps('prepare'),
+				steps: initialSupabaseJobSteps('prepare', {
+					installOnly:
+						dialect !== undefined &&
+						dialect.gate !== 'unsupported' &&
+						dialect.features.install,
+				}),
 				expectedMs: 60_000,
 				coldCache: true,
 			},
@@ -1842,7 +1860,7 @@ async function prepare(
 					() => ({ status: 'cancelled' })
 				)
 		),
-		'Downloading services… one time, up to about 360 MB.'
+		'Downloading native services…'
 	);
 }
 

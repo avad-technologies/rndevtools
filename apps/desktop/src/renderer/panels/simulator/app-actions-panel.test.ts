@@ -52,6 +52,22 @@ describe('Simulator App Actions model', () => {
 		expect(build('launch-app', { languages: 'en, $(open App)' })).toBeNull();
 	});
 
+	it('rejects fields that would exceed the desktop protocol limits', () => {
+		expect(
+			build('launch-app', { locale: `en${'_12345678'.repeat(7)}` })
+		).toBeNull();
+		expect(
+			build('launch-app', { languages: `en${'-12345678'.repeat(4)}` })
+		).toBeNull();
+		expect(
+			build('open-deep-link', { value: `myapp://home/${'x'.repeat(8192)}` })
+		).toBeNull();
+		expect(
+			build('send-push-notification', {
+				value: JSON.stringify({ aps: { alert: '📱'.repeat(1024) } }),
+			})
+		).toBeNull();
+	});
 	it('keeps unsafe URLs and invalid APNs envelopes out of the action bridge', () => {
 		expect(
 			build('open-deep-link', { value: 'file:///private/etc/passwd' })

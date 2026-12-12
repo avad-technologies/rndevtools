@@ -1,0 +1,17 @@
+{
+	"cli": ["3.5.0", "3.6.0"],
+	"provenance": "synthesized",
+	"source": "Differences from the 2.121.0 fixtures verified by the native CLI and service integration tests. No raw logs, paths or credentials.",
+	"reset": {
+		"target": { "kind": "local", "host": "127.0.0.1", "port": 54322 },
+		"version": "",
+		"message": "Reset local database."
+	},
+	"install": {
+		"runtime": "native",
+		"cached": 2,
+		"downloaded": 1,
+		"artifacts": [],
+		"lock": {}
+	}
+}

@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { DesktopHarness, simulatorToolIds } from './harness';
+import { DesktopHarness } from './harness';
 
 let harness: DesktopHarness;
 
@@ -84,6 +84,12 @@ test('keyboard shortcuts switch workspaces and panels', async () => {
 	await window.keyboard.press(`${modifier}+Shift+S`);
 	await expect(window.locator('.simulator-sidebar')).toBeVisible();
 
+	await window.keyboard.press(`${modifier}+Shift+E`);
+	await expect(window).toHaveURL(/#simulator\/android$/);
+	await expect(
+		window.getByLabel('Selected Simulator', { exact: true })
+	).toHaveCount(0);
+
 	// Mod+2 selects the App Actions simulator tool.
 	await window.keyboard.press(`${modifier}+2`);
 	await expect(window.evaluate(() => window.location.hash)).resolves.toBe(
@@ -130,12 +136,12 @@ test('simulator sidebar groups its tools under Simulator, Backend and System', a
 	).toContainText('Supabase');
 });
 
-test('simulator sidebar footer hint covers every tool shortcut', async () => {
+test('simulator sidebar footer shows the preserved number shortcuts', async () => {
 	await harness.openPanel('simulator/fleet');
-	// Shortcuts run from 1 in sidebar order, so the hint must reach Settings.
+	// Android uses Shift+E. Number shortcuts still run from Simulators to Settings.
 	await expect(
 		harness.window.locator('.simulator-sidebar .shortcut-hint')
-	).toContainText(`1–${simulatorToolIds.length}`);
+	).toContainText('1–9');
 });
 
 test('connected sidebar footer opens Diagnostics', async () => {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { androidCommandSchema } from './android-protocol';
 import { laneAgentSchema, laneIdSchema } from './lane-protocol';
 import { desktopActionSchema } from './protocol';
 import { simulatorInputSchema } from './simulator-input-protocol';
@@ -148,6 +149,7 @@ const waitConditionSchema = z.discriminatedUnion('kind', [
 ]);
 
 const agentCliCommandSchema = z.discriminatedUnion('kind', [
+	androidCommandSchema,
 	z.strictObject({ kind: z.literal('doctor') }),
 	z.strictObject({
 		kind: z.literal('simulators'),
@@ -347,7 +349,7 @@ const agentCliCommandSchema = z.discriminatedUnion('kind', [
 	z
 		.strictObject({
 			kind: z.literal('lane'),
-			operation: z.enum(['up', 'down', 'ls', 'launch', 'log']),
+			operation: z.enum(['up', 'down', 'ls', 'status', 'launch', 'log']),
 			worktreePath: z
 				.string()
 				.min(2)
@@ -358,7 +360,7 @@ const agentCliCommandSchema = z.discriminatedUnion('kind', [
 				.optional(),
 			/**
 			 * The Simulator for `up`. Omit it to let the desktop pick a free iPhone
-			 * (booted first); when none is free, the result carries a
+			 * that is shut down; when none is free, the result carries a
 			 * `deviceRequest` the user settles in RN Devtools.
 			 */
 			udid: udidSchema.optional(),
@@ -439,7 +441,7 @@ const agentCliCommandSchema = z.discriminatedUnion('kind', [
 						'backend',
 						'agent',
 					])) ||
-				(value.operation === 'down' &&
+				((value.operation === 'down' || value.operation === 'status') &&
 					(value.laneId !== undefined) !== (value.worktreePath !== undefined) &&
 					only(['operation', 'laneId', 'worktreePath'])) ||
 				(value.operation === 'ls' && only(['operation'])) ||
@@ -460,7 +462,7 @@ const agentCliCommandSchema = z.discriminatedUnion('kind', [
 				context.addIssue({
 					code: 'custom',
 					message:
-						'up requires worktreePath (without udid the desktop picks a free Simulator); down, launch, and log take exactly one of laneId or worktreePath; ls takes nothing else.',
+						'up requires worktreePath (without udid the desktop picks a free Simulator); status, down, launch, and log take exactly one of laneId or worktreePath; ls takes nothing else.',
 				});
 			}
 		}),

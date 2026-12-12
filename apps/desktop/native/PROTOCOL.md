@@ -133,7 +133,7 @@ cross the native boundary as arbitrary service lists.
     "hostArchitecture": "arm64 | x64",
     "helperVersion": "0.1.0",
     "helperBuildCommit": "40-hex-commit-or-dirty-aware-source-identity",
-    "catalogVersion": "simslim-v0.14.0-7e374b38-rndevtools.1-presets.3"
+    "catalogVersion": "simslim-v0.16.0-364ace33-rndevtools.1-presets.3"
   },
   "verifiedOperations": []
 }

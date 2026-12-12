@@ -106,6 +106,8 @@ export type SupabaseJobStepOptions = Readonly<{
 	lanePort?: number;
 	/** Reset or create without the seed. */
 	seed?: boolean;
+	/** CLI v3 installs artifacts without registering a stack. */
+	installOnly?: boolean;
 }>;
 
 function step(
@@ -168,7 +170,9 @@ export function initialSupabaseJobSteps(
 		case 'export':
 			return [step('export')];
 		case 'prepare':
-			return [step('download'), step('stop')];
+			return options.installOnly
+				? [step('download')]
+				: [step('download'), step('stop')];
 	}
 }
 

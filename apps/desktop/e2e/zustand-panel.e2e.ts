@@ -33,10 +33,13 @@ test('zustand panel lists stores and refreshes projections', async () => {
 		window.getByRole('button', { name: 'Refresh projection' })
 	).toBeEnabled();
 
-	// Store list renders selectable store buttons.
-	await expect(window.getByText('Active session').first()).toBeVisible({
-		timeout: 20_000,
-	});
+	await expect(
+		window.getByRole('button', { name: /^Active project Read only/ })
+	).toHaveAttribute('aria-pressed', 'true');
+	await window.getByRole('button', { name: 'Refresh projection' }).click();
+	await expect(
+		window.getByRole('heading', { name: 'Active project' })
+	).toBeVisible();
 	await harness.screenshot('zustand-stores');
 });
 

@@ -12,6 +12,7 @@ import {
 	NativeHostClient,
 	NativeHostResponseError,
 } from './native-host-client';
+import { SimulatorMutationCoordinator } from './simulator-mutation-coordinator';
 
 // In production the manifest's appVersion is package.json's version and the
 // host reports the constant generated into HelperVersion.swift. Reading both
@@ -52,16 +53,16 @@ const verified: VerifiedNativeHelper = {
 		protocolVersion: 2,
 		compatibilityMatrixVersion: '2026-09-03-v2',
 		catalog: {
-			version: 'simslim-v0.14.0-7e374b38-rndevtools.1-presets.3',
+			version: 'simslim-v0.16.0-364ace33-rndevtools.1-presets.3',
 			upstreamRepository: 'https://github.com/MobAI-App/simslim',
-			upstreamCommit: '7e374b3839d49608a681d1f8b9ca0dd83d35189e',
+			upstreamCommit: '364ace333750c62980e13365a8abc1c98fd2135b',
 			patchSet: 'rndevtools.1',
 			upstreamSourceManifestSha256:
-				'cd8843eca8ac08e7b44fcab27582bc8d76ca29ee80a8334e6873c3c7dd568056',
+				'eaef517f10003175de281c725eabd0d83c8a6ae14b896fa4b0c5ea268bda2673',
 			patchSha256:
-				'045c1b21248398f066d20766bf178dc307fdee3ca5ef5fcea11f889dcddc1063',
+				'25f6b0cd7dd7592495c5343d1dc17d73cfbbf3650cb627676533157f70b9a59f',
 			vendoredSourceManifestSha256:
-				'f5082751ccb44251861356158fce6a88a5c736dfe52844929db77bacf99af694',
+				'cdc109bdd20840b12afb762103e5a1a3616483078307eede11410c1b46fc83fc',
 		},
 		helpers: {
 			simulator: {
@@ -87,6 +88,150 @@ const verified: VerifiedNativeHelper = {
 };
 
 describe('native host client', () => {
+	it('serializes gestures on one device while other devices stay responsive', async () => {
+		const firstDevice = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE';
+		const otherDevice = '11111111-2222-3333-4444-555555555555';
+		const started: number[] = [];
+		let unblock = () => {};
+		const blocked = new Promise<void>((resolve) => {
+			unblock = resolve;
+		});
+		const client = new NativeHostClient({
+			resourceDirectory: '/signed',
+			appVersion,
+			verifier: async () => verified,
+			runner: async (_executable, _args, options) => {
+				const { requestId, payload } = JSON.parse(options?.stdin ?? '') as {
+					requestId: string;
+					payload: { udid: string; usage: number };
+				};
+				started.push(payload.usage);
+				if (payload.usage === 4) {
+					await blocked;
+					throw new Error('First key failed');
+				}
+				return {
+					stdout: JSON.stringify({
+						protocolVersion: 5,
+						requestId,
+						ok: true,
+						result: {
+							udid: payload.udid,
+							kind: 'key',
+							messages: 2,
+							elapsedMilliseconds: 1,
+						},
+					}),
+					stderr: '',
+					exitCode: 0,
+				};
+			},
+		});
+		const send = (udid: string, usage: number, signal?: AbortSignal) =>
+			client.sendSimulatorInput(
+				{ kind: 'key', udid, usage, modifiers: [] },
+				signal
+			);
+		const first = expect(send(firstDevice, 4)).rejects.toThrow(
+			'First key failed'
+		);
+		const cancelled = new AbortController();
+		const second = send(firstDevice.toLowerCase(), 5, cancelled.signal);
+		const third = send(firstDevice, 6);
+		try {
+			await send(otherDevice, 7);
+			expect(started).toEqual([4, 7]);
+			cancelled.abort(new Error('Queued input cancelled'));
+			await expect(second).rejects.toThrow('Queued input cancelled');
+			expect(started).toEqual([4, 7]);
+		} finally {
+			unblock();
+			await Promise.all([first, third]);
+		}
+		expect(started).toEqual([4, 7, 6]);
+	});
+
+	it('rechecks agent access after waiting behind a device mutation and verifying the helper', async () => {
+		const udid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE';
+		const coordinator = new SimulatorMutationCoordinator();
+		const runner = vi.fn();
+		const verifier = vi.fn(async () => verified);
+		const client = new NativeHostClient({
+			resourceDirectory: '/signed',
+			appVersion,
+			mutationCoordinator: coordinator,
+			verifier,
+			runner,
+		});
+		const assertAccess = vi.fn(() => {
+			throw new Error('Device ownership changed');
+		});
+		let result: Promise<unknown> | undefined;
+		await coordinator.runExclusive(
+			udid,
+			new AbortController().signal,
+			async () => {
+				result = expect(
+					client.sendSimulatorInput(
+						{ kind: 'button', udid, button: 'home' },
+						undefined,
+						assertAccess
+					)
+				).rejects.toThrow('Device ownership changed');
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect(verifier).not.toHaveBeenCalled();
+				expect(assertAccess).not.toHaveBeenCalled();
+			}
+		);
+		await result;
+		expect(assertAccess).toHaveBeenCalledOnce();
+		expect(verifier).toHaveBeenCalledBefore(assertAccess);
+		expect(runner).not.toHaveBeenCalled();
+	});
+
+	it('drops stale queued input without interrupting the current device operation', async () => {
+		const udid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE';
+		const coordinator = new SimulatorMutationCoordinator();
+		const runner = vi.fn();
+		const client = new NativeHostClient({
+			resourceDirectory: '/signed',
+			appVersion,
+			mutationCoordinator: coordinator,
+			verifier: async () => verified,
+			runner,
+		});
+		const deadline = new AbortController();
+		const timeout = vi
+			.spyOn(AbortSignal, 'timeout')
+			.mockReturnValueOnce(deadline.signal);
+		try {
+			await coordinator.runExclusive(
+				udid,
+				new AbortController().signal,
+				async () => {
+					const queued = client.sendSimulatorInput({
+						kind: 'button',
+						udid,
+						button: 'home',
+					});
+					deadline.abort(new Error('Queue deadline'));
+					await expect(queued).rejects.toMatchObject({
+						code: 'simulator_input_busy',
+						retryable: true,
+					});
+				}
+			);
+			await coordinator.runExclusive(
+				udid,
+				new AbortController().signal,
+				async () => {}
+			);
+			expect(runner).not.toHaveBeenCalled();
+		} finally {
+			timeout.mockRestore();
+		}
+	});
+
 	it('brokers an exact helper mutation through protocol v4 with bounded cleanup timing', async () => {
 		const helperRequest = `${JSON.stringify({
 			protocolVersion: 2,

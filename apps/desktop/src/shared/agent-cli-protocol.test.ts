@@ -203,6 +203,22 @@ describe('agent CLI protocol', () => {
 
 	it('shapes lane commands per operation and refuses ambiguous targets', () => {
 		const laneId = 'lane-11111111-2222-4333-8444-555555555555';
+		const worktreePath = '/Users/dev/app';
+		const status = (fields: Record<string, unknown>) =>
+			agentCliRequestSchema.safeParse(
+				request({ kind: 'lane', operation: 'status', ...fields })
+			).success;
+		expect(status({ laneId })).toBe(true);
+		expect(status({ worktreePath })).toBe(true);
+		for (const fields of [
+			{},
+			{ laneId, worktreePath },
+			{ laneId, udid: UDID },
+			{ laneId, restart: true },
+			{ worktreePath, backend: 'auto' },
+		]) {
+			expect(status(fields)).toBe(false);
+		}
 		expect(
 			agentCliRequestSchema.safeParse(
 				request({

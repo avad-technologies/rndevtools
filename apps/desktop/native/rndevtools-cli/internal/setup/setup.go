@@ -682,16 +682,30 @@ func AgentsBlock(project string) string {
 
 Simulators on this Mac are managed by RN Devtools. Use the ` + "`rndevtools`" + ` MCP
 tools (or the ` + "`rndevtools`" + ` CLI, where an operation is always the
-` + "`--operation`" + ` flag) for anything involving a Simulator:
+` + "`--operation`" + ` flag) to manage the Simulator and Metro.
 ` + "`rndevtools lane --operation up --worktree <app directory>`" + ` runs this
 worktree on its own Simulator with its own Metro port,
 ` + "`rndevtools lane --operation launch --worktree <app directory> --restart`" + `
 starts the app fresh, and ` + "`input`" + ` and ` + "`capture`" + ` drive and observe the device.
 Leave out ` + "`--udid`" + ` unless the user named a device or is using one: RN Devtools
-picks a free iPhone. Never run ` + "`xcrun simctl boot`" + `, ` + "`shutdown`" + `, ` + "`openurl`" + `,
+selects a shut-down device for a new lane. To share with an embedded viewer,
+use ` + "`rndevtools lane --operation status --worktree <app directory>`" + `
+and select its exact ` + "`simulatorUdid`" + `. Use one input controller at a time.
+For a dynamic Expo app, check ` + "`.rndevtools.json`" + ` and run
+` + "`rndevtools native --operation plan --worktree <app directory>`" + `
+before starting. Respect the project's build policy. Never run ` + "`xcrun simctl boot`" + `, ` + "`shutdown`" + `, ` + "`openurl`" + `,
 ` + "`install`" + `, ` + "`launch`" + `, ` + "`terminate`" + `, or ` + "`io`" + `, and never start Metro by hand
 (` + "`npx expo`" + `, ` + "`expo start`" + `, or ` + "`expo run:ios`" + ` without ` + "`--no-bundler`" + `): other
 agents share these devices and the desktop app owns their ports and claims.
+
+## Android emulators
+
+Use the ` + "`android`" + ` MCP tool or ` + "`rndevtools android --operation ls`" + ` to see
+Android Virtual Devices. Run ` + "`rndevtools android --operation up --worktree <app directory>`" + `
+to lease an emulator and Metro for the worktree. Omit ` + "`--avd`" + ` and ` + "`--serial`" + `
+to pick a stopped device. Use the lane's exact serial for input and capture.
+Use ` + "`rndevtools android --operation down --worktree <app directory>`" + ` to
+release your lane. Leave other emulators alone and avoid direct adb commands.
 `
 	if project != "" && isRegularFile(filepath.Join(project, "supabase", "config.toml")) {
 		block += `

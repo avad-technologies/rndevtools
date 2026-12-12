@@ -15,6 +15,7 @@ import {
 	redactDiagnosticText,
 } from '@rndevtools/core/redact';
 import { z } from 'zod';
+import { androidPackageSchema } from './android-protocol';
 import { UDID_PATTERN } from './simulator-protocol';
 
 export const DESKTOP_PROTOCOL_VERSION = RNDEVTOOLS_PROTOCOL_VERSION;
@@ -113,7 +114,7 @@ const deviceInfoObjectSchema = z.strictObject({
 	runtimeVersion: shortTextSchema.optional(),
 	variant: shortTextSchema.optional(),
 	simulatorUdid: simulatorUdidSchema.optional(),
-	bundleIdentifier: bundleIdentifierSchema.optional(),
+	bundleIdentifier: z.string().trim().min(1).max(255).optional(),
 	processId: z.number().int().positive().max(2_147_483_647).optional(),
 	viewport: z
 		.strictObject({
@@ -129,9 +130,16 @@ const deviceInfoObjectSchema = z.strictObject({
 type DeviceInfoObject = z.infer<typeof deviceInfoObjectSchema>;
 type ContractCompatibleDeviceInfo =
 	DeviceInfoObject extends DesktopDeviceInfoSnapshot ? DeviceInfoObject : never;
-const deviceInfoSchema = deviceInfoObjectSchema.transform(
-	(device: ContractCompatibleDeviceInfo) => device
-);
+const deviceInfoSchema = deviceInfoObjectSchema
+	.refine(
+		(device) =>
+			!device.bundleIdentifier ||
+			bundleIdentifierSchema.safeParse(device.bundleIdentifier).success ||
+			(device.platform === 'android' &&
+				androidPackageSchema.safeParse(device.bundleIdentifier).success),
+		{ path: ['bundleIdentifier'], message: 'Invalid app identifier.' }
+	)
+	.transform((device: ContractCompatibleDeviceInfo) => device);
 export type DeviceInfo = z.infer<typeof deviceInfoSchema>;
 
 const networkEntrySchema = z.strictObject({

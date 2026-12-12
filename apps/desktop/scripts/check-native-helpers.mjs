@@ -12,7 +12,7 @@ const goPackages = [
 		directory: resolve(desktopDirectory, 'native', 'rndevtools-sim-helper'),
 		modules: [
 			'github.com/adalloul0928/rndevtools-sim-helper',
-			'github.com/mobai-app/simslim v0.14.0',
+			'github.com/mobai-app/simslim v0.16.0',
 		],
 		name: 'simulator helper',
 		vendored: true,

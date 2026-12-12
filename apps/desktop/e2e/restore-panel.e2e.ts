@@ -58,10 +58,16 @@ test('restore detail surfaces unsupported-action reasons and safe destructive ac
 		.click({ timeout: 20_000 });
 
 	// Rename/Duplicate are unsupported on the demo device -> a reason is shown.
-	await expect(
-		window.getByText(/does not support restore\.(rename|duplicate)/).first()
-	).toBeVisible();
+	await expect(window.getByText(/Rename, Duplicate unavailable/)).toBeVisible();
 
+	await expect(
+		window.getByRole('textbox', { name: 'Restore point label' })
+	).toBeDisabled();
+	for (const name of ['Rename', 'Duplicate']) {
+		await expect(
+			window.getByRole('button', { name, exact: true })
+		).toBeDisabled();
+	}
 	// Destructive Delete + state-changing Restore are present as confirm triggers.
 	await expect(
 		window.getByRole('button', { name: 'Delete', exact: true })

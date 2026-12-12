@@ -866,6 +866,18 @@ export function parseSupabaseStackLogs(
 }
 
 // ---------------------------------------------------------------------------
+// stack install (v3 downloads artifacts without creating or stopping a stack)
+
+const installSchema = z.object({
+	runtime: z.literal('native'),
+	downloaded: z.number().int().min(0).max(256),
+	cached: z.number().int().min(0).max(256),
+});
+
+export function parseSupabaseStackInstall(json: unknown) {
+	return Object.freeze(projectWith(installSchema, json, 'stack.install'));
+}
+
 // stack prepare
 
 const prepareSchema = z.object({
@@ -1066,7 +1078,18 @@ export function parseSupabaseMigrationUp(json: unknown): SupabaseMigrationUp {
 }
 
 const dbResetSchema = z.object({
-	target: z.enum(['local', 'remote']),
+	// v3 emits a structured command target. A linked project and an
+	// arbitrary db-url are never valid targets for a desktop reset.
+	target: z.union([
+		z.enum(['local', 'remote']),
+		z
+			.object({
+				kind: z.literal('local'),
+				host: z.enum(['127.0.0.1', '::1', 'localhost']),
+				port,
+			})
+			.transform(({ kind }) => kind),
+	]),
 	version: text(64),
 });
 
@@ -1298,7 +1321,7 @@ export function parseSupabaseErrorEnvelope(
 	const code = /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.code)
 		? error.code
 		: 'UnknownError';
-	const recreateStackId = /--stack-id ([0-9a-f]{64})\b/.exec(
+	const recreateStackId = /--stack(?:-id)? ([0-9a-f]{64})\b/.exec(
 		parsed.data.recreate_command ?? ''
 	)?.[1];
 	return Object.freeze({

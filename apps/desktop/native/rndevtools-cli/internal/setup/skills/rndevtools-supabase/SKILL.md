@@ -76,6 +76,11 @@ few seconds, then call `up` again, as for `lane --operation up`.
 
 `up` is idempotent. Call it again after a branch switch, or whenever unsure.
 
+A note in `next` that starts with `Lane <id>'s Metro did not restart:` is
+about that lane: look in the error table of the lanes skill for a row that
+fits the text after it. Ask the user before you change a lane's `--backend`
+or its `lane.envNames`, and leave the app's `.env` files to them.
+
 ## Work with the database
 
 Run the worktree's own CLI from `cli.run`, from `cli.workdir`, always with

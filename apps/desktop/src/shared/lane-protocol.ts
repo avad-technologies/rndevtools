@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { UDID_PATTERN } from './simulator-protocol';
+import { BUNDLE_IDENTIFIER_PATTERN, UDID_PATTERN } from './simulator-protocol';
 import {
 	laneBackendSummarySchema,
 	laneWorktreeSupabaseSchema,
@@ -111,6 +111,10 @@ const laneAgentKindSchema = z.enum(['claude', 'codex', 'other']);
  * it when it can and never fails the lane over it; `required` fails the start
  * before Metro spawns when the backend cannot serve the lane; `off` leaves
  * the backend alone. A start that names none gets its environment's default.
+ * When the app's lane.envNames lists a variable the backend sets, the app
+ * keeps it: an `auto` lane gets no backend values, and a `required` start is
+ * refused, before its Simulator boots while local Supabase is on and once it
+ * has booted while Supabase is off (lane-service.ts).
  */
 const laneBackendPolicySchema = z.enum(['auto', 'off', 'required']);
 export type LaneBackendPolicy = z.infer<typeof laneBackendPolicySchema>;
@@ -131,6 +135,16 @@ export type LaneAgent = z.infer<typeof laneAgentSchema>;
 export const laneSchemeSchema = z
 	.string()
 	.regex(/^[A-Za-z][A-Za-z0-9+.-]{0,63}$/);
+
+/**
+ * An iOS bundle identifier as a lane record holds it and simctl is given:
+ * letters, digits, dots and hyphens, starting with a letter or digit, at most
+ * 255 characters. Main reads a worktree's lane config against this before it
+ * starts anything, since a lane record refuses any other.
+ */
+export const laneBundleIdentifierSchema = z
+	.string()
+	.regex(BUNDLE_IDENTIFIER_PATTERN);
 
 const laneMetroStatusSchema = z.enum(['starting', 'ready', 'stopped']);
 
@@ -183,10 +197,7 @@ export const laneSchema = z.strictObject({
 	metroPid: z.number().int().positive().optional(),
 	metro: laneMetroStatusSchema,
 	logPath: absolutePathSchema,
-	bundleIdentifier: z
-		.string()
-		.regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/)
-		.optional(),
+	bundleIdentifier: laneBundleIdentifierSchema.optional(),
 	scheme: laneSchemeSchema.optional(),
 	startedAt: timestampSchema,
 	/**
@@ -291,7 +302,7 @@ export const laneOperationSchema = z.discriminatedUnion('kind', [
 		worktreePath: absolutePathSchema,
 		/**
 		 * The Simulator to run on. When omitted the desktop picks a free iPhone
-		 * (nobody's lane, nobody's claim), booted ones first. When none is free
+		 * that is shut down, with no lane or claim. When none is free
 		 * the start is parked as a device request for the user to settle.
 		 */
 		simulatorUdid: laneUdidSchema.optional(),
@@ -306,8 +317,8 @@ export const laneOperationSchema = z.discriminatedUnion('kind', [
 		 * lets it; this asks for it, so a terminate that fails fails the
 		 * launch, and asks for it when the start resumes a lane whose dev
 		 * client has opened before. It needs the bundle identifier the
-		 * worktree's app.json declared when the lane started, and a start that
-		 * does not launch ignores it.
+		 * worktree's .rndevtools.json lane.ios or app.json declared when the
+		 * lane started, and a start that does not launch ignores it.
 		 */
 		restart: z.boolean().optional(),
 		/**

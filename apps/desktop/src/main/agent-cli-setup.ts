@@ -37,7 +37,11 @@ const setupReportSchema = z.looseObject({
 export async function runAgentCliSetup(
 	executablePath: string,
 	home: string,
-	options: { doctor?: boolean; environment?: NodeJS.ProcessEnv } = {}
+	options: {
+		doctor?: boolean;
+		installShellRules?: boolean;
+		environment?: NodeJS.ProcessEnv;
+	} = {}
 ): Promise<string[]> {
 	const env = inheritedChildEnvironment(options.environment ?? process.env);
 	const { stdout } = await execFileAsync(
@@ -46,6 +50,7 @@ export async function runAgentCliSetup(
 			'setup',
 			'--config-home',
 			home,
+			...(options.installShellRules ? [] : ['--no-hook']),
 			...(options.doctor === false ? ['--no-doctor'] : []),
 		],
 		{
@@ -87,9 +92,7 @@ export function summarizeAgentCliSetup(stdout: string, home: string): string[] {
 				)
 		)
 	) {
-		lines.push(
-			'Restart your coding agent to load updated MCP registrations and command rules.'
-		);
+		lines.push('Restart your coding agent to load the new settings.');
 	}
 	if (
 		report.changes.some(

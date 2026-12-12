@@ -21,6 +21,7 @@ import {
 	Smartphone,
 	Square,
 	SquareCheckBig,
+	Tablet,
 	Trash2,
 	Waypoints,
 } from 'lucide-react';
@@ -41,6 +42,7 @@ import {
 } from '@/components/simulator-ui';
 import {
 	ConfirmAction,
+	CopyButton,
 	Disclosure,
 	InfoPopover,
 	KeyValue,
@@ -152,11 +154,11 @@ export const FLEET_TILE_RANGE = { min: 140, max: 320, step: 20, default: 200 };
 
 function readStoredLayout(): FleetLayout {
 	try {
-		return window.localStorage.getItem(FLEET_LAYOUT_KEY) === 'list'
-			? 'list'
-			: 'wall';
+		return window.localStorage.getItem(FLEET_LAYOUT_KEY) === 'wall'
+			? 'wall'
+			: 'list';
 	} catch {
-		return 'wall';
+		return 'list';
 	}
 }
 
@@ -183,7 +185,8 @@ function readStoredLiveScreenOpen(): boolean {
 
 function readStoredTile(): number {
 	try {
-		return clampFleetTile(Number(window.localStorage.getItem(FLEET_TILE_KEY)));
+		const stored = window.localStorage.getItem(FLEET_TILE_KEY);
+		return stored ? clampFleetTile(Number(stored)) : FLEET_TILE_RANGE.default;
 	} catch {
 		return FLEET_TILE_RANGE.default;
 	}
@@ -345,7 +348,7 @@ export function FleetPanel() {
 	};
 
 	return (
-		<section className="panel-root">
+		<section className="panel-root fleet-panel">
 			<PanelHeader
 				actions={
 					<>
@@ -363,7 +366,7 @@ export function FleetPanel() {
 					</>
 				}
 				description="Create a simulator, open it, and run your app. Select a row to inspect it, or use Select multiple for batch actions."
-				meta={`${state.devices.length} discovered`}
+				meta={`${available} available`}
 				title="Simulators"
 			/>
 			<BridgeUnavailableNotice />
@@ -374,7 +377,7 @@ export function FleetPanel() {
 			) : null}
 			<div className="sim-metric-grid">
 				<SimulatorMetric
-					detail="active now"
+					detail={`of ${state.devices.length} devices`}
 					icon={<Play className="h-3.5 w-3.5" />}
 					label="Booted"
 					tone={booted > 0 ? 'success' : 'default'}
@@ -395,11 +398,7 @@ export function FleetPanel() {
 					}
 				/>
 				<SimulatorMetric
-					detail={
-						lanes.state.lanes.length > 0
-							? `${filterCounts['with-lane']} with a lane · ${filterCounts['with-agent']} driven by agents`
-							: `${available} usable targets`
-					}
+					detail={`${filterCounts['with-lane']} with lanes`}
 					icon={<Cpu className="h-3.5 w-3.5" />}
 					label="Processes"
 					value={
@@ -433,7 +432,7 @@ export function FleetPanel() {
 			<Toolbar>
 				<SearchControl
 					ariaLabel="Search Simulator targets, branches, and agents"
-					placeholder="Search name, branch, :port, agent"
+					placeholder="Device, branch, port or agent"
 					value={query}
 					onChange={setQuery}
 				/>
@@ -470,47 +469,51 @@ export function FleetPanel() {
 						</NativeSelect.Indicator>
 					</NativeSelect.Trigger>
 				</NativeSelect>
-				<span className="sim-toolbar-separator" />
-				<fieldset className="sim-layout-toggle">
-					<legend className="sr-only">Fleet layout</legend>
-					<Button
-						aria-label="Show as wall of live screens"
-						aria-pressed={layout === 'wall'}
-						className="sim-icon-button"
-						isIconOnly
-						size="sm"
-						variant={layout === 'wall' ? 'secondary' : 'ghost'}
-						onPress={() => setLayout('wall')}
-					>
-						<LayoutGrid className="h-3.5 w-3.5" />
-					</Button>
-					<Button
-						aria-label="Show as list"
-						aria-pressed={layout === 'list'}
-						className="sim-icon-button"
-						isIconOnly
-						size="sm"
-						variant={layout === 'list' ? 'secondary' : 'ghost'}
-						onPress={() => setLayout('list')}
-					>
-						<List className="h-3.5 w-3.5" />
-					</Button>
-				</fieldset>
-				{layout === 'wall' ? (
-					<label className="sim-tile-size">
-						<span>Tile</span>
-						<input
-							aria-label="Tile size"
-							max={FLEET_TILE_RANGE.max}
-							min={FLEET_TILE_RANGE.min}
-							step={FLEET_TILE_RANGE.step}
-							type="range"
-							value={tile}
-							onChange={(event) =>
-								setTile(clampFleetTile(Number(event.currentTarget.value)))
-							}
-						/>
-					</label>
+				{!batchMode ? (
+					<>
+						<span className="sim-toolbar-separator" />
+						<fieldset className="sim-layout-toggle">
+							<legend className="sr-only">Fleet layout</legend>
+							<Button
+								aria-label="Show as wall of live screens"
+								aria-pressed={layout === 'wall'}
+								className="sim-icon-button"
+								isIconOnly
+								size="sm"
+								variant={layout === 'wall' ? 'secondary' : 'ghost'}
+								onPress={() => setLayout('wall')}
+							>
+								<LayoutGrid className="h-3.5 w-3.5" />
+							</Button>
+							<Button
+								aria-label="Show as list"
+								aria-pressed={layout === 'list'}
+								className="sim-icon-button"
+								isIconOnly
+								size="sm"
+								variant={layout === 'list' ? 'secondary' : 'ghost'}
+								onPress={() => setLayout('list')}
+							>
+								<List className="h-3.5 w-3.5" />
+							</Button>
+						</fieldset>
+						{layout === 'wall' ? (
+							<label className="sim-tile-size">
+								<span>Tile</span>
+								<input
+									aria-label="Tile size"
+									max={FLEET_TILE_RANGE.max}
+									min={FLEET_TILE_RANGE.min}
+									step={FLEET_TILE_RANGE.step}
+									type="range"
+									value={tile}
+									onChange={(event) =>
+										setTile(clampFleetTile(Number(event.currentTarget.value)))
+									}
+								/>
+							</label>
+						) : null}
+					</>
 				) : null}
 				{batchMode ? (
 					<>
@@ -547,7 +550,11 @@ export function FleetPanel() {
 					{batchMode ? 'Done selecting' : 'Select multiple'}
 				</Button>
 				<span className="sim-toolbar-meta sim-fleet-toolbar-meta">
-					{targets.length} matching · {batchUdids.length} selected
+					{batchMode
+						? `${batchUdids.length} selected`
+						: targets.length !== state.devices.length
+							? `${targets.length} matches`
+							: null}
 				</span>
 			</Toolbar>
 			{showCreate ? (
@@ -573,11 +580,13 @@ export function FleetPanel() {
 					(isBridgeAvailable && state.capability.status === 'checking') ? (
 						<SimulatorDiscoveryPending />
 					) : (
-						<FleetEmptyState />
+						<FleetEmptyState onCreate={() => setShowCreate(true)} />
 					)}
 				</div>
 			) : (
-				<div className="sim-fleet-layout">
+				<div
+					className={`sim-fleet-layout ${layout === 'wall' && !batchMode ? 'is-wall' : ''}`}
+				>
 					<div className="sim-list-pane">
 						{layout === 'wall' && !batchMode ? (
 							<DeviceWall
@@ -618,8 +627,10 @@ export function FleetPanel() {
 														<AgentGlyph
 															kind={primaryAgent(row)?.kind ?? 'other'}
 														/>
+													) : target.deviceTypeIdentifier?.includes('iPad') ? (
+														<Tablet className="h-5 w-5" />
 													) : (
-														<Smartphone className="h-4 w-4" />
+														<Smartphone className="h-5 w-5" />
 													)}
 												</div>
 											) : null}
@@ -663,7 +674,10 @@ export function FleetPanel() {
 								}
 								onOpenLanes={(laneId) => {
 									if (laneId === undefined) {
-										window.location.hash = 'simulator/lanes';
+										lanes.focusLane({
+											view: 'lanes',
+											startUdid: selectedDevice.udid,
+										});
 									} else {
 										lanes.focusLane(laneId);
 									}
@@ -747,13 +761,13 @@ export function FleetPanel() {
  * Nothing to list yet: Get started while it has tasks left, otherwise how to
  * add a target. Only this branch reads the checklist's runtimes.
  */
-function FleetEmptyState() {
+function FleetEmptyState({ onCreate }: { onCreate: () => void }) {
 	const { checklistHidden } = useOnboarding();
 	const { progress } = useGetStarted();
 	if (!checklistHidden && !progress.complete) {
 		return (
 			<div className="get-started-inline panel-scroll">
-				<GetStartedChecklist inline />
+				<GetStartedChecklist inline onCreate={onCreate} />
 			</div>
 		);
 	}
@@ -803,14 +817,16 @@ function DeviceWall({
 						key={row.device.udid}
 						className={`device-tile ${selected ? 'is-selected' : ''} ${row.live ? 'is-live' : ''}`}
 					>
-						<DeviceScreen
-							className="device-tile-screen"
-							live={row.live}
-							name={row.device.name}
-							quality="tile"
-							udid={row.device.udid}
-							onActivate={() => onSelect(row.device.udid)}
-						/>
+						{row.live ? (
+							<DeviceScreen
+								className="device-tile-screen"
+								live={row.live}
+								name={row.device.name}
+								quality="tile"
+								udid={row.device.udid}
+								onActivate={() => onSelect(row.device.udid)}
+							/>
+						) : null}
 						<button
 							type="button"
 							className="device-tile-body"
@@ -821,7 +837,9 @@ function DeviceWall({
 								{primaryAgent(row) ? (
 									<AgentGlyph kind={primaryAgent(row)?.kind ?? 'other'} />
 								) : null}
-								<strong className="device-tile-name">{row.device.name}</strong>
+								<strong title={row.device.name} className="device-tile-name">
+									{row.device.name}
+								</strong>
 								<span
 									className={`device-tile-dot ${row.live ? 'is-live' : row.transitioning ? 'is-transitioning' : ''}`}
 									aria-hidden="true"
@@ -830,7 +848,7 @@ function DeviceWall({
 							</span>
 							<span className="device-tile-meta">
 								<span className="sim-list-subtitle-item">
-									{row.runtimeName}
+									{row.runtimeName} · {row.device.udid.slice(0, 8)}
 								</span>
 								{row.memoryBytes !== undefined ? (
 									<>
@@ -864,7 +882,9 @@ function FleetRowText({
 	return (
 		<div className="sim-list-copy">
 			<span className="fleet-row-line">
-				<strong className="fleet-row-name">{target.name}</strong>
+				<strong className="fleet-row-name" title={target.name}>
+					{target.name}
+				</strong>
 				<span
 					className="fleet-row-meta"
 					title={
@@ -873,7 +893,8 @@ function FleetRowText({
 							: `${row.processCount ?? '?'} processes · physical footprint of the Simulator process tree`
 					}
 				>
-					{row?.runtimeName ?? target.runtimeIdentifier}
+					{row?.runtimeName ?? target.runtimeIdentifier} ·{' '}
+					<code>{target.udid.slice(0, 8)}</code>
 					{row?.memoryBytes === undefined
 						? ''
 						: ` · ${formatBytes(row.memoryBytes)}`}
@@ -1168,12 +1189,16 @@ function TargetDetail({
 					<h2>{target.name}</h2>
 					<span>
 						{[
-							deviceTypeName ?? 'iOS Simulator',
+							deviceTypeName === target.name ? undefined : deviceTypeName,
 							runtime?.name,
 							metrics ? formatBytes(metrics.memoryBytes) : undefined,
 						]
 							.filter(Boolean)
 							.join(' · ')}
+						<span className="device-id" title={target.udid}>
+							<code>{target.udid.slice(0, 8)}</code>
+							<CopyButton label="Copy Simulator UDID" value={target.udid} />
+						</span>
 						{shownSlim ? (
 							<span title={shownSlim.detail}> · {shownSlim.label}</span>
 						) : null}
@@ -1329,7 +1354,6 @@ function TargetDetail({
 					</div>
 				) : (
 					<div className="sim-lane-section">
-						<p className="sim-section-empty">No lane runs on this Simulator.</p>
 						<Button size="sm" variant="secondary" onPress={() => onOpenLanes()}>
 							<Waypoints className="h-3.5 w-3.5" /> Start a lane here
 						</Button>
@@ -1383,7 +1407,9 @@ function TargetDetail({
 					</div>
 				) : (
 					<p className="sim-section-empty">
-						No app session linked to this simulator.
+						{target.state === 'booted'
+							? 'Waiting for an app with RN Devtools to connect.'
+							: 'Start the Simulator to connect an app.'}
 					</p>
 				)}
 			</section>
@@ -1400,19 +1426,19 @@ function TargetDetail({
 					title="Live screen"
 					onToggle={toggleLive}
 				>
-					<div className="sim-focus-screen">
-						<ControllableScreen
-							live={target.state === 'booted'}
-							name={target.name}
-							udid={target.udid}
-						/>
-						<p className="sim-inline-note">
-							Frames come from bounded <code>simctl io screenshot</code>{' '}
-							polling, about four a second for this view and one a second per
-							wall tile. Nothing is recorded; the view pauses when the window is
-							unfocused or this row is closed.
-						</p>
-					</div>
+					{liveOpen ? (
+						<div className="sim-focus-screen">
+							<ControllableScreen
+								live={target.state === 'booted'}
+								name={target.name}
+								udid={target.udid}
+							/>
+							<p className="sim-inline-note">
+								The preview pauses when you switch windows or close this
+								section.
+							</p>
+						</div>
+					) : null}
 				</Disclosure>
 				<Disclosure title="Target information">
 					<dl>

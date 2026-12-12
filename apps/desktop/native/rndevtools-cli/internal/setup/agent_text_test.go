@@ -15,7 +15,7 @@ import (
 // positionalOperation is an rndevtools operation written as a positional
 // word (`lane up`, `native plan`). The CLI rejects those with "unexpected
 // positional arguments": an operation is always the --operation flag.
-var positionalOperation = regexp.MustCompile(`\b(?:lane\s+(?:up|down|ls|launch|log)|native\s+(?:plan|install)|simulator\s+(?:boot|shutdown)|supabase\s+(?:up|down))\b`)
+var positionalOperation = regexp.MustCompile(`\b(?:lane\s+(?:up|down|ls|launch|log)|native\s+(?:plan|install)|android\s+(?:ls|boot|shutdown|up|status|launch|down|install|capture|input)|simulator\s+(?:boot|shutdown)|supabase\s+(?:up|down))\b`)
 
 // agentTexts are the texts setup and the hook hand to agents: the AGENTS.md
 // block, the routing block agent-check writes into a client's instructions,
@@ -199,6 +199,9 @@ func TestAgentsBlockGivesTheLaneCommandsAsTheCLIParsesThem(t *testing.T) {
 	for _, phrase := range []string{
 		"`rndevtools lane --operation up --worktree <app directory>`",
 		"`rndevtools lane --operation launch --worktree <app directory> --restart`",
+		"`rndevtools android --operation ls`",
+		"`rndevtools android --operation up --worktree <app directory>`",
+		"`rndevtools android --operation down --worktree <app directory>`",
 		// RN Devtools picks the device unless the user named one.
 		"Leave out `--udid` unless the user named a device",
 		// Expo CLI's default command is start.
@@ -301,6 +304,35 @@ func TestTheLanesSkillDocumentsRestartAndTheDeviceChoice(t *testing.T) {
 	for _, stale := range []string{"new lane's first launch", "A new lane does this", "relaunches without terminating the app", "`completed: false`"} {
 		if strings.Contains(flat, stale) {
 			t.Errorf("the lanes skill still says %q", stale)
+		}
+	}
+}
+
+func TestTheSkillsLeaveTheBackendAndTheEnvFilesToTheUser(t *testing.T) {
+	// D9: an agent reports a .env or lane.envNames problem and asks, never
+	// edits, copies or invents a value, and switches a lane's backend or drops
+	// a listed name only on the user's word. A required lane's yield reason in
+	// lane --operation ls fits no row of the lanes skill's error table, so the
+	// paragraph above the table carries the rule for it.
+	for skill, phrases := range map[string][]string{
+		"rndevtools-lanes": {
+			"The app's `.env` files hold the user's values: never edit, copy, or replace one, whatever an error says",
+			"When the local backend sets a name the app lists, switch the lane's `--backend` or drop the name from `lane.envNames` only on the user's word.",
+			"Switch the backend only on their word, take the name out of `lane.envNames` only once they agree, and leave the `.env` files to them.",
+		},
+		"rndevtools-supabase": {
+			"Ask the user before you change a lane's `--backend` or its `lane.envNames`, and leave the app's `.env` files to them.",
+		},
+	} {
+		content, err := skillFiles.ReadFile("skills/" + skill + "/SKILL.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		flat := strings.Join(strings.Fields(string(content)), " ")
+		for _, phrase := range phrases {
+			if !strings.Contains(flat, phrase) {
+				t.Errorf("the %s skill lacks %q", skill, phrase)
+			}
 		}
 	}
 }

@@ -7,12 +7,16 @@ import {
 } from './simulator-config';
 
 describe('simulatorTools', () => {
-	it('gives every tool its own shortcut digit, 1–9 in sidebar order', () => {
+	it('preserves shortcuts 1–9 and assigns Shift+E to Android', () => {
 		const shortcuts = simulatorTools.map((tool) => tool.shortcut);
 		expect(new Set(shortcuts).size).toBe(shortcuts.length);
-		expect(shortcuts).toEqual(shortcuts.map((_, index) => index + 1));
+		expect(simulatorTools.find((tool) => tool.id === 'android')?.shortcut).toBe(
+			'E'
+		);
+		const digits = shortcuts.filter((key) => typeof key === 'number');
+		expect(digits).toEqual(digits.map((_, index) => index + 1));
 		// Electron owns 0, so nothing may bind it.
-		expect(shortcuts.every((digit) => digit >= 1 && digit <= 9)).toBe(true);
+		expect(digits.every((digit) => digit >= 1 && digit <= 9)).toBe(true);
 	});
 
 	it('lists the groups in order, each tool contiguous with its group', () => {

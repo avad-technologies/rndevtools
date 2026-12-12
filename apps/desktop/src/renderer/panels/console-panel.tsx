@@ -164,7 +164,7 @@ export function ConsolePanel() {
 			{
 				id: 'message',
 				header: 'Message',
-				minWidth: 420,
+				minWidth: 176,
 				cell: (entry) => (
 					<div className="min-w-0 py-0.5">
 						<div className="truncate font-mono text-xs text-(--foreground)">
@@ -183,9 +183,9 @@ export function ConsolePanel() {
 			{
 				id: 'source',
 				header: 'Source',
-				width: 140,
+				width: 104,
 				cell: (entry) => (
-					<span className="truncate text-xs text-(--muted)">
+					<span className="block truncate text-xs text-(--muted)">
 						{entry.scope ?? entry.source ?? 'application'}
 					</span>
 				),

@@ -1,0 +1,45 @@
+/* Show one keyboard focus ring around the entire search group. */
+.supabase-panel .search-field__group:has(input:focus-visible) {
+	outline: 2px solid var(--focus);
+	outline-offset: 1px;
+}
+
+.supabase-panel .search-field__group input:focus-visible {
+	outline: none;
+}
+
+.supabase-panel .supabase-settings {
+	padding-bottom: 0;
+	scroll-padding-bottom: 76px;
+}
+
+.supabase-panel .supabase-action-row + .supabase-section > .panel-disclosure {
+	border-top: 0;
+	margin-top: 0;
+}
+
+.supabase-panel .supabase-row-line {
+	font-family: inherit;
+	font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 1080px) {
+	.supabase-panel .supabase-detail {
+		padding: 16px;
+	}
+
+	.supabase-panel .supabase-detail .sim-detail-heading {
+		flex-wrap: wrap;
+		gap: 8px 12px;
+	}
+
+	.supabase-panel .supabase-action-row {
+		margin: 10px 0 0;
+		padding-bottom: 10px;
+	}
+}
+
+/* The shared action notice would otherwise cover Apply and Reset. */
+.desktop-body:has(.supabase-panel .supabase-settings-footer) + :is([role='status'], [role='alert']) {
+	bottom: 76px;
+}

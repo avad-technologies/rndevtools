@@ -130,6 +130,7 @@ function handlerTimeoutMs(command: AgentCliCommand): number {
 		return MAX_REQUEST_TIMEOUT_MS;
 	}
 	if (
+		command.kind === 'android' ||
 		command.kind === 'native' ||
 		(command.kind === 'lane' &&
 			(command.operation === 'up' || command.operation === 'launch'))

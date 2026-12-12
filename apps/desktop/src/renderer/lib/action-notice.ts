@@ -42,6 +42,8 @@ const SIMULATOR_NOTICES: readonly ActionNoticeRuntime[] = ['simulator'];
 const SIMULATOR_TOOL_NOTICES: Partial<
 	Record<SimulatorToolId, readonly ActionNoticeRuntime[]>
 > = {
+	// Android displays its own result inline. Do not carry over iOS notices.
+	android: [],
 	automation: ['recipe'],
 	slimming: ['slimming'],
 	// Track repository… runs through the lane runtime.

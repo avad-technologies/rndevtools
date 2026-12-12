@@ -100,8 +100,8 @@ type SimulatorOnboardingIpcDependencies = {
 		>['permission']
 	) => Promise<void>;
 	revealAgentCli: () => Promise<void>;
-	/** Runs `rndevtools setup` and returns its per-file outcome lines. */
-	setupAgentCli: () => Promise<string[]>;
+	/** Returns the setup report, or undefined when the user cancels in main. */
+	setupAgentCli: (event: IpcMainInvokeEvent) => Promise<string[] | undefined>;
 	checkAgentSetup?: (request: AgentSetupRequest) => Promise<AgentSetupResult>;
 };
 
@@ -169,7 +169,15 @@ export function createSimulatorOnboardingIpcHandlers({
 					});
 				}
 				if (operation.kind === 'agentCli.setup') {
-					const summary = await setupAgentCli();
+					const summary = await setupAgentCli(event);
+					if (!summary) {
+						return simulatorOnboardingReceiptSchema.parse({
+							actionId: operation.actionId,
+							kind: operation.kind,
+							completed: false,
+							cancelled: true,
+						});
+					}
 					return simulatorOnboardingReceiptSchema.parse({
 						actionId: operation.actionId,
 						kind: operation.kind,

@@ -32,7 +32,7 @@ func TestCatalogInvariants(t *testing.T) {
 		}
 	}
 
-	// v0.14.0 adds five slimmable labels; assistantd, gamed, and sharingd
+	// v0.16.0 keeps all v0.14.0 slimmable labels. assistantd, gamed, and sharingd
 	// remain restore-only. The managed universe is 173 + 3.
 	if len(ManagedServiceIDs()) != 176 {
 		t.Fatalf("managed allowlist count = %d, want 176", len(ManagedServiceIDs()))
@@ -94,7 +94,7 @@ func TestProjectionMatchesPinnedUpstreamDesiredSets(t *testing.T) {
 	}
 }
 
-func TestPUMDPresetsPreserveDeclaredDevelopmentCapabilities(t *testing.T) {
+func TestBundledPresetsPreserveDeclaredDevelopmentCapabilities(t *testing.T) {
 	criticalServices := []string{
 		"com.apple.apsd",          // push notifications
 		"com.apple.swcd",          // universal links
@@ -134,7 +134,7 @@ func TestBuiltInProfilesAreTheThreeApprovedImmutablePresets(t *testing.T) {
 	}
 }
 
-func TestPUMDPresetsKeepPersistentLaunchdJobsEnabledAndRestorable(t *testing.T) {
+func TestBundledPresetsKeepPersistentLaunchdJobsEnabledAndRestorable(t *testing.T) {
 	kept := []string{
 		"com.apple.MapKit.SnapshotService",
 		"com.apple.siri.acousticsignature",

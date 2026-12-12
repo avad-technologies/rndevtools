@@ -298,10 +298,12 @@ function StackRow({ row }: { row: SupabaseStackRow }) {
 			</span>
 			<div className="supabase-row">
 				<div className="supabase-row-top">
-					<strong className="supabase-row-title">{row.title}</strong>
+					<strong title={row.title} className="supabase-row-title">
+						{row.title}
+					</strong>
 					{row.holder ? <RowHolder holder={row.holder} /> : null}
 				</div>
-				<span className="supabase-row-line">
+				<span className="supabase-row-line" title={row.line2}>
 					{row.parts.map((part, index) => (
 						<span className={`is-${part.tone}`} key={part.text}>
 							{index > 0 ? ' · ' : ''}

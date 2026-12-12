@@ -5,6 +5,7 @@ import {
 	DatabaseZap,
 	Gauge,
 	Layers3,
+	MonitorSmartphone,
 	Settings2,
 	Smartphone,
 	Waypoints,
@@ -13,6 +14,7 @@ import type { ComponentType } from 'react';
 
 export type SimulatorToolId =
 	| 'fleet'
+	| 'android'
 	| 'actions'
 	| 'slimming'
 	| 'captures'
@@ -31,16 +33,15 @@ export type SimulatorToolDefinition = {
 	id: SimulatorToolId;
 	label: string;
 	icon: ComponentType<{ className?: string }>;
-	shortcut: number;
+	// Letter shortcuts use Shift with the platform modifier.
+	shortcut: number | 'E';
 	group: SimulatorToolGroup;
 	/** A short release-stage tag beside the label, such as Alpha. */
 	tag?: string;
 };
 
 /**
- * The sidebar sections in order. Tools are listed in the order below and
- * their shortcuts count up across the sections, so the digits read 1–9 from
- * top to bottom.
+ * Keep the established digits in order. Electron reserves 0 for zoom reset.
  */
 export const SIMULATOR_TOOL_GROUPS: readonly {
 	id: SimulatorToolGroup;
@@ -57,6 +58,13 @@ export const simulatorTools: SimulatorToolDefinition[] = [
 		label: 'Simulators',
 		icon: Smartphone,
 		shortcut: 1,
+		group: 'simulator',
+	},
+	{
+		id: 'android',
+		label: 'Android',
+		icon: MonitorSmartphone,
+		shortcut: 'E',
 		group: 'simulator',
 	},
 	{

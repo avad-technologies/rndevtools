@@ -39,19 +39,38 @@ export function shellWord(value: string): string {
 		: `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+// Recoveries must preserve the selected backend even when a long path is omitted.
+function laneFlags(lane: Pick<Lane, 'environment' | 'backendPolicy'>): string {
+	const environment =
+		lane.environment === 'development'
+			? ''
+			: ` --environment ${lane.environment}`;
+	const backend =
+		lane.backendPolicy && lane.backendPolicy !== 'auto'
+			? ` --backend ${lane.backendPolicy}`
+			: '';
+	return environment + backend;
+}
+
 /**
  * The lane up that brings `lane` back, or starts a new lane for its app once
  * it is gone: its app directory and, unless it is the default, its
  * environment.
  */
 export function laneUpCommand(
-	lane: Pick<Lane, 'worktreePath' | 'appPath' | 'environment'>
+	lane: Pick<Lane, 'worktreePath' | 'appPath' | 'environment' | 'backendPolicy'>
 ): string {
-	const environment =
-		lane.environment === 'development'
-			? ''
-			: ` --environment ${lane.environment}`;
-	return `rndevtools lane --operation up --worktree ${shellWord(laneAppDirectory(lane))}${environment}`;
+	return `rndevtools lane --operation up --worktree ${shellWord(laneAppDirectory(lane))}${laneFlags(lane)}`;
+}
+
+/**
+ * laneUpCommand with the app directory left for the agent to fill in, for
+ * a text that stays short whatever the path.
+ */
+export function laneUpPlaceholder(
+	lane: Pick<Lane, 'environment' | 'backendPolicy'>
+): string {
+	return `rndevtools lane --operation up --worktree <app directory>${laneFlags(lane)}`;
 }
 
 /**
@@ -81,21 +100,24 @@ export function laneRetryRecovery(
 	const restart = asked.restart ? ' --restart' : '';
 	// A lane up that asked for no launch is retried without one.
 	const opens = laneVerb(asked) === 'launch';
-	const upBare = laneUpCommand(lane);
+	// A required backend is asked for by name: a Metro restart of a lane that
+	// runs auto or required ends a refused ask for it (LaneService
+	// #runningPolicy), so a plain lane up may not ask for it.
+	const upBare = `${laneUpCommand(lane)}${backendFailed ? ' --backend required' : ''}`;
 	const up = `${upBare}${opens ? restart : ' --launch=false'}`;
 	const launch = `rndevtools lane --operation launch --lane-id ${lane.id}`;
 	const log = `\`rndevtools lane --operation log --lane-id ${lane.id}\` shows Metro's output.`;
 	const run = interrupted ? 'Run' : 'Once the cause is fixed, run';
 	if (opens && asked.url === undefined && !lane.scheme) {
-		// A lane reads its scheme from app.json only when it starts, so one
-		// with none never opens its dev client without a URL, however it is
-		// retried, and lane up takes no URL.
+		// A lane reads its scheme from .rndevtools.json lane.ios or app.json
+		// only when it starts, so one with none never opens its dev client
+		// without a URL, however it is retried, and lane up takes no URL.
 		const url = shellWord(laneDevClientLaunchUrl('<scheme>', lane.port));
 		const first =
 			lane.metro === 'stopped' || backendFailed
 				? `, once \`${upBare} --launch=false\` has started ${backendFailed ? 'its backend' : 'Metro'} again`
 				: '';
-		return `Lane ${lane.id} has no URL scheme for its dev client: the worktree's app.json gave none when the lane started, and a lane keeps what it started with. Only a launch with a full URL opens it${first}: \`${launch} --url ${url}${restart}\`, with <scheme> the URL scheme the app registers. Or declare a scheme in app.json and replace the lane: \`rndevtools lane --operation down --lane-id ${lane.id}\`, then \`${upBare}\`. ${log}`;
+		return `Lane ${lane.id} has no URL scheme for its dev client: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, and a lane keeps what it started with. Only a launch with a full URL opens it${first}: \`${launch} --url ${url}${restart}\`, with <scheme> the URL scheme the app registers. Or set lane.ios in .rndevtools.json, or a scheme in app.json, and replace the lane: \`rndevtools lane --operation down --lane-id ${lane.id}\`, then \`${upBare}\`. ${log}`;
 	}
 	if (asked.operation === 'up') {
 		return `The lane keeps its Simulator and port ${lane.port}. ${run} \`${up}\` to ${opens ? 'launch' : 'start'} it again; it starts Metro again first if Metro exited. ${log}`;

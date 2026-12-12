@@ -152,6 +152,10 @@ export function DesktopRuntimeProvider({ children }: { children: ReactNode }) {
 			const capability = desktopActionCapability(tool, command);
 			if (!capability) return `Unsupported desktop action: ${tool}.${command}.`;
 			if (!selectedDevice.info.capabilities.includes(capability)) {
+				if (tool === 'restore')
+					return 'This app version does not support this action.';
+				if (tool === 'camera')
+					return 'This app version does not accept camera fixtures.';
 				return `The selected device does not support ${capability}.`;
 			}
 			if (actionPending) {

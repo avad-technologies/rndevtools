@@ -16,10 +16,6 @@
 			]
 		},
 		"apps/desktop": {
-			"entry": [
-				"scripts/before-build.cjs!",
-				"scripts/after-pack.cjs!"
-			],
 			"project": [
 				"src/**/*.{ts,tsx}!",
 				"src/**/*.css!",

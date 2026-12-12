@@ -215,8 +215,8 @@ describe('header meta and metrics', () => {
 		).toEqual([
 			['Running', '3 / 12', '1 starting'],
 			['Postgres slots', '6 / 32', '26 free'],
-			['Memory', '1.2 GB', 'RSS · measured 5 s ago'],
-			['Disk', '2.1 GB', '1.7 GB is shared cache'],
+			['Memory', '1.2 GB', 'RSS · 5 s ago'],
+			['Disk', '2.1 GB', '1.7 GB cached'],
 		]);
 		expect(metrics.every((metric) => metric.tone === 'default')).toBe(true);
 	});

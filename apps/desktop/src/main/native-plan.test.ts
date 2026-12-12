@@ -3,6 +3,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -111,6 +112,36 @@ describe('runNativePlan', () => {
 		);
 		await expect(node.plan()).resolves.toEqual(plan);
 		expect(readFileSync(seenEnv, 'utf8')).toBe('unset 1 1');
+	});
+
+	it('applies the same declared worktree inputs and credential exclusions as Metro', async () => {
+		vi.stubEnv('EXAMPLE_VARIANT', 'production');
+		vi.stubEnv('EXPO_PUBLIC_UNDECLARED', 'wrong-worktree');
+		vi.stubEnv('EXAMPLE_AUTH_TOKEN', 'upload-credential');
+		writeFileSync(
+			path.join(project, '.rndevtools.json'),
+			JSON.stringify({
+				lane: { envNames: ['EXAMPLE_VARIANT', 'EXPO_PUBLIC_API_URL'] },
+			})
+		);
+		const seen = path.join(root, 'seen');
+		const node = fakeNode(
+			`printf '%s %s %s %s %s' "$EXAMPLE_VARIANT" "$EXPO_PUBLIC_API_URL" "$EXPO_NO_DOTENV" "\${EXPO_PUBLIC_UNDECLARED-unset}" "\${EXAMPLE_AUTH_TOKEN-unset}" > '${seen}'\n${printResult(plan)}`
+		);
+		await expect(node.plan()).rejects.toThrow(/\.env\.local.*EXAMPLE_VARIANT/);
+		expect(() => readFileSync(seen)).toThrow();
+		writeFileSync(
+			path.join(project, '.env.local'),
+			[
+				'EXAMPLE_VARIANT=development',
+				'EXPO_PUBLIC_API_URL=https://example.com',
+				'EXAMPLE_AUTH_TOKEN=upload-credential',
+			].join('\n')
+		);
+		await expect(node.plan()).resolves.toEqual(plan);
+		expect(readFileSync(seen, 'utf8')).toBe(
+			'development https://example.com 1 unset unset'
+		);
 	});
 
 	it("runs the plan without the launching agent session's identity and tokens", async () => {
@@ -232,7 +263,7 @@ describe('runNativePlan', () => {
 		[
 			'an error and exits',
 			`printf '%s\\n' 'Error: Cannot find module' 'API_KEY=example-secret-value' >&2\nexit 2`,
-			/failed: Error: Cannot find module API_KEY=\[REDACTED\]\. Is @expo\/fingerprint installed in the worktree\?$/,
+			/failed: Error: Cannot find module API_KEY=\[REDACTED\]\. Check the worktree's Expo dependencies.*lane.envNames/,
 		],
 	])(
 		'says what went wrong when the script prints %s',
@@ -702,15 +733,182 @@ exports.createFingerprintAsync = async (projectRoot, options) => {
 		).resolves.toMatchObject({
 			fingerprintHash: null,
 			sourceCount: 0,
-			cache: 'miss',
+			cache: 'unknown',
 			provider: { plugin: './provider.cjs' },
 		});
 		expect(() => readFileSync(path.join(root, 'entry-call.json'))).toThrow();
 	});
 
+	it('flags a dynamic development identity that disagrees with the static lane until the worktree overrides it', async () => {
+		const ios = {
+			bundleIdentifier: 'com.example.app.dev',
+			scheme: 'exampledev',
+		};
+		writeFileSync(path.join(root, 'config.json'), JSON.stringify({ ios }));
+		writeFileSync(
+			path.join(root, 'app.json'),
+			JSON.stringify({
+				expo: { ios: { bundleIdentifier: 'com.example.app' } },
+			})
+		);
+		const input = {
+			projectRoot: root,
+			platform: 'ios',
+			configuration: 'Debug',
+		} as const;
+		await expect(run(input)).resolves.toMatchObject({
+			...ios,
+			laneIdentityMismatch: true,
+		});
+		writeFileSync(
+			path.join(root, '.rndevtools.json'),
+			JSON.stringify({ lane: { ios } })
+		);
+		await expect(run(input)).resolves.not.toHaveProperty(
+			'laneIdentityMismatch'
+		);
+	});
+
+	it('does not report an uninspectable provider as a cache miss', async () => {
+		writeModule(
+			'example-cache',
+			'module.exports = { resolveBuildCache() { throw Error("unexpected download") } };'
+		);
+		writeFileSync(
+			path.join(root, 'config.json'),
+			JSON.stringify({
+				buildCacheProvider: { plugin: 'example-cache' },
+			})
+		);
+		await expect(
+			run({ projectRoot: root, platform: 'ios', configuration: 'Debug' })
+		).resolves.toMatchObject({ cache: 'unknown' });
+	});
+
+	function configureDiskCache(cacheDir = 'cache') {
+		for (const name of ['CACHE_DIR', 'ENABLE', 'REMOTE_PLUGIN'])
+			vi.stubEnv(`DISK_CACHE_${name}`, undefined);
+		writeModule(
+			'expo-build-disk-cache',
+			'module.exports = { resolveBuildCache() { throw Error("unexpected cleanup") } };'
+		);
+		writeFileSync(
+			path.join(root, 'package.json'),
+			JSON.stringify({
+				dependencies: { 'expo-dev-client': '^1' },
+			})
+		);
+		const bundleIdentifier = 'com.example.app.dev';
+		writeFileSync(
+			path.join(root, 'config.json'),
+			JSON.stringify({
+				ios: { bundleIdentifier },
+				buildCacheProvider: {
+					plugin: 'expo-build-disk-cache',
+					options: { cacheDir },
+				},
+			})
+		);
+		return {
+			projectRoot: root,
+			platform: 'ios',
+			configuration: 'Debug',
+		} as const;
+	}
+
+	it.each([
+		'package.json',
+		'.disk-cache.json',
+		'disk-cache.yaml',
+		'.disk-cache.yml',
+		'.config/disk-cache.json',
+		'expo-build-disk-cache/disk-cache.yaml',
+	])(
+		'avoids a false disk cache miss when %s can override Expo options',
+		async (file) => {
+			const input = configureDiskCache();
+			const target = path.join(root, file);
+			mkdirSync(path.dirname(target), { recursive: true });
+			const settings = { cacheDir: 'another-cache' };
+			writeFileSync(
+				target,
+				JSON.stringify(
+					file === 'package.json' ? { 'disk-cache': settings } : settings
+				)
+			);
+			const result = await run(input);
+			expect(result.cache).toBe('unknown');
+			expect(result).not.toHaveProperty('artifactPath');
+		}
+	);
+
+	it('treats dangling and escaping directory links as an unverifiable cache', async () => {
+		const input = configureDiskCache('cache/deeper');
+		rmSync(entry, { recursive: true });
+		symlinkSync(path.join(root, 'absent'), entry);
+		await expect(run(input)).resolves.toMatchObject({ cache: 'unknown' });
+		rmSync(entry);
+		symlinkSync(path.dirname(root), entry);
+		await expect(run(input)).resolves.toMatchObject({ cache: 'unknown' });
+		rmSync(entry);
+		await expect(run(input)).resolves.toMatchObject({ cache: 'miss' });
+	});
+
+	it('inspects only the exact local expo-build-disk-cache artifact with a matching Simulator plist', async () => {
+		const input = configureDiskCache();
+		const artifactPath = path.join(
+			entry,
+			'fingerprint.deadbeef.dev-client.app'
+		);
+		const plist = path.join(artifactPath, 'Info.plist');
+		const info = {
+			CFBundleExecutable: 'ExampleApp',
+			CFBundleIdentifier: 'com.example.app.dev',
+			CFBundleSupportedPlatforms: ['iPhoneSimulator'],
+		};
+		const inspect = createNativePlanRunner({
+			toolPath: async () => path.dirname(process.execPath),
+			runCommand: async (command, args) => {
+				expect(command).toBe('/usr/bin/plutil');
+				expect(args.at(-1)).toBe(plist);
+				return { exitCode: 0, stdout: JSON.stringify(info), stderr: '' };
+			},
+		});
+		mkdirSync(path.join(entry, 'fingerprint.another.dev-client.app'));
+		await expect(inspect(input)).resolves.toMatchObject({ cache: 'miss' });
+		mkdirSync(artifactPath);
+		await expect(inspect(input)).resolves.toMatchObject({ cache: 'unknown' });
+		writeFileSync(plist, 'plist');
+		await expect(inspect(input)).resolves.toMatchObject({ cache: 'unknown' });
+		writeFileSync(path.join(artifactPath, 'ExampleApp'), 'binary', {
+			mode: 0o755,
+		});
+		await expect(inspect(input)).resolves.toMatchObject({
+			cache: 'hit',
+			artifactPath,
+		});
+		await expect(
+			inspect({ ...input, configuration: 'Release' })
+		).resolves.toMatchObject({ cache: 'miss' });
+		info.CFBundleSupportedPlatforms = ['iPhoneOS'];
+		await expect(inspect(input)).resolves.toMatchObject({ cache: 'unknown' });
+		info.CFBundleSupportedPlatforms = ['iPhoneSimulator'];
+		info.CFBundleIdentifier = 'com.example.app';
+		await expect(inspect(input)).resolves.toMatchObject({ cache: 'unknown' });
+		rmSync(artifactPath, { recursive: true });
+		symlinkSync(root, artifactPath);
+		await expect(inspect(input)).resolves.toMatchObject({ cache: 'unknown' });
+		vi.stubEnv('DISK_CACHE_ENABLE', 'false');
+		await expect(inspect(input)).resolves.not.toHaveProperty(
+			'provider.cacheEntry'
+		);
+	});
+
 	it.each([
 		['ios', 'Example.app', 'directory', 'hit'],
 		['ios', 'Example.app', 'file', 'miss'],
+		['ios', 'Example.apk', 'file', 'miss'],
+		['ios', 'Example.txt', 'file', 'miss'],
 		['android', 'Example.apk', 'file', 'hit'],
 		['android', 'Example.apk', 'directory', 'miss'],
 		['ios', 'Missing.app', 'missing', 'miss'],

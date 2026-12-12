@@ -77,9 +77,11 @@ final class SimulatorKitInputDriver: SimulatorInputDriving {
     -> SimulatorInputResult
   {
     let started = DispatchTime.now()
+    try cancellation.check()
     try loadCoreSimulator()
     let device = try bootedDevice(udid: request.udid)
-    let transport = try openTransport(for: device)
+    try cancellation.check()
+    let transport = try openTransport(for: device, cancellation: cancellation)
     var delivered = 0
     do {
       try SimulatorInputSequencer.run(
@@ -107,7 +109,9 @@ final class SimulatorKitInputDriver: SimulatorInputDriving {
   /// framework version actually in process (`SimDevice`'s bundle), because that is what talks
   /// to the guest; a `DEVELOPER_DIR` pointing at another Xcode does not change it. An explicit
   /// `RNDEVTOOLS_SIMULATOR_INPUT_TRANSPORT=indigo|dtuhid` overrides the choice for diagnosis.
-  private func openTransport(for device: AnyObject) throws -> any SimulatorInputTransport {
+  private func openTransport(for device: AnyObject, cancellation: any CancellationChecking) throws
+    -> any SimulatorInputTransport
+  {
     let override = ProcessInfo.processInfo.environment["RNDEVTOOLS_SIMULATOR_INPUT_TRANSPORT"]
       .flatMap(SimulatorInputTransportKind.init(rawValue:))
     let selected =
@@ -116,7 +120,9 @@ final class SimulatorKitInputDriver: SimulatorInputDriving {
         coreSimulatorVersion: SimulatorKitInputDriver.loadedCoreSimulatorVersion())
     switch selected {
     case .dtuhid:
-      return try DTUHIDTransport(device: device)
+      return try DTUHIDTransport(device: device, cancellation: cancellation) {
+        self.pause(milliseconds: $0, cancellation: cancellation)
+      }
     case .indigo:
       return try IndigoTransport(device: device, toolkit: loadToolkit(), queue: queue)
     }

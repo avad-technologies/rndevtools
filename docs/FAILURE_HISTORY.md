@@ -12,7 +12,10 @@ private directory with private files. It retains the latest 200 events and up to
 report formats in standard macOS DiagnosticReports folders (including Retired),
 and projects bounded, redacted metadata and stack symbol names. It never stores
 raw memory sections. Oversized files, scan limits, and file-access/storage errors
-are shown in the UI. Unreadable history is preserved instead of overwritten.
+are shown in the UI. A repeat scan or file timestamp change can expose the
+same crash again. The desktop reconciles repeat entries in saved history by
+report source, device, process and capture time. Unreadable history is preserved
+instead of overwritten.
 
 A resource diagnostic (for example, CoreSimulator disk writes with “Action taken:
 none”) is shown as a warning, not proof of a crash. A disappeared Metro adopted

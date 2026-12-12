@@ -75,8 +75,10 @@ describe('actionNoticeRuntimes', () => {
 		expect(actionNoticeRuntimes('connected', 'supabase')).toEqual(['desktop']);
 	});
 
-	it('routes every Simulator tool to at least one runtime', () => {
+	it('routes all tools except the independent Android panel to an action runtime', () => {
+		expect(actionNoticeRuntimes('simulator', 'android')).toEqual([]);
 		for (const tool of simulatorTools) {
+			if (tool.id === 'android') continue;
 			expect(actionNoticeRuntimes('simulator', tool.id).length).toBeGreaterThan(
 				0
 			);

@@ -548,6 +548,30 @@ export function AutomationPanel() {
 		}
 	};
 
+	const isEmpty =
+		!recipeRuntime.isLoading &&
+		!draft &&
+		recipeSummaries.length === 0 &&
+		definitionLoad.kind !== 'error';
+	const recipeActions = (
+		<>
+			<Button
+				size="sm"
+				variant={isEmpty ? 'primary' : 'secondary'}
+				onPress={createRecipe}
+			>
+				<Plus className="h-3.5 w-3.5" /> New recipe
+			</Button>
+			<Button
+				isDisabled={!recipeRuntime.isBridgeAvailable}
+				size="sm"
+				variant="secondary"
+				onPress={() => void importRecipe()}
+			>
+				<Import className="h-3.5 w-3.5" /> Import
+			</Button>
+		</>
+	);
 	return (
 		<section className="panel-root recipe-panel">
 			<PanelHeader
@@ -587,325 +611,332 @@ export function AutomationPanel() {
 					{localError}
 				</PanelNotice>
 			) : null}
-			<Toolbar>
-				<SearchControl
-					ariaLabel="Search recipes"
-					placeholder="Search recipes"
-					value={query}
-					onChange={setQuery}
-				/>
-				<span className="sim-toolbar-meta">
-					{visibleRecipes.length} recipes
-				</span>
-				<div className="sim-toolbar-spacer" />
-				<Button size="sm" variant="secondary" onPress={createRecipe}>
-					<Plus className="h-3.5 w-3.5" /> New recipe
-				</Button>
-				<Button
-					isDisabled={!recipeRuntime.isBridgeAvailable}
-					size="sm"
-					variant="secondary"
-					onPress={() => void importRecipe()}
-				>
-					<Import className="h-3.5 w-3.5" /> Import
-				</Button>
-				<Button
-					isDisabled={!draft}
-					size="sm"
-					variant="secondary"
-					onPress={duplicateRecipe}
-				>
-					<Copy className="h-3.5 w-3.5" /> Duplicate
-				</Button>
-				<Button
-					isDisabled={!canSave}
-					size="sm"
-					variant="primary"
-					onPress={() => void saveDraft()}
-				>
-					<Save className="h-3.5 w-3.5" /> Save
-				</Button>
-			</Toolbar>
-			<div className="sim-automation-layout recipe-workspace">
-				<section className="sim-list-pane recipe-catalog">
-					{recipeRuntime.isLoading && recipeSummaries.length === 0 ? (
-						<div className="recipe-loading-state" role="status">
-							<LoaderCircle className="h-4 w-4 animate-spin" /> Loading recipes…
-						</div>
-					) : (
-						<DenseVirtualList
-							ariaLabel="Recipe catalog"
-							emptyDescription="Create a recipe or import a JSON file."
-							emptyTitle={query ? 'No recipes match' : 'No recipes yet'}
-							items={visibleRecipes}
-							getId={(summary) => summary.id}
-							dependencies={[dirtyRecipeIds]}
-							rowHeight={72}
-							selectedId={selectedRecipeId ?? undefined}
-							textValue={(summary) => `${summary.name} ${summary.id}`}
-							onSelect={(summary) => {
-								setSelectedRecipeId(summary.id);
-								setView('definition');
-								setLocalError(null);
-							}}
-							renderItem={(summary) => (
-								<RecipeRow
-									dirty={drafts[summary.id]?.dirty ?? false}
-									summary={summary}
-								/>
-							)}
+			{isEmpty ? (
+				<div className="flex flex-1 items-center overflow-auto">
+					<EmptyPanel
+						title="Create your first recipe"
+						description="Group Simulator actions into a sequence you can run again. You can also import a saved recipe from a JSON file."
+						icon={<FileJson />}
+						action={<div className="flex gap-2">{recipeActions}</div>}
+					/>
+				</div>
+			) : (
+				<>
+					<Toolbar>
+						<SearchControl
+							ariaLabel="Search recipes"
+							placeholder="Search recipes"
+							value={query}
+							onChange={setQuery}
 						/>
-					)}
-				</section>
-				<section className="sim-scenario-detail recipe-editor-pane panel-scroll">
-					{definitionLoad.kind === 'loading' && !draft ? (
-						<div className="recipe-loading-state" role="status">
-							<LoaderCircle className="h-4 w-4 animate-spin" /> Loading
-							definition…
-						</div>
-					) : definitionLoad.kind === 'error' && !draft ? (
-						<EmptyPanel
-							compact
-							description={definitionLoad.error}
-							icon={<TriangleAlert />}
-							title="Definition unavailable"
-						/>
-					) : draft ? (
-						<>
-							<RecipeEditorHeader
-								dirty={selectedEntry?.dirty ?? false}
-								draft={draft}
-								issues={validationIssues.length}
-								selectedView={view}
-								onChange={updateDraft}
-								onViewChange={setView}
-							/>
-							{view === 'definition' ? (
-								<div className="recipe-definition-body">
-									<div className="recipe-lane-toolbar">
-										<fieldset
-											className="recipe-segmented-control"
-											aria-label="Recipe lane"
-										>
-											<Button
-												aria-pressed={selectedLane === 'steps'}
-												size="sm"
-												variant={
-													selectedLane === 'steps' ? 'secondary' : 'ghost'
-												}
-												onPress={() => setSelectedLane('steps')}
-											>
-												<Play className="h-3 w-3" /> Run · {draft.steps.length}
-											</Button>
-											<Button
-												aria-pressed={selectedLane === 'teardown'}
-												size="sm"
-												variant={
-													selectedLane === 'teardown' ? 'secondary' : 'ghost'
-												}
-												onPress={() => setSelectedLane('teardown')}
-											>
-												<RotateCcw className="h-3 w-3" /> Cleanup ·{' '}
-												{draft.teardown.length}
-											</Button>
-										</fieldset>
-										<div className="recipe-add-step">
-											<NativeSelect fullWidth={false} variant="secondary">
-												<NativeSelect.Trigger
-													aria-label="Step type"
-													value={paletteKind}
-													onChange={(event) =>
-														setPaletteKind(
-															event.currentTarget.value as RecipeStepKind
-														)
-													}
-												>
-													{RECIPE_STEP_PALETTE.map((item) => (
-														<NativeSelect.Option
-															key={item.kind}
-															value={item.kind}
-														>
-															{item.label}
-														</NativeSelect.Option>
-													))}
-													<NativeSelect.Indicator>
-														<ChevronDown className="h-3 w-3" />
-													</NativeSelect.Indicator>
-												</NativeSelect.Trigger>
-											</NativeSelect>
-											<Button
-												isDisabled={totalStepCount >= MAX_RECIPE_STEPS}
-												size="sm"
-												variant="secondary"
-												onPress={addStep}
-											>
-												<Plus className="h-3 w-3" /> Add
-											</Button>
-										</div>
-									</div>
-									<p className="recipe-lane-note">
-										{selectedLane === 'steps'
-											? 'Run steps execute in order for each exact target.'
-											: 'Cleanup executes after completion, failure, cancellation, or interruption.'}
-										<span>
-											{totalStepCount} / {MAX_RECIPE_STEPS} total
-										</span>
-									</p>
-									<ExecutionRail
-										issues={validationIssues}
-										lane={selectedLane}
-										selectedStepId={selectedStepId}
-										steps={activeSteps}
-										onSelect={setSelectedStepId}
-									/>
-									{selectedStep ? (
-										<>
-											<div className="recipe-step-actions">
-												<Button
-													aria-label="Move step up"
-													isDisabled={selectedStepIndex <= 0}
-													isIconOnly
-													size="sm"
-													variant="ghost"
-													onPress={() => moveSelectedStep(-1)}
-												>
-													<ArrowUp className="h-3.5 w-3.5" />
-												</Button>
-												<Button
-													aria-label="Move step down"
-													isDisabled={
-														selectedStepIndex >= activeSteps.length - 1
-													}
-													isIconOnly
-													size="sm"
-													variant="ghost"
-													onPress={() => moveSelectedStep(1)}
-												>
-													<ArrowDown className="h-3.5 w-3.5" />
-												</Button>
-												<Button
-													size="sm"
-													variant="danger"
-													onPress={removeSelectedStep}
-												>
-													<Trash2 className="h-3 w-3" /> Remove step
-												</Button>
-											</div>
-											<RecipeStepEditor
-												issues={validationIssues}
-												path={`${selectedLane}.${selectedStepIndex}`}
-												step={selectedStep}
-												onChange={replaceSelectedStep}
-											/>
-										</>
-									) : (
-										<EmptyPanel
-											compact
-											description="Add a typed step to this lane. A recipe must contain at least one run step."
-											icon={<Layers3 />}
-											title="This lane is empty"
-										/>
-									)}
-									{validationIssues.length > 0 ? (
-										<RecipeValidationSummary issues={validationIssues} />
-									) : null}
+						<span className="sim-toolbar-meta">
+							{visibleRecipes.length} recipes
+						</span>
+						<div className="sim-toolbar-spacer" />
+						{recipeActions}
+						<Button
+							isDisabled={!draft}
+							size="sm"
+							variant="secondary"
+							onPress={duplicateRecipe}
+						>
+							<Copy className="h-3.5 w-3.5" /> Duplicate
+						</Button>
+						<Button
+							isDisabled={!canSave}
+							size="sm"
+							variant="primary"
+							onPress={() => void saveDraft()}
+						>
+							<Save className="h-3.5 w-3.5" /> Save
+						</Button>
+					</Toolbar>
+					<div className="sim-automation-layout recipe-workspace">
+						<section className="sim-list-pane recipe-catalog">
+							{recipeRuntime.isLoading && recipeSummaries.length === 0 ? (
+								<div className="recipe-loading-state" role="status">
+									<LoaderCircle className="h-4 w-4 animate-spin" /> Loading
+									recipes…
 								</div>
 							) : (
-								<EvidenceView
-									evidenceLoad={evidenceLoad}
-									run={selectedRun}
-									onExport={(evidenceId) =>
-										void recipeRuntime.runFileOperation({
-											kind: 'evidence.export',
-											evidenceId,
-										})
-									}
+								<DenseVirtualList
+									ariaLabel="Recipe catalog"
+									emptyDescription="Create a recipe or import a JSON file."
+									emptyTitle={query ? 'No recipes match' : 'No recipes yet'}
+									items={visibleRecipes}
+									getId={(summary) => summary.id}
+									dependencies={[dirtyRecipeIds]}
+									rowHeight={72}
+									selectedId={selectedRecipeId ?? undefined}
+									textValue={(summary) => `${summary.name} ${summary.id}`}
+									onSelect={(summary) => {
+										setSelectedRecipeId(summary.id);
+										setView('definition');
+										setLocalError(null);
+									}}
+									renderItem={(summary) => (
+										<RecipeRow
+											dirty={drafts[summary.id]?.dirty ?? false}
+											summary={summary}
+										/>
+									)}
 								/>
 							)}
-						</>
-					) : (
-						<EmptyPanel
-							action={
-								<Button size="sm" variant="primary" onPress={createRecipe}>
-									<Plus className="h-3.5 w-3.5" /> Create recipe
-								</Button>
-							}
-							description="Save a sequence of simulator actions to run again."
-							icon={<FileJson />}
-							title="Select or create a recipe"
-						/>
-					)}
-				</section>
-				{draft ? (
-					<aside className="sim-automation-inspector recipe-run-inspector panel-scroll">
-						<RunInspector
-							activeRun={activeRun}
-							activeRunUnknownSlimmingStatuses={
-								activeRunUnknownSlimmingStatuses
-							}
-							approval={approval}
-							canRun={canRun}
-							concurrency={concurrency}
-							concurrencyValid={concurrencyValid}
-							draft={draft}
-							isDirty={selectedEntry?.dirty ?? false}
-							runs={runsForRecipe}
-							selectedRun={selectedRun}
-							summary={selectedSummary}
-							targetUdids={targetUdids}
-							devices={simulatorRuntime.state.devices}
-							onCancel={(runId) => void recipeRuntime.cancelRun(runId)}
-							onApprove={(run, acknowledgement) =>
-								void approvePendingRun(run, acknowledgement)
-							}
-							onConcurrencyChange={setConcurrency}
-							onExportRecipe={() =>
-								draft
-									? void recipeRuntime.runFileOperation({
-											kind: 'recipe.export',
-											recipeId: draft.id,
-										})
-									: undefined
-							}
-							onRun={() => void startRun()}
-							onSelectRun={(runId) => {
-								setSelectedRunId(runId);
-								setView('evidence');
-							}}
-							onToggleTarget={toggleTarget}
-						/>
-						<div className="recipe-inspector-footer-actions">
-							<ConfirmAction
-								confirmLabel={
-									persistedById.has(selectedRecipeId ?? '')
-										? 'Continue'
-										: 'Discard draft'
-								}
-								description={
-									persistedById.has(selectedRecipeId ?? '')
-										? 'The desktop will open a second native warning bound to this exact recipe before deleting its local definition. Run evidence remains separate.'
-										: 'Discard this unsaved in-memory draft. It has never been written to local recipe storage.'
-								}
-								isDisabled={!draft}
-								title={
-									persistedById.has(selectedRecipeId ?? '')
-										? 'Delete saved recipe?'
-										: 'Discard draft?'
-								}
-								triggerIcon={<Trash2 className="h-3 w-3" />}
-								triggerLabel={
-									persistedById.has(selectedRecipeId ?? '')
-										? 'Delete recipe'
-										: 'Discard draft'
-								}
-								triggerVariant="ghost"
-								tone="danger"
-								onConfirm={() => void removeSelectedRecipe()}
-							/>
-						</div>
-					</aside>
-				) : null}
-			</div>
+						</section>
+						<section className="sim-scenario-detail recipe-editor-pane panel-scroll">
+							{definitionLoad.kind === 'loading' && !draft ? (
+								<div className="recipe-loading-state" role="status">
+									<LoaderCircle className="h-4 w-4 animate-spin" /> Loading
+									definition…
+								</div>
+							) : definitionLoad.kind === 'error' && !draft ? (
+								<EmptyPanel
+									compact
+									description={definitionLoad.error}
+									icon={<TriangleAlert />}
+									title="Definition unavailable"
+								/>
+							) : draft ? (
+								<>
+									<RecipeEditorHeader
+										dirty={selectedEntry?.dirty ?? false}
+										draft={draft}
+										issues={validationIssues.length}
+										selectedView={view}
+										onChange={updateDraft}
+										onViewChange={setView}
+									/>
+									{view === 'definition' ? (
+										<div className="recipe-definition-body">
+											<div className="recipe-lane-toolbar">
+												<fieldset
+													className="recipe-segmented-control"
+													aria-label="Recipe lane"
+												>
+													<Button
+														aria-pressed={selectedLane === 'steps'}
+														size="sm"
+														variant={
+															selectedLane === 'steps' ? 'secondary' : 'ghost'
+														}
+														onPress={() => setSelectedLane('steps')}
+													>
+														<Play className="h-3 w-3" /> Run ·{' '}
+														{draft.steps.length}
+													</Button>
+													<Button
+														aria-pressed={selectedLane === 'teardown'}
+														size="sm"
+														variant={
+															selectedLane === 'teardown'
+																? 'secondary'
+																: 'ghost'
+														}
+														onPress={() => setSelectedLane('teardown')}
+													>
+														<RotateCcw className="h-3 w-3" /> Cleanup ·{' '}
+														{draft.teardown.length}
+													</Button>
+												</fieldset>
+												<div className="recipe-add-step">
+													<NativeSelect fullWidth={false} variant="secondary">
+														<NativeSelect.Trigger
+															aria-label="Step type"
+															value={paletteKind}
+															onChange={(event) =>
+																setPaletteKind(
+																	event.currentTarget.value as RecipeStepKind
+																)
+															}
+														>
+															{RECIPE_STEP_PALETTE.map((item) => (
+																<NativeSelect.Option
+																	key={item.kind}
+																	value={item.kind}
+																>
+																	{item.label}
+																</NativeSelect.Option>
+															))}
+															<NativeSelect.Indicator>
+																<ChevronDown className="h-3 w-3" />
+															</NativeSelect.Indicator>
+														</NativeSelect.Trigger>
+													</NativeSelect>
+													<Button
+														isDisabled={totalStepCount >= MAX_RECIPE_STEPS}
+														size="sm"
+														variant="secondary"
+														onPress={addStep}
+													>
+														<Plus className="h-3 w-3" /> Add
+													</Button>
+												</div>
+											</div>
+											<p className="recipe-lane-note">
+												{selectedLane === 'steps'
+													? 'Run steps execute in order for each exact target.'
+													: 'Cleanup executes after completion, failure, cancellation, or interruption.'}
+												<span>
+													{totalStepCount} / {MAX_RECIPE_STEPS} total
+												</span>
+											</p>
+											<ExecutionRail
+												issues={validationIssues}
+												lane={selectedLane}
+												selectedStepId={selectedStepId}
+												steps={activeSteps}
+												onSelect={setSelectedStepId}
+											/>
+											{selectedStep ? (
+												<>
+													<div className="recipe-step-actions">
+														<Button
+															aria-label="Move step up"
+															isDisabled={selectedStepIndex <= 0}
+															isIconOnly
+															size="sm"
+															variant="ghost"
+															onPress={() => moveSelectedStep(-1)}
+														>
+															<ArrowUp className="h-3.5 w-3.5" />
+														</Button>
+														<Button
+															aria-label="Move step down"
+															isDisabled={
+																selectedStepIndex >= activeSteps.length - 1
+															}
+															isIconOnly
+															size="sm"
+															variant="ghost"
+															onPress={() => moveSelectedStep(1)}
+														>
+															<ArrowDown className="h-3.5 w-3.5" />
+														</Button>
+														<Button
+															size="sm"
+															variant="danger"
+															onPress={removeSelectedStep}
+														>
+															<Trash2 className="h-3 w-3" /> Remove step
+														</Button>
+													</div>
+													<RecipeStepEditor
+														issues={validationIssues}
+														path={`${selectedLane}.${selectedStepIndex}`}
+														step={selectedStep}
+														onChange={replaceSelectedStep}
+													/>
+												</>
+											) : (
+												<EmptyPanel
+													compact
+													description="Add a typed step to this lane. A recipe must contain at least one run step."
+													icon={<Layers3 />}
+													title="This lane is empty"
+												/>
+											)}
+											{validationIssues.length > 0 ? (
+												<RecipeValidationSummary issues={validationIssues} />
+											) : null}
+										</div>
+									) : (
+										<EvidenceView
+											evidenceLoad={evidenceLoad}
+											run={selectedRun}
+											onExport={(evidenceId) =>
+												void recipeRuntime.runFileOperation({
+													kind: 'evidence.export',
+													evidenceId,
+												})
+											}
+										/>
+									)}
+								</>
+							) : (
+								<EmptyPanel
+									action={
+										<Button size="sm" variant="primary" onPress={createRecipe}>
+											<Plus className="h-3.5 w-3.5" /> Create recipe
+										</Button>
+									}
+									description="Save a sequence of simulator actions to run again."
+									icon={<FileJson />}
+									title="Select or create a recipe"
+								/>
+							)}
+						</section>
+						{draft ? (
+							<aside className="sim-automation-inspector recipe-run-inspector panel-scroll">
+								<RunInspector
+									activeRun={activeRun}
+									activeRunUnknownSlimmingStatuses={
+										activeRunUnknownSlimmingStatuses
+									}
+									approval={approval}
+									canRun={canRun}
+									concurrency={concurrency}
+									concurrencyValid={concurrencyValid}
+									draft={draft}
+									isDirty={selectedEntry?.dirty ?? false}
+									runs={runsForRecipe}
+									selectedRun={selectedRun}
+									summary={selectedSummary}
+									targetUdids={targetUdids}
+									devices={simulatorRuntime.state.devices}
+									onCancel={(runId) => void recipeRuntime.cancelRun(runId)}
+									onApprove={(run, acknowledgement) =>
+										void approvePendingRun(run, acknowledgement)
+									}
+									onConcurrencyChange={setConcurrency}
+									onExportRecipe={() =>
+										draft
+											? void recipeRuntime.runFileOperation({
+													kind: 'recipe.export',
+													recipeId: draft.id,
+												})
+											: undefined
+									}
+									onRun={() => void startRun()}
+									onSelectRun={(runId) => {
+										setSelectedRunId(runId);
+										setView('evidence');
+									}}
+									onToggleTarget={toggleTarget}
+								/>
+								<div className="recipe-inspector-footer-actions">
+									<ConfirmAction
+										confirmLabel={
+											persistedById.has(selectedRecipeId ?? '')
+												? 'Continue'
+												: 'Discard draft'
+										}
+										description={
+											persistedById.has(selectedRecipeId ?? '')
+												? 'The desktop will open a second native warning bound to this exact recipe before deleting its local definition. Run evidence remains separate.'
+												: 'Discard this unsaved in-memory draft. It has never been written to local recipe storage.'
+										}
+										isDisabled={!draft}
+										title={
+											persistedById.has(selectedRecipeId ?? '')
+												? 'Delete saved recipe?'
+												: 'Discard draft?'
+										}
+										triggerIcon={<Trash2 className="h-3 w-3" />}
+										triggerLabel={
+											persistedById.has(selectedRecipeId ?? '')
+												? 'Delete recipe'
+												: 'Discard draft'
+										}
+										triggerVariant="ghost"
+										tone="danger"
+										onConfirm={() => void removeSelectedRecipe()}
+									/>
+								</div>
+							</aside>
+						) : null}
+					</div>
+				</>
+			)}
 		</section>
 	);
 }

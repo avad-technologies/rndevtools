@@ -22,6 +22,7 @@ import {
 	type LaneBackendEnsureInput,
 	type LaneBackendEnsureResult,
 	type LaneBackendLateAttach,
+	laneBackendYieldedSummary,
 } from './service-ports';
 
 /**
@@ -39,6 +40,10 @@ import {
  */
 
 const MAX_REASON = 1_024;
+
+type LaneEnsure = LaneBackendEnsureInput & {
+	readonly isCurrent: () => boolean;
+};
 
 export type SupabaseLaneEnv = Readonly<{
 	env: Readonly<Record<string, string>>;
@@ -140,14 +145,54 @@ function laneRefusalSummary(
 }
 
 /**
+ * Refusals for an app that has no local backend here: no project, local
+ * Supabase off for its repository, or a stack RN Devtools only observes.
+ */
+const NO_BACKEND_REASONS: ReadonlySet<SupabaseEnsureRefusal['reason']> =
+	new Set(['no-project', 'off', 'not-managed']);
+
+/** The policy's mapped names that the lane's app lists in lane.envNames. */
+function listedNames(
+	engine: SupabaseEngine,
+	input: LaneBackendEnsureInput
+): string[] {
+	if (!input.declaredEnvNames?.length) return [];
+	const declared = new Set(input.declaredEnvNames);
+	return engine
+		.policySnapshot()
+		.policy.appEnv.map((entry) => entry.name)
+		.filter((name) => declared.has(name));
+}
+
+/**
+ * Metro takes a name the lane's app lists from the app's .env.local, so the
+ * backend serves such a lane nothing, does not hold a stack for it, and a
+ * boot restores no hold for it (yieldLane).
+ */
+function yieldedAnswer(
+	engine: SupabaseEngine,
+	input: LaneBackendEnsureInput,
+	options: { off?: boolean } = {}
+): LaneBackendLateAttach | undefined {
+	if (input.policy === 'off') return undefined;
+	const names = listedNames(engine, input);
+	if (names.length === 0) return undefined;
+	if (input.laneId) engine.yieldLane(input.laneId);
+	return { summary: laneBackendYieldedSummary(input.policy, names, options) };
+}
+
+/**
  * The summary and values for a stack that serves the lane now. An app
  * dotenv file that defines a mapped name wins over Metro's value in Expo's
  * dev bundles: `auto` still gets the values with a warning, `required`
- * gets none and fails.
+ * gets none and fails. An ask whose app lists a mapped name in
+ * lane.envNames yields before any stack starts (yieldedAnswer). An answer
+ * that comes later never yields: a newer ask may have been served since,
+ * and the lane service yields for its latest ask (#readBackend).
  */
 function servedAnswer(
 	engine: SupabaseEngine,
-	input: LaneBackendEnsureInput,
+	input: LaneEnsure,
 	result: Extract<SupabaseEnsureResult, { kind: 'ready' }>
 ): LaneBackendLateAttach {
 	const policy = engine.policySnapshot().policy;
@@ -181,7 +226,9 @@ function servedAnswer(
 		endpoints?.apiUrl !== undefined && isLoopbackHttpUrl(endpoints.apiUrl)
 			? endpoints.apiUrl
 			: undefined;
-	if (input.laneId) {
+	// A superseded caller still receives its answer. It must not update
+	// the new attachment's fingerprint or the Simulator's last stack.
+	if (input.laneId && input.isCurrent()) {
 		engine.laneServed(input.laneId, lane.fingerprint);
 		if (engine.noteServedSimulator(result.stackId, input.laneId)) {
 			warnings.add('previous-session-on-simulator');
@@ -189,12 +236,20 @@ function servedAnswer(
 	}
 	if (shadowed.length > 0) {
 		warnings.add('dotenv-shadowed');
-		const [first] = shadowed;
-		const where = first
-			? `${first.file.replace(`${result.facts.realWorktreePath}/`, '')}:${first.line} sets ${first.name}`
-			: 'An app .env file sets a mapped name';
+		// Every name the app's .env files set over the lane's, then every
+		// place: one taken out alone would be refused again for the next.
+		// The remedy and its names, eight at most, come first, so the bound
+		// cuts only places.
+		const names = [...new Set(shadowed.map((variable) => variable.name))];
+		const where = shadowed
+			.map(
+				(variable) =>
+					`${variable.file.replace(`${result.facts.realWorktreePath}/`, '')}:${variable.line} sets ${variable.name}`
+			)
+			.join(', ');
+		const one = names.length === 1;
 		const text = reasonText(
-			`${where}; Expo reads it instead of the lane's value. Remove it from the app's .env files.`
+			`Remove ${names.join(', ')} from the app's .env files, where Expo reads ${one ? 'it' : 'them'} instead of the lane's ${one ? 'value' : 'values'}: ${where}.`
 		);
 		if (input.policy === 'required') {
 			return {
@@ -232,12 +287,12 @@ function servedAnswer(
 
 function answerFor(
 	engine: SupabaseEngine,
-	input: LaneBackendEnsureInput,
+	input: LaneEnsure,
 	result: SupabaseEnsureResult
 ): LaneBackendLateAttach {
 	if (result.kind === 'ready') return servedAnswer(engine, input, result);
 	// A lane the backend refuses does not hold the stack.
-	if (input.laneId) engine.detachLane(input.laneId);
+	if (input.laneId && input.isCurrent()) engine.detachLane(input.laneId);
 	return { summary: laneRefusalSummary(input.policy, result) };
 }
 
@@ -260,7 +315,7 @@ function failedAnswer(
  */
 export async function ensureSupabaseForLane(
 	engine: SupabaseEngine,
-	input: LaneBackendEnsureInput,
+	input: LaneEnsure,
 	signal?: AbortSignal
 ): Promise<LaneBackendEnsureResult> {
 	if (input.policy === 'off') {
@@ -284,6 +339,13 @@ export async function ensureSupabaseForLane(
 		};
 	}
 	if (!engine.policySnapshot().enabled) {
+		// A lane whose app lists a mapped name yields while local Supabase is
+		// off too: the boot that turning it on brings gives no stack a hold
+		// for it, and the lane service takes the backend's values out of a
+		// Metro that still has them, as at any yield. Its text says that the
+		// local backend needs local Supabase on as well.
+		const yielded = yieldedAnswer(engine, input, { off: true });
+		if (yielded) return { summary: yielded.summary };
 		return {
 			summary: summary(input.policy, 'skipped', {
 				reason: 'disabled',
@@ -307,7 +369,26 @@ export async function ensureSupabaseForLane(
 			input.worktreePath,
 			input.appPath
 		);
+		if (!input.isCurrent()) {
+			return failedAnswer(
+				input.policy,
+				'This lane no longer needs this backend request.'
+			);
+		}
 		const refused = engine.preflight(facts);
+		// A lane whose app lists a mapped name needs no stack, so it yields
+		// before anything starts and before a refusal of its ask that may
+		// pass (a git operation, a pinned port): the lane service then takes
+		// the backend's values out of a Metro that still has them. An app with
+		// no backend here is answered as any such app.
+		if (!refused || !NO_BACKEND_REASONS.has(refused.reason)) {
+			// Local Supabase turned off as the worktree was read: the text says
+			// to turn it on, as above.
+			const yielded = yieldedAnswer(engine, input, {
+				off: refused?.reason === 'disabled',
+			});
+			if (yielded) return { summary: yielded.summary };
+		}
 		if (refused || !facts?.expectedStackId) {
 			if (input.laneId) engine.detachLane(input.laneId);
 			return {
@@ -384,7 +465,7 @@ export async function ensureSupabaseForLane(
 			`Supabase lane ensure failed: ${error instanceof Error ? error.name : 'error'}`
 		);
 		// A lane without a backend holds nothing.
-		if (input.laneId) engine.detachLane(input.laneId);
+		if (input.laneId && input.isCurrent()) engine.detachLane(input.laneId);
 		return {
 			summary: failedAnswer(
 				input.policy,
@@ -397,10 +478,11 @@ export async function ensureSupabaseForLane(
 /**
  * The answer from what main already knows, for a Metro restart asking with
  * waitMs 0: the lane's attached stack when it runs, or the job starting it.
+ * A lane whose app lists a mapped name yields at once, job or not.
  */
 function fromRecords(
 	engine: SupabaseEngine,
-	input: LaneBackendEnsureInput
+	input: LaneEnsure
 ): LaneBackendEnsureResult | undefined {
 	if (!input.laneId) return undefined;
 	const attachment = engine.attachment(input.laneId);
@@ -411,6 +493,8 @@ function fromRecords(
 		.stacks.find((candidate) => candidate.id === stackId);
 	const facts = engine.factsForStack(stackId);
 	if (!stack || !facts) return undefined;
+	const yielded = yieldedAnswer(engine, input);
+	if (yielded) return { summary: yielded.summary };
 	if (
 		stack.state === 'running' ||
 		stack.state === 'partial' ||

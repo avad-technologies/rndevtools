@@ -16,7 +16,13 @@ import {
 	formatDuration,
 	SimulatorMetric,
 } from '@/components/simulator-ui';
-import { Badge, PanelHeader, PanelNotice, StatusPill } from '@/components/ui';
+import {
+	Badge,
+	EmptyPanel,
+	PanelHeader,
+	PanelNotice,
+	StatusPill,
+} from '@/components/ui';
 import { nextActionId, type WithoutActionId } from '@/lib/runtime-action';
 import type {
 	BuildInsight,
@@ -133,7 +139,7 @@ export function BuildInsightsPanel() {
 		state.builds.find((build) => build.id === selectedBuildId) ??
 		state.builds[0] ??
 		null;
-	const isBusy = action !== null;
+	const isBusy = action !== null || isLoading;
 	const execute = (
 		operation: BuildInsightsOperationInput,
 		successMessage: string
@@ -146,37 +152,39 @@ export function BuildInsightsPanel() {
 			successMessage
 		);
 
+	const addSources = (
+		<>
+			<Button
+				isDisabled={!bridge || isBusy}
+				size="sm"
+				variant={selectedBuild ? 'secondary' : 'primary'}
+				onPress={() =>
+					execute({ kind: 'build.import-xcresult' }, 'Build result imported.')
+				}
+			>
+				<FilePlus2 className="h-3.5 w-3.5" /> Import result
+			</Button>
+			<Button
+				isDisabled={!bridge || isBusy}
+				size="sm"
+				variant="secondary"
+				onPress={() =>
+					execute(
+						{ kind: 'build.add-watch-root' },
+						'DerivedData scan root added.'
+					)
+				}
+			>
+				<FolderSearch className="h-3.5 w-3.5" /> Add build folder
+			</Button>
+		</>
+	);
 	return (
 		<section className="panel-root build-insights-panel">
 			<PanelHeader
 				actions={
 					<div className="sim-header-action-group">
-						<Button
-							isDisabled={!bridge || isBusy}
-							size="sm"
-							variant="secondary"
-							onPress={() =>
-								execute(
-									{ kind: 'build.import-xcresult' },
-									'Build result imported.'
-								)
-							}
-						>
-							<FilePlus2 className="h-3.5 w-3.5" /> Import result
-						</Button>
-						<Button
-							isDisabled={!bridge || isBusy}
-							size="sm"
-							variant="secondary"
-							onPress={() =>
-								execute(
-									{ kind: 'build.add-watch-root' },
-									'DerivedData scan root added.'
-								)
-							}
-						>
-							<FolderSearch className="h-3.5 w-3.5" /> Add build folder
-						</Button>
+						{selectedBuild ? addSources : null}
 						<Button
 							aria-label="Refresh local build results"
 							isDisabled={!bridge || isBusy}
@@ -199,89 +207,109 @@ export function BuildInsightsPanel() {
 			/>
 			{!bridge ? (
 				<PanelNotice title="Build Insights bridge unavailable." tone="danger">
-					The narrow Build Insights bridge is unavailable. Reopen the updated
-					desktop app; this renderer never reads local paths directly.
+					Reopen RN Devtools to connect to your local build history.
 				</PanelNotice>
 			) : null}
-			{message ? (
-				<PanelNotice
-					title={message.kind === 'error' ? 'Build action failed.' : 'Done.'}
-					tone={message.kind === 'error' ? 'danger' : 'info'}
-				>
+			{message?.kind === 'error' ? (
+				<PanelNotice title="Build action failed." tone="danger">
 					{message.text}
 				</PanelNotice>
+			) : message ? (
+				<div className="panel-info-note" role="status">
+					{message.text}
+				</div>
 			) : null}
-			<div className="sim-metric-grid">
-				<SimulatorMetric
-					detail="All retained builds"
-					icon={<Clock3 className="h-4 w-4" />}
-					label="Median"
-					value={formatOptionalDuration(state.stats.medianDurationMs)}
-				/>
-				<SimulatorMetric
-					detail="75th percentile"
-					icon={<Gauge className="h-4 w-4" />}
-					label="p75"
-					value={formatOptionalDuration(state.stats.p75DurationMs)}
-				/>
-				<SimulatorMetric
-					detail="95th percentile"
-					icon={<AlertTriangle className="h-4 w-4" />}
-					label="p95"
-					value={formatOptionalDuration(state.stats.p95DurationMs)}
-				/>
-				<SimulatorMetric
-					detail="Completed in the last 7 days"
-					icon={<Activity className="h-4 w-4" />}
-					label="7-day average"
-					value={formatOptionalDuration(state.stats.sevenDayAverageMs)}
-				/>
-			</div>
-			<div className="sim-build-layout">
-				<section className="sim-list-pane">
-					<header className="sim-subpane-header">
-						<span>Build history</span>
-						<code>{isLoading ? 'indexing…' : state.builds.length}</code>
-					</header>
-					<DenseVirtualList
-						ariaLabel="Build history"
-						className="sim-build-list"
-						emptyDescription="Import an .xcresult file or choose a DerivedData folder."
-						emptyTitle="No local build results"
-						items={state.builds}
-						getId={(build) => build.id}
-						rowHeight={68}
-						selectedId={selectedBuild?.id}
-						textValue={(build) => `${build.name} ${build.scheme ?? ''}`}
-						onSelect={(build) => setSelectedBuildId(build.id)}
-						renderItem={(build) => <BuildRow build={build} />}
-					/>
-				</section>
-				<section className="sim-build-detail panel-scroll">
-					{selectedBuild ? (
-						<BuildDetail
-							build={selectedBuild}
-							state={state}
-							onExport={(format) =>
-								execute(
-									{ kind: 'build.export', format },
-									`Build history exported as ${format.toUpperCase()}.`
-								)
-							}
+			{selectedBuild ? (
+				<>
+					<div className="sim-metric-grid">
+						<SimulatorMetric
+							detail="All retained builds"
+							icon={<Clock3 className="h-4 w-4" />}
+							label="Median"
+							value={formatOptionalDuration(state.stats.medianDurationMs)}
 						/>
-					) : (
-						<EmptyBuildDetail
-							state={state}
-							onExport={(format) =>
-								execute(
-									{ kind: 'build.export', format },
-									`Build history exported as ${format.toUpperCase()}.`
-								)
-							}
+						<SimulatorMetric
+							detail="75th percentile"
+							icon={<Gauge className="h-4 w-4" />}
+							label="p75"
+							value={formatOptionalDuration(state.stats.p75DurationMs)}
 						/>
-					)}
-				</section>
-			</div>
+						<SimulatorMetric
+							detail="95th percentile"
+							icon={<AlertTriangle className="h-4 w-4" />}
+							label="p95"
+							value={formatOptionalDuration(state.stats.p95DurationMs)}
+						/>
+						<SimulatorMetric
+							detail="Completed in the last 7 days"
+							icon={<Activity className="h-4 w-4" />}
+							label="7-day average"
+							value={formatOptionalDuration(state.stats.sevenDayAverageMs)}
+						/>
+					</div>
+					<div className="sim-build-layout">
+						<section className="sim-list-pane">
+							<header className="sim-subpane-header">
+								<span>Build history</span>
+								<code>{isLoading ? 'indexing…' : state.builds.length}</code>
+							</header>
+							<DenseVirtualList
+								ariaLabel="Build history"
+								className="sim-build-list"
+								emptyDescription="Import an .xcresult file or choose a DerivedData folder."
+								emptyTitle="No local build results"
+								items={state.builds}
+								getId={(build) => build.id}
+								rowHeight={68}
+								selectedId={selectedBuild?.id}
+								textValue={(build) => `${build.name} ${build.scheme ?? ''}`}
+								onSelect={(build) => setSelectedBuildId(build.id)}
+								renderItem={(build) => <BuildRow build={build} />}
+							/>
+						</section>
+						<section className="sim-build-detail panel-scroll">
+							<BuildDetail
+								build={selectedBuild}
+								state={state}
+								onExport={(format) =>
+									execute(
+										{ kind: 'build.export', format },
+										`Build history exported as ${format.toUpperCase()}.`
+									)
+								}
+							/>
+						</section>
+					</div>
+				</>
+			) : isLoading ? (
+				<div className="m-auto text-sm text-(--muted)" role="status">
+					Reading build history…
+				</div>
+			) : (
+				<div className="flex min-h-0 flex-1 flex-col overflow-auto">
+					<div className="flex flex-1 items-center">
+						<EmptyPanel
+							icon={<PackageCheck />}
+							title={
+								state.sources.length
+									? 'No builds found'
+									: 'Review your Xcode builds'
+							}
+							description={
+								state.sources.length
+									? 'Refresh after your next build, or import a result directly.'
+									: 'Import an .xcresult bundle to see build time, warnings and errors. Add a DerivedData folder to compare builds over time.'
+							}
+							action={<div className="flex gap-2">{addSources}</div>}
+						/>
+					</div>
+					{state.sources.length ? (
+						<div className="sim-build-report">
+							<SourcesAndActivity state={state} />
+						</div>
+					) : null}
+				</div>
+			)}
 		</section>
 	);
 }
@@ -357,26 +385,6 @@ function BuildDetail({
 					<p>{classification.detail}</p>
 				</div>
 			</section>
-			<SourcesAndActivity state={state} />
-			<ExportActions onExport={onExport} />
-		</div>
-	);
-}
-
-function EmptyBuildDetail({
-	state,
-	onExport,
-}: {
-	state: BuildInsightsState;
-	onExport: (format: 'csv' | 'json') => void;
-}) {
-	return (
-		<div className="sim-build-report">
-			<div className="sim-empty-preview">
-				<PackageCheck className="h-5 w-5" />
-				<strong>Build evidence appears here</strong>
-				<span>Select a build to review its duration and errors.</span>
-			</div>
 			<SourcesAndActivity state={state} />
 			<ExportActions onExport={onExport} />
 		</div>

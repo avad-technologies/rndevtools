@@ -58,6 +58,7 @@ import {
 import {
 	MainOnlyCredentials,
 	parseSupabaseStackDestroy,
+	parseSupabaseStackInstall,
 	parseSupabaseStackList,
 	parseSupabaseStackLogs,
 	parseSupabaseStackPrepare,
@@ -397,6 +398,8 @@ export type SupabaseEnsureResult =
 type SupabaseEnsureRequest = Readonly<{
 	requestedBy: JobRequester;
 	createdBy: SupabaseStackRecord['createdBy'];
+	/** An abandoned agent wait must not acquire a hold on the shared flight. */
+	agentSignal?: AbortSignal;
 	/** An agent's session or worktree hold, added once the stack runs. */
 	hold?: SupabaseStoredHold | undefined;
 	/** Caller scope for an explicit agent up, never inferred from lane attachments. */
@@ -599,6 +602,10 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	readonly #pathChecks = new Map<string, SupabasePathCheck>();
 	#heads = new Map<string, Readonly<{ ref: string; since: number }>>();
 	readonly #attachments = new Map<string, LaneAttachment>();
+	/** Only the latest in-flight ensure for a lane can change its hold. */
+	readonly #laneEnsures = new Map<string, symbol>();
+	/** Lanes whose latest ensure yielded to their app (yieldLane). */
+	readonly #yieldedLanes = new Set<string>();
 	readonly #cliChanged = new Set<string>();
 	readonly #stackFolders = new Map<string, boolean>();
 	readonly #interests = new Map<string, SupabaseInterest>();
@@ -2440,6 +2447,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			agent?: DeviceHolder | undefined;
 		}>
 	): void {
+		this.#yieldedLanes.delete(attachment.laneId);
 		const existing = this.#attachments.get(attachment.laneId);
 		const same = existing?.stackId === attachment.stackId;
 		this.#attachments.set(attachment.laneId, {
@@ -2551,6 +2559,31 @@ export class SupabaseEngine implements SupabaseServiceApi {
 
 	/** Lane down: drops the lane's hold without waiting; idempotent. */
 	detachLane(laneId: string): void {
+		// A refused ensure detaches a lane that still runs: its yield stays.
+		if (!this.#lanes().some((lane) => lane.id === laneId)) {
+			this.#yieldedLanes.delete(laneId);
+		}
+		this.#dropAttachment(laneId);
+	}
+
+	/**
+	 * A lane whose app lists a mapped name takes it from its .env.local: it
+	 * holds no stack, and a boot restores no attachment for it until an
+	 * ensure serves it again (attachLane), or it is detached once gone.
+	 */
+	yieldLane(laneId: string): void {
+		this.#yieldedLanes.add(laneId);
+		this.#dropAttachment(laneId);
+	}
+
+	/** Whether the lane yielded and no ensure has served it since. */
+	laneYielded(laneId: string): boolean {
+		return this.#yieldedLanes.has(laneId);
+	}
+
+	#dropAttachment(laneId: string): void {
+		// Lane down can precede the initial worktree lookup and attachment.
+		this.#laneEnsures.delete(laneId);
 		if (!this.#attachments.delete(laneId)) return;
 		this.markDirty();
 		if (this.#active) this.#schedule('holds', 0, () => this.reconcileHolds());
@@ -2569,11 +2602,17 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	/**
 	 * Restore only an explicit durable backend choice, on the lane's own app
 	 * and current branch. An off or legacy lane must not gain a backend hold
-	 * just because its environment defaults to auto.
+	 * just because its environment defaults to auto, nor a lane that yielded.
 	 */
 	#deriveLaneAttachments(): void {
 		for (const lane of this.#lanes()) {
-			if (this.#attachments.has(lane.id) || lane.metro === 'stopped') continue;
+			if (
+				this.#attachments.has(lane.id) ||
+				this.#yieldedLanes.has(lane.id) ||
+				lane.metro === 'stopped'
+			) {
+				continue;
+			}
 			if (lane.backendPolicy !== 'auto' && lane.backendPolicy !== 'required') {
 				continue;
 			}
@@ -2633,7 +2672,10 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	}
 
 	/** Marks lanes whose Metro has older values than the stack serves now. */
-	#markLanesStale(stackId: string): void {
+	#markLanesStale(
+		stackId: string,
+		reason: 'status' | 'ports-moved' = 'status'
+	): void {
 		const env = supabaseLaneEnv(
 			this.policySnapshot().policy.appEnv,
 			this.endpointsOf(stackId),
@@ -2643,7 +2685,9 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		for (const attachment of this.#attachments.values()) {
 			if (
 				attachment.stackId === stackId &&
-				attachment.envFingerprint !== undefined &&
+				// A restored Metro has no fingerprint. A confirmed port move
+				// still requires its owner to refresh it.
+				(attachment.envFingerprint !== undefined || reason === 'ports-moved') &&
 				attachment.envFingerprint !== env.fingerprint
 			) {
 				attachment.needsMetroRestart = true;
@@ -2661,6 +2705,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			);
 			if (!lane && !attachment.pending) {
 				// The lane is gone without a detach (a crash, a store edit).
+				this.#laneEnsures.delete(attachment.laneId);
 				this.#attachments.delete(attachment.laneId);
 				continue;
 			}
@@ -3014,7 +3059,8 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	/** Stop with any validated binary, then start again with the worktree's own. */
 	restartWithWorktreeCli(
 		view: SupabaseStackView,
-		requestedBy: JobRequester
+		requestedBy: JobRequester,
+		deferMetroRestarts = false
 	): Promise<
 		Readonly<{ jobId: string; done: Promise<SupabaseEngineJobOutcome> }>
 	> {
@@ -3062,6 +3108,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 								stackId: view.id,
 								mode: 'resume',
 								exclusions: this.exclusionsFor(view.id),
+								deferMetroRestarts,
 							},
 							job
 						);
@@ -3216,6 +3263,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 					});
 				}
 				for (const attachment of this.attachmentsOf(fromId)) {
+					this.#laneEnsures.delete(attachment.laneId);
 					this.attachLane({ ...attachment, stackId: target });
 				}
 				stops.push(fromId);
@@ -3674,6 +3722,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			eager?: boolean | undefined;
 			createdBy?: SupabaseStackRecord['createdBy'] | undefined;
 			skipLane?: string | undefined;
+			deferMetroRestarts?: boolean;
 			/** Checked before each spawn; a refusal records nothing (nothing ran). */
 			precondition?:
 				| (() => Promise<ClassifiedSupabaseError | undefined>)
@@ -3696,9 +3745,20 @@ export class SupabaseEngine implements SupabaseServiceApi {
 				),
 			};
 		}
+		// CLI v3 --stack accepts names. An unknown ID on start would create
+		// a named stack, so resume only from this worktree's current branch.
+		const fromProject =
+			cli.dialect.gate !== 'unsupported' && cli.dialect.selector === '--stack';
+		if (
+			fromProject &&
+			input.stackId !== undefined &&
+			input.stackId !== facts.expectedStackId
+		) {
+			return { ok: false, error: this.errorView(supabaseBranchMovedError()) };
+		}
 		const leasedPorts = await this.#startOverrides(facts);
 		const operation: SupabaseCliOperation =
-			input.mode === 'create' || input.stackId === undefined
+			fromProject || input.mode === 'create' || input.stackId === undefined
 				? {
 						kind: 'stack.start',
 						workdir: detection.projectRoot,
@@ -3715,7 +3775,9 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		const delays: number[] = [...BUSY_RETRY_DELAYS_MS];
 		let partialRetried = false;
 		let portRetried = false;
-		const check = input.precondition;
+		const check =
+			input.precondition ??
+			(fromProject ? () => this.#stillOnHead(facts) : undefined);
 		const refused = { value: false };
 		const precondition = check
 			? async () => {
@@ -3784,8 +3846,13 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			this.#endpoints.set(start.id, start.publicEndpoints);
 		}
 		if (start.endpointChanges.some((change) => change.endpoint === 'api')) {
-			this.#markLanesStale(start.id);
-			this.restartAttachedMetro(start.id, 'ports-moved', input.skipLane);
+			this.#markLanesStale(start.id, 'ports-moved');
+			// An agent's shared start must not restart every attached session.
+			// Its lane gets fresh values from ensureForLane, or supabase up
+			// restarts the caller's own stale Metros after verification.
+			if (!input.deferMetroRestarts) {
+				this.restartAttachedMetro(start.id, 'ports-moved', input.skipLane);
+			}
 		}
 		this.markDirty();
 		return { ok: true, stackId: start.id };
@@ -4122,6 +4189,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		this.#holds.delete(stackId);
 		this.exportPaths.delete(stackId);
 		for (const attachment of this.attachmentsOf(stackId)) {
+			this.#laneEnsures.delete(attachment.laneId);
 			this.#attachments.delete(attachment.laneId);
 		}
 		this.markDirty();
@@ -4189,8 +4257,8 @@ export class SupabaseEngine implements SupabaseServiceApi {
 	}
 
 	/**
-	 * `stack prepare --runtime native` on a managed worktree, then a stop of
-	 * the stack it registered: the services are downloaded once.
+	 * CLI v3 installs artifacts without creating a stack. CLI v2 prepares
+	 * a stack, which needs to be stopped afterwards.
 	 */
 	async prepareStep(
 		facts: SupabaseWorktreeFacts,
@@ -4209,6 +4277,38 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			};
 		}
 		job.step('download', 'current');
+		if (cli.dialect.gate !== 'unsupported' && cli.dialect.features.install) {
+			const installed = await this.#runLifecycle(
+				cli,
+				{ kind: 'stack.install', workdir: detection.projectRoot },
+				parseSupabaseStackInstall,
+				job,
+				{ label: 'prepare', precondition: () => this.#stillOnHead(facts) }
+			);
+			if (!installed.ok) {
+				const error = this.errorView(installed.error);
+				job.step('download', 'failed', error.title);
+				return { ok: false, error };
+			}
+			job.step('download', 'done');
+			this.#cache = { state: 'warm', measuredAt: this.now() };
+			return { ok: true };
+		}
+		// Legacy prepare registers an owner and stops it afterwards. Never
+		// let that stop a live stack or a stack this desktop does not own.
+		const expected = facts.expectedStackId;
+		if (
+			!expected ||
+			this.isLive(expected) ||
+			(this.entry(expected) && !this.stackStore.record(expected))
+		) {
+			const error = supabaseDesktopError(
+				'refused',
+				'Pre-download needs an unused worktree or a stopped managed stack.'
+			);
+			job.step('download', 'failed', error.title);
+			return { ok: false, error };
+		}
 		const outcome = await this.#runLifecycle(
 			cli,
 			{
@@ -4218,7 +4318,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			},
 			parseSupabaseStackPrepare,
 			job,
-			{ label: 'prepare' }
+			{ label: 'prepare', precondition: () => this.#stillOnHead(facts) }
 		);
 		if (!outcome.ok) {
 			const error = this.errorView(outcome.error);
@@ -4227,6 +4327,9 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		}
 		job.step('download', 'done');
 		const stackId = outcome.value.id;
+		if (stackId !== expected) {
+			return { ok: false, error: this.errorView(supabaseBranchMovedError()) };
+		}
 		if (!this.stackStore.record(stackId)) {
 			await this.stackStore.upsertRecord({
 				id: stackId,
@@ -4291,11 +4394,10 @@ export class SupabaseEngine implements SupabaseServiceApi {
 			);
 		}
 		if (facts.mode.value === 'observed') {
-			const code: SupabaseEnsureRefusal['agentCode'] = !detection.stackFlag
-				.optedIn
-				? 'stack_flag_missing'
-				: detection.configConflict
-					? 'config_conflict'
+			const code: SupabaseEnsureRefusal['agentCode'] = detection.configConflict
+				? 'config_conflict'
+				: !detection.stackFlag.optedIn
+					? 'stack_flag_missing'
 					: facts.cli && !facts.cli.ok
 						? 'cli_missing'
 						: 'cli_unverified';
@@ -4402,7 +4504,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 				else tracked.listeners.add(request.onJob);
 			}
 			const result = await flight;
-			if (result.kind === 'ready') {
+			if (result.kind === 'ready' && !request.agentSignal?.aborted) {
 				await this.#applyEnsureHolds(result.stackId, request);
 			}
 			return result;
@@ -4561,7 +4663,8 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		if (status?.owner === 'reachable' && status.releaseMismatch) {
 			const restart = await this.restartWithWorktreeCli(
 				{ id: stackId, record, entry, facts },
-				request.requestedBy
+				request.requestedBy,
+				request.createdBy.via === 'agent'
 			);
 			onJob(restart.jobId);
 			const outcome = await restart.done;
@@ -4832,6 +4935,7 @@ export class SupabaseEngine implements SupabaseServiceApi {
 					this.policySnapshot().policy.eagerLanes,
 				createdBy: input.request.createdBy,
 				skipLane: input.request.lane?.laneId,
+				deferMetroRestarts: input.request.createdBy.via === 'agent',
 				// The id was named from HEAD before this waited its turn, and the
 				// CLI names it from HEAD again when it runs.
 				precondition: () => this.#stillOnHead(input.facts),
@@ -5132,7 +5236,20 @@ export class SupabaseEngine implements SupabaseServiceApi {
 		input: LaneBackendEnsureInput,
 		signal?: AbortSignal
 	): Promise<LaneBackendEnsureResult> {
-		return ensureSupabaseForLane(this, input, signal);
+		const { laneId } = input;
+		const token = Symbol();
+		if (laneId) this.#laneEnsures.set(laneId, token);
+		const isCurrent = () => !laneId || this.#laneEnsures.get(laneId) === token;
+		const answer = ensureSupabaseForLane(this, { ...input, isCurrent }, signal);
+		// The first answer can be 'starting'. Keep its authority until the
+		// late answer settles, without delaying the caller or the next ensure.
+		if (laneId) {
+			const release = () => {
+				if (isCurrent()) this.#laneEnsures.delete(laneId);
+			};
+			void answer.then((result) => result.lateAttach).then(release, release);
+		}
+		return answer;
 	}
 
 	runAgentOperation(

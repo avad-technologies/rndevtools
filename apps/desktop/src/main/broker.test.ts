@@ -760,6 +760,37 @@ describe('DesktopBroker', () => {
 		localPreview.close(1000, 'local preview accepted');
 	});
 
+	it('accepts the Android emulator alias only for its exact native loopback destination', async () => {
+		const broker = new DesktopBroker({
+			port: 40_000 + Math.floor(Math.random() * 20_000),
+		});
+		brokers.push(broker);
+		await broker.start();
+		const port = broker.getState().broker.port;
+		const alias = `10.0.2.2:${port}`;
+		const url = `ws://127.0.0.1:${port}/device`;
+		const connect = (host: string, origin: string, browser = false) =>
+			new Promise<WebSocket>((resolve, reject) => {
+				const client = new WebSocket(url, {
+					origin,
+					headers: {
+						Host: host,
+						...(browser ? { 'Sec-Fetch-Site': 'cross-site' } : {}),
+					},
+				});
+				client.once('open', () => resolve(client));
+				client.once('error', reject);
+			});
+		await expect(connect(alias, 'http://10.0.2.2:80')).rejects.toThrow('403');
+		await expect(connect('localhost', `http://${alias}`)).rejects.toThrow(
+			'403'
+		);
+		await expect(connect(alias, `http://${alias}`, true)).rejects.toThrow(
+			'403'
+		);
+		const socket = await connect(alias, `http://${alias}`);
+		socket.close();
+	});
 	it('accepts a fresh sequence when the same app session reconnects', async () => {
 		const port = 40_000 + Math.floor(Math.random() * 20_000);
 		const broker = new DesktopBroker({ port, includeDemoDevice: false });

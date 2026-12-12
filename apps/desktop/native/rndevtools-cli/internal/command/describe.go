@@ -180,8 +180,8 @@ func coerceArgument(kind fieldKind, raw any) (any, error) {
 
 // attachAgent embeds the owning agent session into lane up/launch commands when
 // the caller did not already provide one. Every request also carries the agent
-// on its envelope; this copy is what the lane itself records. Supabase holds
-// come from the envelope alone: its command carries no agent field.
+// on its envelope; this copy is what the lane itself records. Android and Supabase
+// take their session identity from the envelope alone.
 func attachAgent(kind protocol.Command, command map[string]any, lookup func(string) string) {
 	if kind != protocol.CommandLane {
 		return
@@ -194,7 +194,7 @@ func attachAgent(kind protocol.Command, command map[string]any, lookup func(stri
 	}
 }
 
-// LongOperationTimeout is the socket deadline for lane and native calls.
+// LongOperationTimeout is the socket deadline for lane, Android, and native calls.
 // Booting a Simulator and waiting for Metro, or fingerprinting a worktree with
 // Expo's tooling, can exceed the default deadline. Setup gives Codex the same
 // per-call MCP timeout so the client does not give up before the CLI does.
@@ -214,7 +214,7 @@ const (
 // waitDefaultMilliseconds is the desktop's wait when timeoutMs is absent.
 const waitDefaultMilliseconds = 30_000
 
-// deriveTimeout gives the long-running commands (lane, native, wait) the
+// deriveTimeout gives the long-running commands (lane, Android, native, wait) the
 // socket headroom they need, and Supabase calls their own deadlines, unless
 // the caller set one explicitly.
 func deriveTimeout(kind protocol.Command, command map[string]any, timeout time.Duration, explicit bool) time.Duration {
@@ -222,7 +222,7 @@ func deriveTimeout(kind protocol.Command, command map[string]any, timeout time.D
 		return timeout
 	}
 	switch kind {
-	case protocol.CommandLane, protocol.CommandNative:
+	case protocol.CommandLane, protocol.CommandAndroid, protocol.CommandNative:
 		if LongOperationTimeout > timeout {
 			return LongOperationTimeout
 		}

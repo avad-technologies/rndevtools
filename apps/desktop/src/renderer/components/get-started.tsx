@@ -12,7 +12,12 @@ import {
 	Waypoints,
 } from 'lucide-react';
 import { type ComponentType, useMemo, useState } from 'react';
-import { openSetup, setChecklistHidden, useOnboarding } from '@/lib/onboarding';
+import {
+	closeSetup,
+	openSetup,
+	setChecklistHidden,
+	useOnboarding,
+} from '@/lib/onboarding';
 import {
 	type GetStartedTask,
 	type GetStartedTaskId,
@@ -52,6 +57,7 @@ function runTask(id: GetStartedTaskId): void {
 			openSetup('app');
 			return;
 		case 'boot-simulator':
+			closeSetup();
 			window.location.hash = 'simulator/fleet';
 			return;
 		case 'start-lane':
@@ -80,6 +86,7 @@ export function useGetStarted() {
 		() =>
 			getStartedTasks({
 				capability: simulator.state.capability,
+				nativeStatus: simulator.state.native.status,
 				repositories: lanes.state.repositories,
 				worktreeCount: lanes.state.worktrees.length,
 				bootedCount: simulator.state.devices.filter(
@@ -87,10 +94,10 @@ export function useGetStarted() {
 				).length,
 				// The browser preview's in-memory device is not an app of yours.
 				appSessionCount:
-					desktop.state?.devices.filter(
-						(device) => device.status !== 'simulated'
-					).length ?? 0,
-				laneCount: lanes.state.lanes.length,
+					desktop.state?.devices.filter((device) => device.status === 'online')
+						.length ?? 0,
+				laneCount: lanes.state.lanes.filter((lane) => lane.metro === 'ready')
+					.length,
 				supabase: supabase.availability.platform.supported
 					? { running: supabase.capacity.running }
 					: undefined,
@@ -99,11 +106,12 @@ export function useGetStarted() {
 			}),
 		[
 			simulator.state.capability,
+			simulator.state.native.status,
 			simulator.state.devices,
 			simulator.state.captures.length,
 			lanes.state.repositories,
 			lanes.state.worktrees.length,
-			lanes.state.lanes.length,
+			lanes.state.lanes,
 			desktop.state?.devices,
 			supabase.availability.platform.supported,
 			supabase.capacity.running,
@@ -111,6 +119,27 @@ export function useGetStarted() {
 		]
 	);
 	return { tasks, progress: getStartedProgress(tasks) };
+}
+
+export function SetupTasks() {
+	const { tasks } = useGetStarted();
+	const basics = tasks.filter((task) => task.group === 'start');
+	const { done, total } = getStartedProgress(basics);
+	return (
+		<div className="setup-ready">
+			<div className="setup-list-head">
+				<strong>Getting started</strong>
+				<span>
+					{done} of {total} ready
+				</span>
+			</div>
+			<ul>
+				{basics.map((task) => (
+					<TaskRow key={task.id} task={task} onRun={runTask} />
+				))}
+			</ul>
+		</div>
+	);
 }
 
 function TaskRow({
@@ -150,7 +179,7 @@ function TaskRow({
 	);
 }
 
-export function ProgressBar({ done, total }: { done: number; total: number }) {
+function ProgressBar({ done, total }: { done: number; total: number }) {
 	return (
 		<span aria-hidden="true" className="get-started-bar">
 			<span
@@ -168,15 +197,19 @@ export function ProgressBar({ done, total }: { done: number; total: number }) {
  */
 export function GetStartedChecklist({
 	inline = false,
+	onCreate,
 	onRun,
 }: {
 	inline?: boolean;
+	onCreate?: () => void;
 	/** Called after a task starts, such as to close the popover it is in. */
 	onRun?: () => void;
 }) {
 	const { tasks, progress } = useGetStarted();
+	const { setup } = useOnboarding();
 	const run = (id: GetStartedTaskId) => {
-		runTask(id);
+		if (id === 'boot-simulator' && onCreate) onCreate();
+		else runTask(id);
 		onRun?.();
 	};
 	const groups = [
@@ -191,7 +224,7 @@ export function GetStartedChecklist({
 			<header className="get-started-header">
 				<div>
 					<h2>{inline ? 'Welcome to RN Devtools' : 'Get started'}</h2>
-					<p>A few steps get your first app running on its own Simulator.</p>
+					<p>Choose a task to open the tools you need.</p>
 				</div>
 				<div className="get-started-progress">
 					<span>
@@ -227,11 +260,11 @@ export function GetStartedChecklist({
 					size="sm"
 					variant="secondary"
 					onPress={() => {
-						openSetup();
+						openSetup(setup.step);
 						onRun?.();
 					}}
 				>
-					Run setup again
+					{setup.step === 'welcome' ? 'Run setup again' : 'Resume setup'}
 				</Button>
 				<Button
 					size="sm"
@@ -270,8 +303,7 @@ export function GetStartedCard() {
 				<ProgressBar done={progress.done} total={progress.total} />
 				{progress.next ? (
 					<span className="get-started-card-next">
-						Next: {progress.next.title.charAt(0).toLowerCase()}
-						{progress.next.title.slice(1)}
+						Next · {progress.next.title}
 					</span>
 				) : null}
 			</Button>

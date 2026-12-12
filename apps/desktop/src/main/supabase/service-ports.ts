@@ -15,6 +15,7 @@ import {
 	type SupabaseOperation,
 	type SupabaseOperationReceipt,
 	type SupabaseState,
+	sanitizeSupabaseDisplayText,
 	supabaseDesktopError,
 	supabaseErrorSchema,
 } from '../../shared/supabase-protocol';
@@ -27,6 +28,57 @@ import type { ClassifiedSupabaseError } from './cli-errors';
  * sessions, Electron's dialog, shell and clipboard). Types only, plus small
  * pure helpers that keep both sides of a seam in step.
  */
+
+/**
+ * The app variables the local backend may set on a lane: the policy's mapped
+ * names, or none where it never serves one (off, or a Mac that cannot run
+ * it). A `required` lane whose app lists one of them in lane.envNames is
+ * refused before its Simulator boots.
+ */
+export function laneBackendAppEnvNames(
+	state: Pick<SupabaseState, 'feature' | 'availability' | 'policy'> | undefined
+): readonly string[] {
+	return state?.feature.enabled && state.availability.platform.supported
+		? state.policy.appEnv.map((entry) => entry.name)
+		: [];
+}
+
+/** The lane wire's bound on a lane backend's reasonText. */
+const LANE_BACKEND_REASON_LENGTH = 1_024;
+
+/**
+ * A lane's backend when its app lists, in lane.envNames, `names` the
+ * backend maps. Metro takes those from the app's .env.local, and Expo's dev
+ * bundle reads them there over Metro's environment, so the backend sets
+ * nothing for the lane rather than give one name two owners. Neither the
+ * port nor the lane service serves such a lane; a `required` one fails,
+ * and its text says how to keep the app's values or use the backend:
+ * while local Supabase is `off`, that needs it turned on as well.
+ */
+export function laneBackendYieldedSummary(
+	policy: 'auto' | 'required',
+	names: readonly string[],
+	{ off = false }: { off?: boolean } = {}
+): LaneBackendSummary {
+	const one = names.length === 1;
+	const values = one ? 'value' : 'values';
+	const remove = `${off ? 'turn local Supabase on in RN Devtools and ' : ''}remove ${one ? 'it' : 'them'} from lane.envNames and from the app's .env files`;
+	const lists = `.rndevtools.json lane.envNames lists ${names.join(', ')}, which the local backend sets`;
+	return {
+		policy,
+		status: 'skipped',
+		reason: 'dotenv-shadowed',
+		// Bounded as the lane wire bounds it, whatever names a port sends.
+		reasonText: sanitizeSupabaseDisplayText(
+			policy === 'required'
+				? `${lists}, so a required lane gets none of its values. To keep the app's ${values}, start the lane with backend auto or off; to use the local backend, ${remove}.`
+				: `${lists}, so the lane keeps the app's ${values} from .env.local and gets none from the backend. To use the local backend, ${remove}.`,
+			LANE_BACKEND_REASON_LENGTH
+		),
+		appEnvNames: [],
+		warnings: ['dotenv-shadowed'],
+	};
+}
 
 /**
  * Downgrades an attached lane from the last published, renderer-safe snapshot.
@@ -317,6 +369,12 @@ export type SupabaseMetroRestartReason =
 	| 'detach'
 	| 'operator';
 
+/** Scope a restart requested by a CLI/MCP call to its owner and lifetime. */
+export type SupabaseMetroRestartRequest = Readonly<{
+	holder?: DeviceHolder | undefined;
+	signal: AbortSignal;
+}>;
+
 /**
  * What the Supabase service reads from and asks of the lane service.
  */
@@ -332,7 +390,8 @@ export type SupabaseLanePort = Readonly<{
 	 */
 	restartMetro: (
 		laneId: string,
-		reason: SupabaseMetroRestartReason
+		reason: SupabaseMetroRestartReason,
+		request?: SupabaseMetroRestartRequest
 	) => Promise<void>;
 	/** Opens the dev client a late attach was holding back. */
 	launchDeferred: (laneId: string) => Promise<void>;
@@ -375,6 +434,11 @@ export type LaneBackendEnsureInput = Readonly<{
 	agent?: Readonly<{ kind: 'claude' | 'codex' | 'other'; sessionId: string }>;
 	/** How long the lane may wait past Metro's spawn; SUPABASE_LANE_WAIT_MS by default. */
 	waitMs?: number | undefined;
+	/**
+	 * The names the app lists in lane.envNames when the lane asked: the
+	 * backend yields a lane that lists one it maps (laneBackendYieldedSummary).
+	 */
+	declaredEnvNames?: readonly string[] | undefined;
 }>;
 
 export type LaneBackendLateAttach = Readonly<{
@@ -508,6 +572,12 @@ export interface SupabaseServiceApi {
 	): Promise<LaneBackendEnsureResult>;
 	/** Lane down: drop the lane's hold without waiting for a stop. */
 	detachLane(laneId: string): void;
+	/**
+	 * A lane whose app lists a mapped name in lane.envNames: drop its hold,
+	 * and keep it off the attachments a boot restores until an ensure serves
+	 * it again or the lane is gone.
+	 */
+	yieldLane(laneId: string): void;
 	/**
 	 * A tracked worktree's project for the lane start form, from what main
 	 * already read; undefined while off, unread, or its repository is off.

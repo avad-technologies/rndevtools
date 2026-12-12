@@ -2,9 +2,9 @@
 # native stack with automatic ports, so nothing here pins a port.
 project_id = "example-app"
 
-[experimental]
-# The managed stack backend: one stack per worktree and branch.
-stack = true
+# The CLI manages one stack per worktree and branch.
+[experimental.stack]
+enabled = true
 
 [db]
 major_version = 17

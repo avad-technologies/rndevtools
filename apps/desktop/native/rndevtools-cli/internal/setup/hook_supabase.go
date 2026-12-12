@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/pelletier/go-toml/v2"
 
 	"github.com/adalloul0928/rndevtools-cli/internal/client"
 )
@@ -642,7 +645,7 @@ func (args supabaseArguments) kind() (supabaseCommandKind, int) {
 		switch verbs[1] {
 		case "start":
 			return supabaseStart, 2
-		case "prepare":
+		case "prepare", "install":
 			return supabasePrepare, 2
 		case "restart":
 			return supabaseRestart, 2
@@ -670,6 +673,15 @@ func (args supabaseArguments) kind() (supabaseCommandKind, int) {
 	}
 	// Name other commands by their group and subcommand (migration up).
 	return supabaseOther, min(len(verbs), 2)
+}
+
+// v3 resolves --stack as a project-local name, then as a global ID
+// prefix if it matches STACK_ID_PREFIX. SUPABASE_STACK stays project-local.
+var stackIDPrefix = regexp.MustCompile("^[0-9a-f]{4,64}$")
+
+func (args supabaseArguments) selectsStackID() bool {
+	stack, _ := args.last("stack")
+	return args.has("stack-id") || args.has("project-id") || stackIDPrefix.MatchString(stack)
 }
 
 // nativeRuntime reports an explicit --runtime native.
@@ -829,10 +841,14 @@ func (rules *supabaseRules) judgeSupabase(line shellLine, index int, invocation 
 		switch {
 		case args.on("all"):
 			return blocked(fmt.Sprintf("Blocked `%s --all`: it stops every agent's local Supabase stack on this Mac, not just yours. %s", command, stopOwnStack(projectDirectory, "with no --all")))
-		case args.has("stack-id") || args.has("project-id"):
-			return blocked(fmt.Sprintf("Blocked `%s` by stack or project id: it may stop another agent's stack. %s", command, stopOwnStack(projectDirectory, "without --stack-id or --project-id")))
+		case args.selectsStackID():
+			return blocked(fmt.Sprintf("Blocked `%s` by stack or project id: it may stop another agent's stack. %s", command, stopOwnStack(projectDirectory, "without --stack, --stack-id or --project-id")))
 		case exact && !insideCurrentWorktree(runDirectory, projectDirectory):
 			return blocked(fmt.Sprintf("Blocked `%s --workdir %s`: that directory is outside this worktree, so it may stop another agent's stack. %s", command, displayPath(projectDirectory), stopOwnStack(runDirectory, "without --workdir")))
+		}
+	case supabaseRestart:
+		if args.selectsStackID() || (exact && !insideCurrentWorktree(runDirectory, projectDirectory)) {
+			return blocked(fmt.Sprintf("Blocked %s because it may restart another agent's stack. Run it from this worktree without a stack ID or an external --workdir.", command))
 		}
 	case supabaseDestroy:
 		return blocked(fmt.Sprintf("Blocked `%s`: it deletes a local database for good, and the stack may be another agent's. Ask the user instead: they can destroy it in RN Devtools › Supabase, or file the request with the rndevtools `supabase` tool (operation destroy, with a note). To start this worktree's database fresh, run `%s db reset --local` (or the `supabase` tool, operation reset).", command, invocation.cli()))
@@ -851,7 +867,11 @@ func (rules *supabaseRules) judgeSupabase(line shellLine, index int, invocation 
 		return HookDecision{}
 	}
 	switch kind {
-	case supabaseStart, supabasePrepare:
+	case supabasePrepare:
+		if !args.nativeRuntime() {
+			return blocked(fmt.Sprintf("Blocked `%s` without `--runtime native`. Run `%s` to download native artifacts. If changing an existing stack's runtime, ask the user first.", command, invocation.withNativeRuntime()))
+		}
+	case supabaseStart:
 		if !args.nativeRuntime() {
 			return blocked(fmt.Sprintf("Blocked `%s` without `--runtime native`: a new stack picks Docker when Docker answers, and Docker stacks listen on every network interface with public default credentials. Run `%s` instead; the runtime is saved, so later starts stay native. If it reports that the existing stack uses docker, ask the user before replacing it.", command, invocation.withNativeRuntime()))
 		}
@@ -989,18 +1009,19 @@ func (rules *supabaseRules) stackReady(root steeringRoot) bool {
 	return !known || head == root.branchContext
 }
 
-// optedIn reports whether the CLI routes this command to the stack backend:
-// the segment's SUPABASE_EXPERIMENTAL_STACK, else the hook's own, else the
-// project's [experimental] stack setting.
+// Each name first takes the command's assignment, else its inherited value.
+// The CLI prefers the current name, then its v2 alias, then project config.
+// Empty variables do not override the next source.
 func (rules *supabaseRules) optedIn(invocation supabaseInvocation, directory string, exact bool) bool {
-	if value, present := invocation.assignments["SUPABASE_EXPERIMENTAL_STACK"]; present {
-		return value == "1"
-	}
-	switch rules.environment.getenv("SUPABASE_EXPERIMENTAL_STACK") {
-	case "1":
-		return true
-	case "0":
-		return false
+	for _, name := range []string{"SUPABASE_EXPERIMENTAL_STACK_ENABLED", "SUPABASE_EXPERIMENTAL_STACK"} {
+		value, present := invocation.assignments[name]
+		if !present {
+			value = rules.environment.getenv(name)
+		}
+		if value != "" {
+			// Match the CLI's parseBoolLiteral. Unrecognised values fail open.
+			return value == "1" || value == "true" || value == "t" || value == "True" || value == "TRUE" || value == "T"
+		}
 	}
 	if directory == "" {
 		return false
@@ -1204,16 +1225,27 @@ func containsProgram(words []string, programs ...string) bool {
 
 // MARK: - Files the rules read
 
-// maxConfigBytes bounds a config.toml or config.json read, like the desktop.
+// maxConfigBytes bounds a local Supabase configuration read, like the desktop.
 const maxConfigBytes = 256 << 10
 
+// Match the CLI's experimental feature probe. A JSON document takes
+// precedence over TOML even if the document is unreadable or malformed.
+func supabaseConfigPath(directory string) string {
+	for _, name := range []string{"config.json", "config.jsonc", "config.toml"} {
+		path := filepath.Join(directory, "supabase", name)
+		if isRegularFile(path) {
+			return path
+		}
+	}
+	return ""
+}
+
 // findSupabaseProject is the project the CLI would use from directory: the
-// directory itself with --workdir (exact), else the nearest directory at or
-// above it holding supabase/config.toml or supabase/config.json.
+// directory itself with --workdir (exact), else the nearest project above it.
 func findSupabaseProject(directory string, exact bool) (string, bool) {
 	current := filepath.Clean(directory)
 	for step := 0; step < 64; step++ {
-		if isRegularFile(filepath.Join(current, "supabase", "config.toml")) || isRegularFile(filepath.Join(current, "supabase", "config.json")) {
+		if supabaseConfigPath(current) != "" {
 			return current, true
 		}
 		parent := filepath.Dir(current)
@@ -1225,116 +1257,83 @@ func findSupabaseProject(directory string, exact bool) (string, bool) {
 	return "", false
 }
 
-// projectOptedIn reads the project's `[experimental] stack` setting the way
-// the CLI routes: config.json when it exists, else config.toml. Anything
-// unreadable, absent, or not literally true counts as not opted in.
 func projectOptedIn(project string) bool {
-	if path := filepath.Join(project, "supabase", "config.json"); isRegularFile(path) {
-		raw, ok := readBoundedFile(path, maxConfigBytes)
-		if !ok {
-			return false
-		}
-		var config struct {
-			Experimental struct {
-				Stack *bool `json:"stack"`
-			} `json:"experimental"`
-		}
-		return json.Unmarshal(raw, &config) == nil && config.Experimental.Stack != nil && *config.Experimental.Stack
+	path := supabaseConfigPath(project)
+	raw, ok := readBoundedFile(path, maxConfigBytes)
+	if !ok {
+		return false
 	}
-	raw, ok := readBoundedFile(filepath.Join(project, "supabase", "config.toml"), maxConfigBytes)
-	return ok && tomlStackEnabled(string(raw))
+	if filepath.Ext(path) == ".toml" {
+		return tomlStackEnabled(string(raw))
+	}
+	var config map[string]any
+	return json.Unmarshal(stripJSONC(raw), &config) == nil && stackEnabled(config)
 }
 
-// tomlStackEnabled finds `stack = true` in the [experimental] table, as a
-// dotted `experimental.stack` key, or in an inline `experimental = {…}`
-// table. It is a bounded line scan, not a TOML parser: it skips multi-line
-// strings and comments, and treats a repeated key as not opted in, as the
-// CLI would refuse the file.
 func tomlStackEnabled(text string) bool {
-	table := ""
-	closing := ""
-	matches := 0
-	enabled := false
-	record := func(value string) {
-		matches++
-		enabled = value == "true"
-	}
-	for _, rawLine := range strings.Split(text, "\n") {
-		if closing != "" {
-			if strings.Contains(rawLine, closing) {
-				closing = ""
-			}
+	var config map[string]any
+	return toml.Unmarshal([]byte(text), &config) == nil && stackEnabled(config)
+}
+
+func stackEnabled(config map[string]any) bool {
+	experimental, _ := config["experimental"].(map[string]any)
+	stack := experimental["stack"]
+	options, _ := stack.(map[string]any)
+	return stack == true || options["enabled"] == true
+}
+
+// Both config.json and config.jsonc accept comments, a BOM, and trailing
+// commas. Blank the extensions in the bounded buffer without joining tokens
+// or changing quoted strings. Leave syntax validation to encoding/json.
+func stripJSONC(raw []byte) []byte {
+	raw = bytes.TrimPrefix(raw, []byte("\uFEFF"))
+	previous := -1
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case ' ', '\n', '\r', '\t':
 			continue
-		}
-		line := strings.TrimSpace(stripTomlComment(rawLine))
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			if strings.HasPrefix(line, "[[") {
-				table = "\x00"
-			} else {
-				table = tomlKey(strings.TrimSuffix(strings.TrimPrefix(line, "["), "]"))
-			}
-			continue
-		}
-		key, value, found := strings.Cut(line, "=")
-		if !found {
-			continue
-		}
-		value = strings.TrimSpace(value)
-		for _, delimiter := range []string{`"""`, `'''`} {
-			if strings.HasPrefix(value, delimiter) && strings.Count(value, delimiter) == 1 {
-				closing = delimiter
-			}
-		}
-		path := tomlKey(key)
-		if table != "" {
-			path = table + "." + path
-		}
-		switch path {
-		case "experimental.stack":
-			record(value)
-		case "experimental":
-			if strings.HasPrefix(value, "{") && strings.HasSuffix(value, "}") {
-				for _, entry := range strings.Split(strings.Trim(value, "{}"), ",") {
-					if name, inline, ok := strings.Cut(entry, "="); ok && tomlKey(name) == "stack" {
-						record(strings.TrimSpace(inline))
-					}
+		case '"':
+			for i++; i < len(raw) && raw[i] != '"'; i++ {
+				if raw[i] == '\\' {
+					i++
 				}
 			}
-		}
-	}
-	return matches == 1 && enabled
-}
-
-// tomlKey normalises a bare, quoted, or dotted key to dotted form.
-func tomlKey(key string) string {
-	parts := strings.Split(key, ".")
-	for index, part := range parts {
-		parts[index] = strings.Trim(strings.TrimSpace(part), `"'`)
-	}
-	return strings.Join(parts, ".")
-}
-
-func stripTomlComment(line string) string {
-	quote := byte(0)
-	for index := 0; index < len(line); index++ {
-		character := line[index]
-		switch {
-		case quote != 0:
-			if character == '\\' && quote == '"' {
-				index++
-			} else if character == quote {
-				quote = 0
+		case '/':
+			if i+1 >= len(raw) {
+				return nil
 			}
-		case character == '"' || character == '\'':
-			quote = character
-		case character == '#':
-			return line[:index]
+			start := i
+			switch raw[i+1] {
+			case '/':
+				for i < len(raw) && raw[i] != '\n' && raw[i] != '\r' {
+					i++
+				}
+			case '*':
+				end := bytes.Index(raw[i+2:], []byte("*/"))
+				if end < 0 {
+					return nil
+				}
+				i += end + 4
+			default:
+				return nil
+			}
+			for j := start; j < i; j++ {
+				raw[j] = ' '
+			}
+			i--
+			continue
+		case '}', ']':
+			if previous >= 0 && raw[previous] == ',' {
+				raw[previous] = ' '
+			}
+		case ',':
+			if previous < 0 || bytes.IndexByte([]byte("{[:,"), raw[previous]) >= 0 {
+				return nil
+			}
 		}
+		previous = i
 	}
-	return line
+	return raw
 }
 
 // gitWorktreeRoot is the nearest directory at or above directory with a

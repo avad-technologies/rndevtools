@@ -151,18 +151,13 @@ export function AgentsView({
 
 	return (
 		<div className="agents-view panel-scroll">
-			<Disclosure title="Agent setup checks" defaultOpen>
-				<AgentSetupCheck />
+			<Disclosure title="Agent setup checks">
+				<AgentSetupCheck embedded />
 			</Disclosure>
 			<div className="agents-toolbar">
 				<p className="sim-inline-note">
-					{backendsShown
-						? 'Live Claude Code and Codex sessions on this Mac and the Simulators and local Supabase stacks each one is attached to.'
-						: 'Live Claude Code and Codex sessions on this Mac and the Simulators each one is attached to.'}{' '}
-					Attribution comes from explicit claims, recent CLI commands, and lanes
-					whose worktree holds the session’s working directory. A claim is a
-					hold: until it is released, other agents can’t run lanes on, send
-					input to, install on, slim, or run recipes on the claimed Simulator.
+					Sessions with devices appear first. Only the session holding a
+					Simulator can control it through RN Devtools.
 				</p>
 				<Button
 					aria-label="Refresh agents"

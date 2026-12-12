@@ -110,13 +110,14 @@ type LaneOperationInput = WithoutActionId<LaneOperation>;
  */
 export type LaneFocusTarget =
 	| string
-	| Readonly<{ view: 'lanes'; laneId?: string }>
+	| Readonly<{ view: 'lanes'; laneId?: string; startUdid?: string }>
 	| Readonly<{ view: 'agents'; sessionKey?: string }>;
 
 /** A focus request the Lanes panel applies once, then reports handled. */
 type LaneFocusRequest = Readonly<{
 	view: 'lanes' | 'agents';
 	laneId?: string;
+	startUdid?: string;
 	sessionKey?: string;
 	nonce: number;
 }>;
@@ -139,6 +140,7 @@ export function laneFocusRequest(
 	}
 	return {
 		view: 'lanes',
+		...(target.startUdid ? { startUdid: target.startUdid } : {}),
 		...(target.laneId === undefined ? {} : { laneId: target.laneId }),
 		nonce,
 	};
@@ -159,6 +161,7 @@ export function resolveLaneFocus(
 			kind: 'apply';
 			view: 'lanes' | 'agents';
 			laneId?: string;
+			startUdid?: string;
 			sessionKey?: string;
 	  }> {
 	if (request.view === 'agents') {
@@ -179,6 +182,7 @@ export function resolveLaneFocus(
 	return {
 		kind: 'apply',
 		view: 'lanes',
+		...(request.startUdid ? { startUdid: request.startUdid } : {}),
 		...(listed && request.laneId !== undefined
 			? { laneId: request.laneId }
 			: {}),

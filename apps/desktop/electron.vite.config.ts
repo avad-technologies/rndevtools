@@ -1,9 +1,6 @@
 import path from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-// electron-vite is pinned to 6.0.0-beta.8, which is byte-identical to 6.0.0
-// apart from its version string. Move the pin to 6.0.0 once 6.0.0 clears the
-// seven-day release age on 2026-10-21.
 import type { UserConfig } from 'electron-vite';
 import { defineConfig } from 'electron-vite';
 

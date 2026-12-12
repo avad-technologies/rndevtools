@@ -61,13 +61,13 @@
 	},
 	"peerDependencies": {
 		"@rndevtools/core": "workspace:^",
-		"expo": ">=56 <58",
-		"expo-constants": ">=56 <58",
-		"expo-device": ">=56 <58",
-		"expo-file-system": ">=56 <58",
-		"expo-image-picker": ">=56 <58",
+		"expo": ">=56 <59",
+		"expo-constants": ">=56 <59",
+		"expo-device": ">=56 <59",
+		"expo-file-system": ">=56 <59",
+		"expo-image-picker": ">=56 <59",
 		"react": ">=19 <20",
-		"react-native": ">=0.85 <0.87"
+		"react-native": ">=0.85 <0.89"
 	},
 	"peerDependenciesMeta": {
 		"expo-image-picker": {

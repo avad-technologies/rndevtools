@@ -205,6 +205,21 @@ describe('detectSupabaseProject', () => {
 			'[experimental]\nstack = true\n',
 			{ optedIn: true, line: 2 },
 		],
+		[
+			'nested v3 flag',
+			'[experimental.stack]\nenabled = true\n',
+			{ optedIn: true, line: 2 },
+		],
+		[
+			'nested false',
+			'experimental.stack.enabled = false\n',
+			{ optedIn: false, reason: 'false', line: 1 },
+		],
+		[
+			'mixed forms',
+			'experimental.stack = true\nexperimental.stack.enabled = true\n',
+			{ optedIn: false, reason: 'duplicate', line: 2 },
+		],
 		['dotted form', 'experimental.stack = true\n', { optedIn: true, line: 1 }],
 		[
 			'inline table',
@@ -249,18 +264,43 @@ describe('detectSupabaseProject', () => {
 		expect(detection.stackFlag).toEqual(expected);
 	});
 
-	it('flags supabase/config.json next to config.toml as a conflict', async () => {
+	it('does not manage the parent TOML when the app has its own JSONC project', async () => {
+		const appPath = path.join(worktree, 'nested');
 		await write(
 			path.join(worktree, 'supabase', 'config.toml'),
 			'[experimental]\nstack = true\n'
 		);
-		await write(path.join(worktree, 'supabase', 'config.json'), '{}\n');
-		const detection = found(
-			await detectSupabaseProject({ appPath: worktree, worktreePath: worktree })
+		await write(path.join(appPath, 'supabase', 'config.jsonc'), '{}\n');
+		const detected = found(
+			await detectSupabaseProject({ appPath, worktreePath: worktree })
 		);
-		expect(detection.configConflict).toBe(true);
-		expect(detection.stackFlag).toEqual({ optedIn: true, line: 2 });
+		expect(detected).toMatchObject({
+			projectRoot: appPath,
+			configConflict: true,
+			conflictFile: 'config.jsonc',
+			stackFlag: { optedIn: false },
+		});
 	});
+
+	it.each(['config.json', 'config.jsonc'])(
+		'flags supabase/%s next to config.toml as a conflict',
+		async (file) => {
+			await write(
+				path.join(worktree, 'supabase', 'config.toml'),
+				'[experimental]\nstack = true\n'
+			);
+			await write(path.join(worktree, 'supabase', file), '{}\n');
+			const detection = found(
+				await detectSupabaseProject({
+					appPath: worktree,
+					worktreePath: worktree,
+				})
+			);
+			expect(detection.configConflict).toBe(true);
+			expect(detection.conflictFile).toBe(file);
+			expect(detection.stackFlag).toEqual({ optedIn: true, line: 2 });
+		}
+	);
 
 	it('climbs from a monorepo app to the worktree root, nearest config first', async () => {
 		const app = path.join(worktree, 'apps', 'mobile');

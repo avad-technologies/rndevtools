@@ -370,6 +370,29 @@ describe('bounded simulator diagnostics', () => {
 		expect(parsed?.detail).toContain(`Exception: ${'E'.repeat(1_024)} SIGABRT`);
 		expect(parsed?.detail.length).toBeLessThan(4_096);
 	});
+	it('identifies a report by its capture time even if retirement changes its mtime', () => {
+		const parsed = (mtime: number, overrides = {}) =>
+			parseDiagnosticReport(report(overrides), 'ExampleApp.ips', mtime);
+		const original = parsed(now);
+		expect(parsed(now + 30_000)?.id).toBe(original?.id);
+		expect(
+			parsed(now, { captureTime: new Date(now + 1).toISOString() })?.id
+		).not.toBe(original?.id);
+		expect(
+			parsed(now, {
+				coalitionName:
+					'com.apple.CoreSimulator.SimDevice.BBBBBBBB-BBBB-4CCC-8DDD-EEEEEEEEEEEE',
+			})?.id
+		).not.toBe(original?.id);
+		const text =
+			'Command: Simulator\nDate/Time: 2026-01-01 10:00:00.125 -0800\nEvent: disk writes\nAction taken: none';
+		const diagnostic = parseDiagnosticReport(text, 'Simulator.diag', now);
+		expect(diagnostic?.at).toBe(Date.parse('2026-01-01T18:00:00.125Z'));
+		expect(parseDiagnosticReport(text, 'Simulator.diag', now + 1)?.id).toBe(
+			diagnostic?.id
+		);
+	});
+
 	it('distinguishes SpringBoard crashes from CoreSimulator resource diagnostics', () => {
 		expect(
 			parseDiagnosticReport(

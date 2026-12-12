@@ -318,7 +318,11 @@ const RULES: readonly Rule[] = [
 			? { code: 'confirm_required' }
 			: undefined,
 	(context) => {
-		const missing = /Stack ([0-9a-f]{4,64}) was not found/.exec(context.text);
+		const missing =
+			/Stack ([0-9a-f]{4,64}) was not found/.exec(context.text) ??
+			/No managed stack is named "([0-9a-f]{64})" in this project or has that ID/.exec(
+				context.text
+			);
 		const stackId = missing?.[1];
 		if (stackId !== undefined) {
 			return { code: 'not_found', details: { stackId } };

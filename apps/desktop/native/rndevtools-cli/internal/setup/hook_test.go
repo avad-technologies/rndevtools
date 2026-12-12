@@ -1531,8 +1531,8 @@ func TestSupabaseFallbackAppliesOnlyToOptedInProjects(t *testing.T) {
 	fixture.expect(t, fixture.legacy, "SUPABASE_EXPERIMENTAL_STACK=1 supabase start", native)
 	fixture.expect(t, fixture.legacy, "env SUPABASE_EXPERIMENTAL_STACK=1 npx supabase start", native)
 	fixture.expect(t, fixture.linked, "SUPABASE_EXPERIMENTAL_STACK=0 supabase start")
-	// The CLI accepts only 0 or 1.
-	fixture.expect(t, fixture.linked, "SUPABASE_EXPERIMENTAL_STACK=true supabase start")
+	// v3 accepts boolean literals on both names.
+	fixture.expect(t, fixture.linked, "SUPABASE_EXPERIMENTAL_STACK=true supabase start", native)
 	// The hook's own environment counts when the segment does not say.
 	fixture.env["SUPABASE_EXPERIMENTAL_STACK"] = "1"
 	fixture.expect(t, fixture.legacy, "supabase start", native)
@@ -1569,7 +1569,13 @@ func TestTomlStackFlagForms(t *testing.T) {
 		"[api]\nstack = true\n":                                       false,
 		"stack = true\n":                                              false,
 		"[experimental]\n# stack = true\n":                            false,
-		"[experimental.stack]\nenabled = true\n":                      false,
+		"[experimental.stack]\nenabled = true\n":                      true,
+		"experimental.stack.enabled = true\n":                         true,
+		"[experimental]\nstack = { enabled = true }\n":                true,
+		"[experimental.stack]\nenabled = false\n":                     false,
+		"[experimental.stack]\nenabled = 'true'\n":                    false,
+		"[experimental.stack]\nenabled = true\nenabled = false":       false,
+		"'experimental.stack.enabled' = true\n":                       false,
 		"[db]\nnote = \"\"\"\n[experimental]\nstack = true\n\"\"\"\n": false,
 		"[[remotes]]\nstack = true\n":                                 false,
 		"":                                                            false,

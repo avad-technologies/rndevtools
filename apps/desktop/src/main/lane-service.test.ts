@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { realpathSync } from 'node:fs';
+import { chmodSync, realpathSync } from 'node:fs';
 import {
 	chmod,
 	mkdir,
@@ -57,9 +57,10 @@ import {
 	type LaneSlimmingPort,
 } from './lane-service';
 import { LaneStore } from './lane-store';
-import type {
-	DiscoveredWorktree,
-	WorktreeInspectorPort,
+import {
+	type DiscoveredWorktree,
+	readExpoIdentity,
+	type WorktreeInspectorPort,
 } from './lane-worktree';
 import { SimulatorCommandError } from './simulator-command-runner';
 import type { SimulatorMutationLease } from './simulator-mutation-coordinator';
@@ -73,6 +74,7 @@ import {
 	type LaneBackendEnsureInput,
 	type LaneBackendEnsureResult,
 	type LaneBackendLateAttach,
+	laneBackendYieldedSummary,
 } from './supabase/service-ports';
 
 const UDID = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE';
@@ -144,6 +146,7 @@ class FakeSimulator implements LaneSimulatorPort {
 	installedApps: string[] | undefined;
 	/** When set, a boot's job finishes only once this settles. */
 	bootGate: Promise<unknown> | undefined;
+	bootWarnings: string[] | undefined;
 	onBootStarted: (() => void) | undefined;
 	/** What every `url.open` job reports it could not do, as it completes. */
 	openWarnings: string[] | undefined;
@@ -159,7 +162,9 @@ class FakeSimulator implements LaneSimulatorPort {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	};
-	runAction = (action: SimulatorAction): SimulatorActionReceipt => {
+	runAction: LaneSimulatorPort['runAction'] = (
+		action: SimulatorAction
+	): SimulatorActionReceipt => {
 		this.actions.push(action);
 		const jobId = `simulator-${this.actions.length}`;
 		const failure = this.failNext ?? this.failKinds[action.kind];
@@ -176,6 +181,9 @@ class FakeSimulator implements LaneSimulatorPort {
 				finishedAt: 2,
 				message: failure ?? 'done',
 				deviceUdid: 'udid' in action ? action.udid : undefined,
+				...(action.kind === 'device.boot' && this.bootWarnings
+					? { warnings: this.bootWarnings }
+					: {}),
 				...(action.kind === 'url.open' && this.openWarnings
 					? { warnings: this.openWarnings }
 					: {}),
@@ -353,7 +361,7 @@ class FakeMetro implements MetroSupervisorPort {
 	environmentIssue: string | undefined;
 
 	isPortFree = async (port: number) => !this.busyPorts.has(port);
-	checkStart = async () => {
+	checkStart: MetroSupervisorPort['checkStart'] = async () => {
 		if (this.environmentIssue) throw new Error(this.environmentIssue);
 	};
 	/** Refuses as the real supervisor does when the environment has a problem. */
@@ -435,7 +443,8 @@ class FakeWorktrees implements WorktreeInspectorPort {
 			paths.map((checkout) => [checkout, dirty.get(checkout) ?? false])
 		);
 	};
-	readExpoIdentity = async () => this.identity;
+	readExpoIdentity: WorktreeInspectorPort['readExpoIdentity'] = async () =>
+		this.identity;
 }
 
 /** Why no Metro can start while RNDEVTOOLS_CHILD_ENV_STRIP is malformed. */
@@ -457,6 +466,27 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 		resolve = settle;
 	});
 	return { promise, resolve };
+}
+
+/**
+ * Waits in real time, up to `timeoutMs`, for `assertion` to pass. Unlike
+ * vi.waitFor it leaves faked timers alone while it polls, so a test that
+ * fakes setInterval starts each timed pass itself.
+ */
+async function untilPasses(
+	assertion: () => void,
+	timeoutMs: number
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		try {
+			assertion();
+			return;
+		} catch (error) {
+			if (Date.now() > deadline) throw error;
+			await wait(10);
+		}
+	}
 }
 
 /** What the backend port maps for a lane's Metro: public values only. */
@@ -504,6 +534,8 @@ function starting(
 class FakeBackends implements LaneBackendPort {
 	readonly ensured: LaneBackendEnsureInput[] = [];
 	readonly detached: string[] = [];
+	/** Lanes the lane service yielded to their app (yieldLane). */
+	readonly yielded: string[] = [];
 	readonly answers: Array<
 		LaneBackendEnsureResult | Promise<LaneBackendEnsureResult>
 	> = [];
@@ -527,7 +559,12 @@ class FakeBackends implements LaneBackendPort {
 		this.detached.push(laneId);
 		if (this.detachError) throw this.detachError;
 	};
+	yieldLane = (laneId: string) => {
+		this.yielded.push(laneId);
+	};
 	defaultPolicy = () => this.policy;
+	/** None unless a test says which names the backend may set. */
+	appEnvNames = (): readonly string[] => [];
 	describeWorktree = (worktreePath: string) => {
 		if (this.describeError) throw this.describeError;
 		return this.described.get(worktreePath);
@@ -658,6 +695,28 @@ describe('LaneService', () => {
 		expect(service.getState().repositories).toEqual([REPO]);
 	});
 
+	it('reports viewer warnings when a new or resumed lane boots its Simulator', async () => {
+		healthyMetro();
+		const up = (actionId: string) =>
+			service.runOperation({
+				actionId,
+				kind: 'lane.start',
+				worktreePath: WORKTREE,
+				simulatorUdid: UDID,
+				environment: 'development',
+				launch: false,
+			});
+		simulator.bootWarnings = ['Simulator window could not open.'];
+		const started = await up('new');
+		expect(started.completed).toBe(true);
+		expect(started.warnings).toEqual(simulator.bootWarnings);
+		simulator.state = simulatorState([{ udid: UDID, state: 'shutdown' }]);
+		simulator.bootWarnings = ['DeviceHub window could not open.'];
+		const resumed = await up('resume');
+		expect(resumed.lane?.id).toBe(started.lane?.id);
+		expect(resumed.warnings).toEqual(simulator.bootWarnings);
+	});
+
 	it('does not boot an already-booted simulator', async () => {
 		metro.healthyPorts.add(8_100);
 		await service.runOperation({
@@ -690,6 +749,7 @@ describe('LaneService', () => {
 		expect(metro.started).toHaveLength(1);
 
 		// Metro still healthy: nothing restarts, the same lane comes back.
+		const portProbe = vi.spyOn(metro, 'isPortFree');
 		const again = await service.runOperation({
 			actionId: 'op-2',
 			kind: 'lane.start',
@@ -700,6 +760,8 @@ describe('LaneService', () => {
 		});
 		expect(again.completed).toBe(true);
 		expect(again.lane?.id).toBe(laneId);
+		expect(portProbe).not.toHaveBeenCalled();
+		portProbe.mockRestore();
 		expect(metro.started).toHaveLength(1);
 		expect(service.getState().lanes).toHaveLength(1);
 
@@ -1377,6 +1439,8 @@ describe('LaneService', () => {
 		});
 		expect(receipt.completed).toBe(false);
 		expect(receipt.error).toMatch(/exited before it became ready/);
+		expect(receipt.error).toContain('lane.envNames');
+		expect(receipt.error).toContain('.env.local');
 		expect(service.getState().lanes).toHaveLength(1);
 		expect(simulator.actions.map((action) => action.kind)).toEqual([
 			'device.boot',
@@ -1856,7 +1920,7 @@ describe('LaneService', () => {
 			});
 			expect(up).toMatchObject({
 				completed: false,
-				error: `Lane ${laneId} is stopping. Wait for that stop to finish: \`rndevtools lane --operation down --lane-id ${laneId}\` waits for it and says how it ended. Then run \`rndevtools lane --operation up --worktree ${WORKTREE} --environment staging\` to start the app's lane again.`,
+				error: `Lane ${laneId} is stopping. Wait for that stop to finish: \`rndevtools lane --operation down --lane-id ${laneId}\` waits for it and says how it ended. Then run \`rndevtools lane --operation up --worktree ${WORKTREE} --environment staging --backend off\` to start the app's lane again.`,
 			});
 			expect(up).not.toHaveProperty('lane');
 		} finally {
@@ -2358,7 +2422,7 @@ describe('LaneService', () => {
 				// so the receipt names no lane for one.
 				expect(launched).toMatchObject({
 					completed: false,
-					error: `Lane ${laneId} is stopping. Wait for that stop to finish: \`rndevtools lane --operation down --lane-id ${laneId}\` waits for it and says how it ended. Then run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start the app's lane again.`,
+					error: `Lane ${laneId} is stopping. Wait for that stop to finish: \`rndevtools lane --operation down --lane-id ${laneId}\` waits for it and says how it ended. Then run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start the app's lane again.`,
 				});
 				expect(launched).not.toHaveProperty('lane');
 				expect(service.getState().lanes.map((lane) => lane.id)).toEqual([
@@ -2828,26 +2892,33 @@ describe('LaneService', () => {
 				.spyOn(store, 'upsert')
 				.mockRejectedValue(new Error('Disk full.'));
 			vi.advanceTimersByTime(5_000);
-			await vi.waitFor(() =>
-				expect(service.getState().error).toBe(
-					'Lane status could not be refreshed: Disk full.'
-				)
+			// A pass can take seconds on a loaded machine, as when every test
+			// file runs at once. The waits poll in real time and start no pass
+			// of their own, and the test's timeout covers both.
+			await untilPasses(
+				() =>
+					expect(service.getState().error).toBe(
+						'Lane status could not be refreshed: Disk full.'
+					),
+				10_000
 			);
 			failed.mockRestore();
 			vi.advanceTimersByTime(5_000);
-			await vi.waitFor(() =>
+			// A pass shows the lane ready as it starts writing it down, and
+			// clears the error only when it ends, after that write.
+			await untilPasses(() => {
 				expect(service.getState()).toMatchObject({
 					lanes: [{ id: started.lane?.id, metro: 'ready' }],
-				})
-			);
-			expect(service.getState().error).toBeUndefined();
+				});
+				expect(service.getState().error).toBeUndefined();
+			}, 10_000);
 			await nextTurn();
 			expect(unhandled).toEqual([]);
 		} finally {
 			vi.useRealTimers();
 			process.off('unhandledRejection', onUnhandled);
 		}
-	});
+	}, 30_000);
 
 	it('retries saving lane health the disk refused until a pass saves it', async () => {
 		await service.stop();
@@ -3211,6 +3282,10 @@ describe('LaneService', () => {
 		}
 
 		it('never share a Simulator or a port', async () => {
+			simulator.state = simulatorState([
+				{ udid: UDID, state: 'shutdown' },
+				{ udid: OTHER_UDID, state: 'shutdown' },
+			]);
 			const receipts = await Promise.all([up(WORKTREE), up(OTHER_WORKTREE)]);
 			expect(receipts.map((receipt) => receipt.completed)).toEqual([
 				true,
@@ -3223,8 +3298,10 @@ describe('LaneService', () => {
 			expect(service.getState().lanes).toHaveLength(2);
 		});
 
-		it('give the one free booted Simulator to one lane and park the other start', async () => {
-			simulator.state = simulatorState([{ udid: OTHER_UDID, state: 'booted' }]);
+		it('give the one free shut-down Simulator to one lane and park the other start', async () => {
+			simulator.state = simulatorState([
+				{ udid: OTHER_UDID, state: 'shutdown' },
+			]);
 			const receipts = await Promise.all([up(WORKTREE), up(OTHER_WORKTREE)]);
 			const lanes = lanesOf(receipts);
 			expect(lanes).toHaveLength(1);
@@ -3397,7 +3474,7 @@ describe('LaneService', () => {
 			});
 			expect(result.completed).toBe(false);
 			expect(result.error).toBe(
-				`Metro isn't running for lane ${laneId}. Run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start it again.`
+				`Metro isn't running for lane ${laneId}. Run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start it again.`
 			);
 			expect(result.lane).toMatchObject({ id: laneId, metro: 'stopped' });
 			expect(simulator.actions).toEqual([]);
@@ -3432,7 +3509,7 @@ describe('LaneService', () => {
 			});
 			expect(result.completed).toBe(false);
 			expect(result.error).toBe(
-				`Metro isn't running for lane ${laneId}. Run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start it again.`
+				`Metro isn't running for lane ${laneId}. Run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start it again.`
 			);
 			expect(simulator.actions).toHaveLength(opened);
 			// The receipt and the lane say so, so the retry an agent is given
@@ -3450,7 +3527,7 @@ describe('LaneService', () => {
 					{ interrupted: false, backendFailed: false }
 				)
 			).toContain(
-				`run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start Metro again and open the dev client.`
+				`run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start Metro again and open the dev client.`
 			);
 		});
 
@@ -3476,7 +3553,7 @@ describe('LaneService', () => {
 			});
 			expect(result.completed).toBe(false);
 			expect(result.error).toBe(
-				`Metro isn't running for lane ${started.lane?.id}. Run \`rndevtools lane --operation up --worktree ${WORKTREE}\` to start it again.`
+				`Metro isn't running for lane ${started.lane?.id}. Run \`rndevtools lane --operation up --worktree ${WORKTREE} --backend off\` to start it again.`
 			);
 			expect(verify).toHaveBeenCalledWith(
 				started.lane?.metroPid,
@@ -3836,7 +3913,7 @@ describe('LaneService', () => {
 			expect(service.getState().lanes[0]?.metro).toBe('starting');
 		});
 
-		it("restarts a dead lane's Metro instead of trusting another packager on its port", async () => {
+		it("leaves another tool's packager alone when it took a dead lane's port", async () => {
 			metro.healthyPorts.add(8_100);
 			const first = await service.runOperation({
 				actionId: 'op-1',
@@ -3848,6 +3925,9 @@ describe('LaneService', () => {
 			});
 			metro.deadPids.add(first.lane?.metroPid as number);
 			metro.listeners.set(8_100, 31_337);
+			metro.busyPorts.add(8_100);
+			simulator.state = simulatorState([{ udid: UDID, state: 'shutdown' }]);
+			const actions = simulator.actions.length;
 			const again = await service.runOperation({
 				actionId: 'op-2',
 				kind: 'lane.start',
@@ -3856,9 +3936,62 @@ describe('LaneService', () => {
 				environment: 'development',
 				launch: false,
 			});
+			expect(again.completed).toBe(false);
+			expect(again.error).toContain('Metro port 8100 is already in use');
 			expect(again.lane?.id).toBe(first.lane?.id);
+			expect(simulator.actions).toHaveLength(actions);
+			expect(metro.started).toHaveLength(1);
+			expect(metro.stopped).toEqual([]);
+			expect(metro.listeners.get(8_100)).toBe(31_337);
+
+			metro.busyPorts.clear();
+			metro.listeners.delete(8_100);
+			const retry = await service.runOperation({
+				actionId: 'op-3',
+				kind: 'lane.start',
+				worktreePath: WORKTREE,
+				simulatorUdid: UDID,
+				environment: 'development',
+				launch: false,
+			});
+			expect(retry.completed).toBe(true);
+			expect(retry.lane?.id).toBe(first.lane?.id);
 			expect(metro.started).toHaveLength(2);
-			expect(again.lane?.metroPid).not.toBe(first.lane?.metroPid);
+			expect(retry.lane?.metroPid).not.toBe(first.lane?.metroPid);
+		});
+
+		it('does not respawn Metro if the lane stopped during the final port check', async () => {
+			const up = () =>
+				service.runOperation({
+					actionId: 'op-port-race',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+				});
+			const first = await up();
+			metro.deadPids.add(first.lane?.metroPid as number);
+			const checking = deferred<void>();
+			const release = deferred<boolean>();
+			const probe = vi
+				.spyOn(metro, 'isPortFree')
+				.mockResolvedValueOnce(true)
+				.mockImplementationOnce(() => {
+					checking.resolve();
+					return release.promise;
+				});
+			const resume = up();
+			try {
+				await checking.promise;
+				await service.stopLane(first.lane?.id as string);
+			} finally {
+				release.resolve(true);
+				probe.mockRestore();
+			}
+			expect((await resume).completed).toBe(false);
+			expect(metro.started).toHaveLength(1);
+			expect(service.getState().lanes).toEqual([]);
 		});
 
 		it("reports ready on reconcile only for the lane's own Metro", async () => {
@@ -4162,9 +4295,12 @@ describe('LaneService', () => {
 	describe('local backends', () => {
 		let backends: FakeBackends;
 		let lanes: LaneService;
+		/** Why each Metro the lane service stopped was stopped. */
+		let metroStops: string[];
 
 		beforeEach(async () => {
 			backends = new FakeBackends();
+			metroStops = [];
 			// Every spawn gets its own PID and answers at once, so a restart
 			// is visible as a new Metro on the same port. Under a malformed
 			// strip list it refuses, as the real supervisor's start does.
@@ -4180,6 +4316,9 @@ describe('LaneService', () => {
 				worktrees,
 				now: () => now,
 				backends,
+				onMetroStop: async (_lane, reason) => {
+					metroStops.push(reason);
+				},
 			});
 			await lanes.start();
 		});
@@ -4214,9 +4353,1684 @@ describe('LaneService', () => {
 				worktrees,
 				now: () => now,
 				backends,
+				onMetroStop: async (_lane, reason) => {
+					metroStops.push(reason);
+				},
 			});
 			await lanes.start();
 		}
+
+		describe('app variables the backend sets', () => {
+			type Checked = Parameters<MetroSupervisorPort['checkStart']>[0];
+
+			function recordPreflights(): Checked[] {
+				const checked: Checked[] = [];
+				metro.checkStart = async (input) => {
+					checked.push(input);
+				};
+				return checked;
+			}
+
+			it('names them to the Metro preflight of a required lane only', async () => {
+				const checked = recordPreflights();
+				let asked = 0;
+				backends.appEnvNames = () => {
+					asked += 1;
+					return [URL_NAME, KEY_NAME];
+				};
+				// An app in a subdirectory: Metro reads the app's files.
+				const appDirectory = path.join(WORKTREE, 'apps', 'mobile');
+				expect(
+					(
+						await up({
+							worktreePath: appDirectory,
+							backend: 'required',
+							launch: false,
+						})
+					).completed
+				).toBe(true);
+				// An auto lane keeps the app's names; the backend yields to them.
+				expect(
+					(
+						await up({
+							worktreePath: OTHER_WORKTREE,
+							simulatorUdid: OTHER_UDID,
+							launch: false,
+						})
+					).completed
+				).toBe(true);
+				expect(checked[0]).toEqual({
+					worktreePath: appDirectory,
+					backendEnvNames: [URL_NAME, KEY_NAME],
+				});
+				expect(checked[1]).toEqual({ worktreePath: OTHER_WORKTREE });
+				expect(asked).toBe(1);
+			});
+
+			/** An app in a monorepo whose checkout root lists other names. */
+			async function monorepoApp(): Promise<{
+				checkout: string;
+				mobile: string;
+			}> {
+				const checkout = path.join(root, 'monorepo');
+				const mobile = path.join(checkout, 'apps', 'mobile');
+				await mkdir(mobile, { recursive: true });
+				await writeFile(
+					path.join(mobile, '.rndevtools.json'),
+					JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT', URL_NAME] } })
+				);
+				await writeFile(
+					path.join(checkout, '.rndevtools.json'),
+					JSON.stringify({ lane: { envNames: [KEY_NAME] } })
+				);
+				worktrees.repositoryRoot = async () => checkout;
+				worktrees.worktrees = [
+					{
+						path: checkout,
+						branch: 'main',
+						repositoryRoot: checkout,
+						dirty: false,
+					},
+				];
+				return { checkout, mobile };
+			}
+
+			it('gives the backend port the names the app lists, read from the app directory', async () => {
+				const { checkout, mobile } = await monorepoApp();
+				expect(
+					(await up({ worktreePath: mobile, launch: false })).completed
+				).toBe(true);
+				expect(backends.ensured).toHaveLength(1);
+				expect(backends.ensured[0]).toMatchObject({
+					worktreePath: checkout,
+					appPath: mobile,
+					declaredEnvNames: ['EXAMPLE_VARIANT', URL_NAME],
+				});
+			});
+
+			it('reads the names from the app directory again for a lane up that resumes a stopped Metro', async () => {
+				const { mobile } = await monorepoApp();
+				const started = await up({ worktreePath: mobile, launch: false });
+				expect(started.completed).toBe(true);
+				metro.deadPids.add(started.lane?.metroPid as number);
+				expect(
+					(await up({ worktreePath: mobile, launch: false })).completed
+				).toBe(true);
+				expect(backends.ensured).toHaveLength(2);
+				expect(backends.ensured[1]?.declaredEnvNames).toEqual([
+					'EXAMPLE_VARIANT',
+					URL_NAME,
+				]);
+			});
+
+			it('reads the names from the app directory again at a late attach', async () => {
+				const { mobile } = await monorepoApp();
+				const config = path.join(mobile, '.rndevtools.json');
+				await writeFile(
+					config,
+					JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT'] } })
+				);
+				const late = deferred<LaneBackendLateAttach>();
+				backends.answers.push(starting(late.promise));
+				const receipt = await up({ worktreePath: mobile, launch: false });
+				expect(receipt.backend?.status).toBe('starting');
+				await writeFile(
+					config,
+					JSON.stringify({ lane: { envNames: ['EXAMPLE_VARIANT', URL_NAME] } })
+				);
+				late.resolve(ready());
+				await eventually(() =>
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					})
+				);
+				expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+					`lists ${URL_NAME}, which the local backend sets`
+				);
+			});
+
+			it('names them to the preflight of a lane up that resumes a stopped Metro', async () => {
+				const checked = recordPreflights();
+				backends.appEnvNames = () => [URL_NAME];
+				const started = await up({ backend: 'required', launch: false });
+				expect(started.completed).toBe(true);
+				metro.deadPids.add(started.lane?.metroPid as number);
+				checked.length = 0;
+				await up({ launch: false });
+				expect(checked[0]).toMatchObject({
+					worktreePath: WORKTREE,
+					backendEnvNames: [URL_NAME],
+				});
+			});
+
+			it('starts a lane whose backend cannot say which names it sets', async () => {
+				const checked = recordPreflights();
+				backends.appEnvNames = () => {
+					throw new Error('The Supabase state is not ready.');
+				};
+				expect(
+					(await up({ backend: 'required', launch: false })).completed
+				).toBe(true);
+				expect(checked[0]).toEqual({ worktreePath: WORKTREE });
+			});
+
+			describe('through the real Metro preflight', () => {
+				let app: string;
+				let spawnedEnv: NodeJS.ProcessEnv[];
+
+				beforeEach(async () => {
+					app = path.join(root, 'checkout');
+					const tools = path.join(root, 'tools');
+					await mkdir(path.join(app, 'node_modules', '.bin'), {
+						recursive: true,
+					});
+					await writeFile(
+						path.join(app, 'node_modules', '.bin', 'expo'),
+						'#!/bin/sh\n',
+						{ mode: 0o755 }
+					);
+					await mkdir(tools);
+					await writeFile(path.join(tools, 'node'), '#!/bin/sh\n', {
+						mode: 0o755,
+					});
+					worktrees.repositoryRoot = async () => app;
+					worktrees.worktrees = [
+						{ path: app, branch: 'main', repositoryRoot: app, dirty: false },
+					];
+					spawnedEnv = [];
+					const real = createMetroSupervisor({
+						environment: { PATH: tools },
+						toolPath: async (inherited) => inherited,
+						spawnProcess: (_command, _args, options) => {
+							spawnedEnv.push(options.env ?? {});
+							return {
+								pid: 4_343,
+								unref: () => undefined,
+								once: (_event: 'spawn', listener: () => void) => {
+									queueMicrotask(listener);
+								},
+								on: () => undefined,
+							};
+						},
+					});
+					metro.checkStart = real.checkStart;
+					metro.start = async (input) => {
+						await real.start(input);
+						metro.healthyPorts.add(input.port);
+						return metro.launch(input);
+					};
+					backends.appEnvNames = () => [URL_NAME, KEY_NAME];
+				});
+
+				async function declare(envNames: string[], dotenv: string[]) {
+					await writeFile(
+						path.join(app, '.rndevtools.json'),
+						JSON.stringify({ lane: { envNames } })
+					);
+					await writeFile(path.join(app, '.env.local'), dotenv.join('\n'));
+				}
+
+				it("refuses a required lane whose app lists a name the backend sets before the Simulator boots, and starts with backend off on the app's values", async () => {
+					await declare(
+						[URL_NAME, KEY_NAME],
+						[
+							`${URL_NAME}=https://example.supabase.co`,
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toBe(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, ${KEY_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove them from lane.envNames and from the app's .env files; to keep the app's values, start the lane with backend auto or off.`
+					);
+					// The receipt carries the yield, so whoever asked is told that
+					// keeping the app's value or using the backend is the user's call.
+					expect(refused.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						reasonText: expect.stringContaining(
+							`lists ${URL_NAME}, ${KEY_NAME}, which the local backend sets`
+						),
+					});
+					expect(simulator.actions).toEqual([]);
+					expect(backends.ensured).toEqual([]);
+					expect(spawnedEnv).toEqual([]);
+					const off = await up({
+						worktreePath: app,
+						backend: 'off',
+						launch: false,
+					});
+					expect(off.completed).toBe(true);
+					expect(backends.ensured).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(spawnedEnv[0]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+						[KEY_NAME]: 'sb_publishable_hosted_example',
+					});
+				});
+
+				it('refuses invalid settings before asking for the backend on a running lane', async () => {
+					await declare([URL_NAME], [`${URL_NAME}=https://example.com`]);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.completed).toBe(true);
+					expect(backends.ensured).toHaveLength(1);
+					await writeFile(path.join(app, '.rndevtools.json'), '{');
+					const retry = await up({ worktreePath: app, launch: false });
+					expect(backends.ensured).toHaveLength(1);
+					expect(retry.completed).toBe(false);
+					expect(retry.error).toContain('Invalid .rndevtools.json');
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("keeps an auto lane on the app's values when its app lists names the backend sets", async () => {
+					await declare(
+						[URL_NAME, KEY_NAME],
+						[
+							`${URL_NAME}=https://example.supabase.co`,
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					// This port serves the lane anyway; the lane still yields.
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.completed).toBe(true);
+					expect(backends.ensured).toHaveLength(1);
+					expect(backends.ensured[0]?.declaredEnvNames).toEqual([
+						URL_NAME,
+						KEY_NAME,
+					]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(spawnedEnv[0]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+						[KEY_NAME]: 'sb_publishable_hosted_example',
+					});
+					expect(started.backend).toEqual({
+						policy: 'auto',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						reasonText: `.rndevtools.json lane.envNames lists ${URL_NAME}, ${KEY_NAME}, which the local backend sets, so the lane keeps the app's values from .env.local and gets none from the backend. To use the local backend, remove them from lane.envNames and from the app's .env files.`,
+						appEnvNames: [],
+						warnings: ['dotenv-shadowed'],
+					});
+				});
+
+				it("keeps an auto lane on the app's values when a late attach brings a name its app lists, and launches it", async () => {
+					// A new worktree: nothing cached says which names its backend sets.
+					backends.appEnvNames = () => [];
+					await declare(
+						[URL_NAME],
+						[`${URL_NAME}=https://example.supabase.co`]
+					);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({ worktreePath: app });
+					expect(receipt.completed).toBe(true);
+					expect(receipt.backend).toMatchObject({
+						status: 'starting',
+						launch: 'deferred',
+					});
+					expect(spawnedEnv).toHaveLength(1);
+					late.resolve(ready());
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.lastLaunchedAt).toBeDefined()
+					);
+					// No respawn: Metro keeps the app's value, as the dev bundle does.
+					expect(spawnedEnv).toHaveLength(1);
+					expect(spawnedEnv[0]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[0]).not.toHaveProperty(KEY_NAME);
+					expect(lanes.getState().lanes[0]?.backend).toEqual({
+						policy: 'auto',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						reasonText: `.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets, so the lane keeps the app's value from .env.local and gets none from the backend. To use the local backend, remove it from lane.envNames and from the app's .env files.`,
+						appEnvNames: [],
+						warnings: ['dotenv-shadowed'],
+					});
+				});
+
+				it('reads lane.envNames again at a late attach, for a name the app came to list meanwhile', async () => {
+					backends.appEnvNames = () => [];
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({ worktreePath: app });
+					expect(receipt.backend).toMatchObject({
+						status: 'starting',
+						launch: 'deferred',
+					});
+					expect(backends.ensured[0]?.declaredEnvNames).toEqual([
+						'EXAMPLE_VARIANT',
+					]);
+					await declare(
+						['EXAMPLE_VARIANT', KEY_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					late.resolve(ready());
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.lastLaunchedAt).toBeDefined()
+					);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toMatch(
+						/^\.rndevtools\.json lane\.envNames lists EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY, /
+					);
+				});
+
+				it("keeps a restored lane on the app's values once its app lists a name the backend sets", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', KEY_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					// This port serves the restored lane anyway; the lane still yields.
+					await restart();
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+						})
+					);
+					expect(backends.ensured[1]).toMatchObject({
+						waitMs: 0,
+						declaredEnvNames: ['EXAMPLE_VARIANT', KEY_NAME],
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						`lists ${KEY_NAME}, which the local backend sets`
+					);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it('says why a late attach cannot restart Metro once .rndevtools.json is invalid, rather than leave the lane starting', async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({ worktreePath: app });
+					expect(receipt.backend).toMatchObject({
+						status: 'starting',
+						launch: 'deferred',
+					});
+					await writeFile(path.join(app, '.rndevtools.json'), '{');
+					late.resolve(ready());
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'ready',
+							metro: 'needs-restart',
+							launch: 'deferred',
+						})
+					);
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'Metro could not be restarted with the backend: Invalid .rndevtools.json.'
+					);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.lastLaunchedAt).toBeUndefined();
+				});
+
+				/** What the backend port answers once the app lists `names`. */
+				function yielded(names: string[]): LaneBackendEnsureResult {
+					return { summary: laneBackendYieldedSummary('auto', names) };
+				}
+
+				/** A lane the backend served, whose app then came to list URL_NAME. */
+				async function servedThenListed() {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					expect(spawnedEnv[0]).toMatchObject({
+						[URL_NAME]: API_URL,
+						[KEY_NAME]: PUBLISHABLE_KEY,
+					});
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					return started;
+				}
+
+				it("restarts a running lane's Metro without the backend's values at a lane up once its app lists one", async () => {
+					const started = await servedThenListed();
+					backends.answers.push(yielded([URL_NAME]));
+					const resumed = await up({ worktreePath: app, launch: false });
+					expect(resumed.completed).toBe(true);
+					expect(resumed.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'restarted',
+					});
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						EXAMPLE_VARIANT: 'development',
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					// That Metro has no backend values: the next lane up keeps it.
+					backends.answers.push(yielded([URL_NAME]));
+					await up({ worktreePath: app, launch: false });
+					expect(spawnedEnv).toHaveLength(2);
+					expect(metro.stopped).toHaveLength(1);
+				});
+
+				it("says why a lane up could not restart Metro without the backend's values, and keeps that Metro", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					// The app lists the name, but its .env.local does not set it.
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						['EXAMPLE_VARIANT=development']
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					const resumed = await up({ worktreePath: app, launch: false });
+					const missing = `App .env.local is missing lane variables: ${URL_NAME}.`;
+					expect(resumed.completed).toBe(false);
+					expect(resumed.error).toContain(missing);
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'needs-restart',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						`Metro could not be restarted without the backend's values: ${missing}`
+					);
+				});
+
+				it("runs a required lane as auto once a lane up for backend auto yields, though Metro could not restart without the backend's values, so a Metro restart restarts it without them", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					// The app lists the name, but its .env.local does not set it.
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						['EXAMPLE_VARIANT=development']
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					const asked = await up({
+						worktreePath: app,
+						backend: 'auto',
+						launch: false,
+					});
+					expect(asked.completed).toBe(false);
+					expect(asked.error).toContain(
+						`App .env.local is missing lane variables: ${URL_NAME}.`
+					);
+					expect(spawnedEnv).toHaveLength(1);
+					// That lane up took its answer: the lane runs auto, as asked.
+					expect(lanes.getState().lanes[0]).toMatchObject({
+						backendPolicy: 'auto',
+						backend: {
+							policy: 'auto',
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'needs-restart',
+						},
+					});
+					// Once .env.local sets the name, a Metro restart restarts it
+					// without the backend's values, as for any auto lane.
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					await lanes.restartMetro(started.lane?.id as string, 'operator');
+					expect(metroStops).not.toContain(
+						'Required backend yielded to a name the app lists'
+					);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'auto',
+						metro: 'restarted',
+					});
+				});
+
+				it("restarts Metro without the backend's values once a lane up's answer yields, though lanes.json takes no write of the lane's policy, and then fails that lane up", async () => {
+					const started = await servedThenListed();
+					// The first write once the lane up asks, the lane's policy, fails
+					// as on a full disk: the store takes the lane, lanes.json does not.
+					const write = LaneStore.prototype.upsert;
+					const unwritten: Lane[] = [];
+					const failOnce = vi.spyOn(LaneStore.prototype, 'upsert');
+					backends.onEnsure = () => {
+						backends.onEnsure = undefined;
+						failOnce.mockImplementationOnce(async function (
+							this: LaneStore,
+							lane: Lane
+						) {
+							unwritten.push(lane);
+							chmodSync(root, 0o500);
+							try {
+								await write.call(this, lane);
+							} finally {
+								chmodSync(root, 0o700);
+							}
+						});
+					};
+					backends.answers.push(yielded([URL_NAME]));
+					let resumed: LaneOperationReceipt;
+					try {
+						resumed = await up({ worktreePath: app, launch: false });
+					} finally {
+						failOnce.mockRestore();
+					}
+					expect(unwritten).toEqual([
+						expect.objectContaining({
+							backendPolicy: 'auto',
+							metroPid: started.lane?.metroPid,
+						}),
+					]);
+					expect(resumed.completed).toBe(false);
+					expect(resumed.error).toContain('EACCES');
+					// Metro restarted without the backend's values all the same.
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'restarted',
+					});
+				});
+
+				it("marks a lane's Metro needs-restart, with no Metro left with the backend's values, when a lane up's answer yields while lanes.json takes no write", async () => {
+					const started = await servedThenListed();
+					// lanes.json takes no write once the lane up asks, as on a full disk.
+					backends.onEnsure = () => {
+						backends.onEnsure = undefined;
+						chmodSync(root, 0o500);
+					};
+					backends.answers.push(yielded([URL_NAME]));
+					let resumed: LaneOperationReceipt;
+					try {
+						resumed = await up({ worktreePath: app, launch: false });
+					} finally {
+						chmodSync(root, 0o700);
+					}
+					expect(resumed.completed).toBe(false);
+					expect(metro.stopped.map((stop) => stop.pid)).toContain(
+						started.lane?.metroPid
+					);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'needs-restart',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						"Metro could not be restarted without the backend's values"
+					);
+				});
+
+				it("restarts Metro without the backend's values when a restart finds its app lists one", async () => {
+					const started = await servedThenListed();
+					backends.answers.push(yielded([URL_NAME]));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+						metro: 'restarted',
+					});
+				});
+
+				it("marks a restored Metro that still has the backend's values for a restart once its app lists one", async () => {
+					const started = await servedThenListed();
+					backends.answers.push(yielded([URL_NAME]));
+					await restart();
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'needs-restart',
+						})
+					);
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						"Its Metro still has the local backend's values. Run `rndevtools lane --operation up"
+					);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+					expect(spawnedEnv).toHaveLength(1);
+					backends.answers.push(yielded([URL_NAME]));
+					const resumed = await up({ worktreePath: app, launch: false });
+					expect(resumed.backend).toMatchObject({
+						status: 'skipped',
+						metro: 'restarted',
+					});
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+				});
+
+				it("reopens the dev client once a restart has dropped the backend's values", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app });
+					const opens = () =>
+						kinds().filter((kind) => kind === 'url.open').length;
+					expect(opens()).toBe(1);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					await lanes.restartMetro(started.lane?.id as string, 'operator');
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(opens()).toBe(2);
+				});
+
+				it("opens a held-back dev client once a restart has dropped the backend's values", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const started = await up({ worktreePath: app });
+					expect(started.backend).toMatchObject({ launch: 'deferred' });
+					expect(kinds()).not.toContain('url.open');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					await lanes.restartMetro(started.lane?.id as string, 'operator');
+					expect(kinds().filter((kind) => kind === 'url.open')).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.backend).not.toHaveProperty(
+						'launch'
+					);
+				});
+
+				it("stops a required lane's Metro when a restart finds its app lists a name the backend sets", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					// The restart fails, and says why, as a refused lane up does.
+					await expect(
+						lanes.restartMetro(started.lane?.id as string, 'operator')
+					).rejects.toThrow(
+						`The lane requires its local backend, so its Metro was stopped. .rndevtools.json lane.envNames lists ${URL_NAME}`
+					);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.metro).toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'The lane requires its local backend, so its Metro was stopped.'
+					);
+					expect(metroStops).toEqual([
+						'Required backend yielded to a name the app lists',
+					]);
+				});
+
+				it("refuses a required lane up that resumes a stopped Metro whose app came to list a name the backend sets, as the user's call", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					metro.deadPids.add(started.lane?.metroPid as number);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					simulator.state = simulatorState([
+						{ udid: UDID, state: 'shutdown' },
+						{ udid: OTHER_UDID, state: 'booted' },
+					]);
+					simulator.actions.length = 0;
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toBe(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
+					);
+					expect(refused.lane?.id).toBe(started.lane?.id);
+					// The receipt carries the yield, so whoever asked is told that
+					// keeping the app's value or using the backend is the user's call.
+					expect(refused.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(simulator.actions).toEqual([]);
+					expect(backends.ensured).toHaveLength(1);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("stops a required lane's Metro when a lane up finds its app lists a name the backend sets, and refuses that lane up", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					simulator.state = simulatorState([
+						{ udid: UDID, state: 'shutdown' },
+						{ udid: OTHER_UDID, state: 'booted' },
+					]);
+					simulator.actions.length = 0;
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toBe(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove it from lane.envNames and from the app's .env files; to keep the app's value, start the lane with backend auto or off.`
+					);
+					// The receipt carries the yield, so whoever asked is told that
+					// keeping the app's value or using the backend is the user's call.
+					expect(refused.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(simulator.actions).toEqual([]);
+					expect(backends.ensured).toHaveLength(1);
+					expect(backends.yielded).toEqual([started.lane?.id]);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(lanes.getState().lanes[0]?.metro).toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'The lane requires its local backend, so its Metro was stopped.'
+					);
+					expect(metroStops).toEqual([
+						'Required backend yielded to a name the app lists',
+					]);
+					// The next lane up is refused the same way, and starts no Metro.
+					const again = await up({ worktreePath: app, launch: false });
+					expect(again.error).toBe(refused.error);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("keeps an auto lane's Metro as it was when a lane up that asks for backend required is refused for a name its app lists", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toContain(`lane.envNames lists ${URL_NAME}`);
+					expect(metro.stopped).toEqual([]);
+					expect(backends.yielded).toEqual([]);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'auto',
+						status: 'ready',
+					});
+				});
+
+				it("keeps an auto lane's Metro at a plain lane up after a refused ask for backend required, once its app lists a name the backend sets", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					backends.answers.push({
+						summary: {
+							policy: 'required',
+							status: 'failed',
+							reason: 'failed',
+							reasonText: 'The database did not become healthy.',
+							appEnvNames: [],
+							warnings: [],
+						},
+					});
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(metro.stopped).toEqual([]);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					// The plain lane up retries the refused ask for required, but the
+					// lane still runs auto, so its Metro stays, as at that ask.
+					const retried = await up({ worktreePath: app, launch: false });
+					expect(retried.completed).toBe(false);
+					expect(retried.error).toContain(`lane.envNames lists ${URL_NAME}`);
+					expect(metro.stopped).toEqual([]);
+					expect(metroStops).toEqual([]);
+					expect(backends.yielded).toEqual([]);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+				});
+
+				it("restarts an auto lane's Metro without the backend's values after a refused ask for backend required, once its app lists a name the backend sets", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					backends.answers.push({
+						summary: {
+							policy: 'required',
+							status: 'failed',
+							reason: 'failed',
+							reasonText: 'The database did not become healthy.',
+							appEnvNames: [],
+							warnings: [],
+						},
+					});
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(metro.stopped).toEqual([]);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('auto', [URL_NAME]),
+					});
+					// The stack's ports moved: the restart runs the lane's own policy.
+					const outcome = await lanes
+						.restartMetro(started.lane?.id as string, 'ports-moved')
+						.then(
+							() => 'restarted',
+							(error: unknown) =>
+								error instanceof Error ? error.message : String(error)
+						);
+					expect(backends.ensured.at(-1)?.policy).toBe('auto');
+					expect(outcome).toBe('restarted');
+					expect(metroStops).not.toContain(
+						'Required backend yielded to a name the app lists'
+					);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]?.[URL_NAME]).toBe('https://example.supabase.co');
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'auto',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+				});
+
+				it("leaves a lane down's stop alone when a required lane up's ensure yields while the lane stops", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					const laneId = started.lane?.id as string;
+					// As when the app comes to list the name after the check before
+					// boot read lane.envNames: that check refuses no name.
+					backends.appEnvNames = () => [];
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					let answer: (result: LaneBackendEnsureResult) => void = () =>
+						undefined;
+					backends.answers.push(
+						new Promise<LaneBackendEnsureResult>((resolve) => {
+							answer = resolve;
+						})
+					);
+					const ensuring = new Promise<void>((resolve) => {
+						backends.onEnsure = () => resolve();
+					});
+					const refused = up({ worktreePath: app, launch: false });
+					await ensuring;
+					// The lane down's Metro takes its time to exit.
+					const stop = metro.stop;
+					let stops = 0;
+					let exit: () => void = () => undefined;
+					let stopping: () => void = () => undefined;
+					const stopReached = new Promise<void>((resolve) => {
+						stopping = resolve;
+					});
+					metro.stop = async (pid, port, directory, options) => {
+						stops += 1;
+						if (stops === 1) {
+							stopping();
+							await new Promise<void>((resolve) => {
+								exit = resolve;
+							});
+						}
+						return stop(pid, port, directory, options);
+					};
+					const down = lanes.stopLane(laneId);
+					await stopReached;
+					answer({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					const result = await refused;
+					exit();
+					await down;
+					expect(result.completed).toBe(false);
+					expect(result.error).toBe(
+						`Lane ${laneId} stopped while its backend was being ensured.`
+					);
+					// The lane down's stop is the only one, and its reason stands.
+					expect(stops).toBe(1);
+					expect(metroStops).toEqual(['Explicit lane stop or session release']);
+					expect(backends.yielded).toEqual([]);
+					expect(lanes.getState().lanes).toEqual([]);
+				});
+
+				it("tells the port again that a lane is gone when its lane up's ensure yields after a lane down stopped it", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					const laneId = started.lane?.id as string;
+					backends.appEnvNames = () => [];
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					let answer: (result: LaneBackendEnsureResult) => void = () =>
+						undefined;
+					backends.answers.push(
+						new Promise<LaneBackendEnsureResult>((resolve) => {
+							answer = resolve;
+						})
+					);
+					const ensuring = new Promise<void>((resolve) => {
+						backends.onEnsure = () => resolve();
+					});
+					const refused = up({ worktreePath: app, launch: false });
+					await ensuring;
+					// The lane down finishes, and lets go of the backend, first.
+					await lanes.stopLane(laneId);
+					expect(backends.detached).toEqual([laneId]);
+					// The port may take the lane's yield after it was told the lane
+					// is gone, so the lane up tells it again once the ensure settles.
+					answer({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					const result = await refused;
+					expect(result.completed).toBe(false);
+					expect(result.error).toBe(
+						`Lane ${laneId} stopped while its backend was being ensured.`
+					);
+					expect(backends.detached).toEqual([laneId, laneId]);
+					expect(backends.yielded).toEqual([]);
+					expect(metroStops).toEqual(['Explicit lane stop or session release']);
+					expect(lanes.getState().lanes).toEqual([]);
+				});
+
+				it("stops a required lane's Metro when its lane up's ensure finds a name the check before boot did not see", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					// As when the app comes to list the name after the check before
+					// boot read lane.envNames: that check refuses no name.
+					backends.appEnvNames = () => [];
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(backends.ensured).toHaveLength(2);
+					expect(backends.yielded).toEqual([started.lane?.id]);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(lanes.getState().lanes[0]?.metro).toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'The lane requires its local backend, so its Metro was stopped.'
+					);
+					expect(metroStops).toEqual([
+						'Required backend yielded to a name the app lists',
+					]);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("keeps a required lane's Metro when its lane up's ensure fails for another reason", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					backends.answers.push({
+						summary: {
+							policy: 'required',
+							status: 'failed',
+							reason: 'failed',
+							reasonText: 'The database did not become healthy.',
+							appEnvNames: [],
+							warnings: [],
+						},
+					});
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(backends.ensured).toHaveLength(2);
+					// Only a yield stops the Metro: the lane itself keeps running as it
+					// was, and the port is not told the lane yielded.
+					expect(backends.yielded).toEqual([]);
+					expect(metro.stopped).toEqual([]);
+					expect(metroStops).toEqual([]);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'failed',
+					});
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("fails a required lane's Metro restart with why its Metro could not be stopped", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					const pid = started.lane?.metroPid as number;
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					// The Metro outlives SIGTERM and SIGKILL.
+					metro.stop = async () => undefined;
+					let outcome: string | undefined;
+					const restart = lanes
+						.restartMetro(started.lane?.id as string, 'operator')
+						.then(
+							() => 'resolved',
+							(error: unknown) =>
+								error instanceof Error ? error.message : String(error)
+						)
+						.then((text) => {
+							outcome = text;
+						});
+					// Both waits run on the injected clock: move it until the stop gives up.
+					await advanceClockUntil(() => outcome !== undefined);
+					await restart;
+					expect(outcome).toContain(
+						'The lane requires its local backend, but its Metro could not be stopped: It did not exit after SIGTERM and SIGKILL.'
+					);
+					expect(outcome).toContain(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}`
+					);
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toBe(outcome);
+					expect(metro.isProcessRunning(pid)).toBe(true);
+					expect(lanes.getState().lanes[0]?.metro).not.toBe('stopped');
+				});
+
+				it("drops a held-back launch when a refused lane up stops a required lane's Metro, and applies nothing an older late answer brings", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const started = await up({ worktreePath: app, backend: 'required' });
+					expect(started.backend).toMatchObject({
+						status: 'starting',
+						launch: 'deferred',
+					});
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					const refused = await up({ worktreePath: app, launch: false });
+					expect(refused.completed).toBe(false);
+					expect(lanes.getState().lanes[0]?.metro).toBe('stopped');
+					expect(lanes.getState().lanes[0]?.backend).not.toHaveProperty(
+						'launch'
+					);
+					// The first lane up's answer comes now. It belongs to an older ask,
+					// so the lane keeps what the refused lane up said of its Metro.
+					late.resolve(ready());
+					await new Promise((resolve) => setTimeout(resolve, 50));
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						'The lane requires its local backend, so its Metro was stopped.'
+					);
+					// A later lane up that asks for no launch opens no dev client.
+					await up({ worktreePath: app, backend: 'auto', launch: false });
+					expect(kinds()).not.toContain('url.open');
+				});
+
+				it("restarts Metro without the backend's values once a restart's late attach yields, and reopens the dev client", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app });
+					const opens = () =>
+						kinds().filter((kind) => kind === 'url.open').length;
+					expect(opens()).toBe(1);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					// The stack starts again and moves its ports: the restart asks
+					// during that job, and the backend yields once it ends.
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					expect(spawnedEnv).toHaveLength(1);
+					late.resolve({
+						summary: laneBackendYieldedSummary('auto', [URL_NAME]),
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'restarted',
+						})
+					);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						started.lane?.metroPid,
+					]);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					await eventually(() => expect(opens()).toBe(2));
+				});
+
+				it("restarts Metro without the backend's values when its app comes to list a name while a restart's stack starts", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					late.resolve(ready(MOVED_API_URL));
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'restarted',
+						})
+					);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+					expect(backends.yielded).toEqual([started.lane?.id]);
+				});
+
+				it("restarts Metro without the backend's values when its app comes to list a name while a lane up's stack starts", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend?.status).toBe('ready');
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const resumed = await up({ worktreePath: app, launch: false });
+					expect(resumed.backend?.status).toBe('starting');
+					expect(spawnedEnv).toHaveLength(1);
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					late.resolve(ready(MOVED_API_URL));
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'restarted',
+						})
+					);
+					expect(spawnedEnv).toHaveLength(2);
+					expect(spawnedEnv[1]).toMatchObject({
+						[URL_NAME]: 'https://example.supabase.co',
+					});
+					expect(spawnedEnv[1]).not.toHaveProperty(KEY_NAME);
+				});
+
+				it("stops a required lane's Metro when its late attach yields, and says why it stopped", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(receipt.backend?.status).toBe('starting');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					late.resolve({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.metro).toBe('stopped')
+					);
+					expect(metro.stopped.map((stop) => stop.pid)).toEqual([
+						receipt.lane?.metroPid,
+					]);
+					expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(metroStops).toEqual([
+						'Required backend yielded to a name the app lists',
+					]);
+				});
+
+				it("says why a late attach that yields could not restart Metro without the backend's values", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					// The app lists the name, but its .env.local does not set it.
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						['EXAMPLE_VARIANT=development']
+					);
+					late.resolve({
+						summary: laneBackendYieldedSummary('auto', [URL_NAME]),
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'needs-restart',
+						})
+					);
+					expect(lanes.getState().lanes[0]?.backend?.reasonText).toContain(
+						`Metro could not be restarted without the backend's values: App .env.local is missing lane variables: ${URL_NAME}.`
+					);
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+				});
+
+				it("starts no Metro for a lane whose Metro is gone when a restart's late attach yields", async () => {
+					const started = await servedThenListed();
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					metro.deadPids.add(started.lane?.metroPid as number);
+					late.resolve({
+						summary: laneBackendYieldedSummary('auto', [URL_NAME]),
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+						})
+					);
+					// Queued behind that late attach.
+					await expect(
+						lanes.restartMetro(started.lane?.id as string, 'operator')
+					).rejects.toThrow("Metro isn't running");
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("keeps an auto lane's Metro as it was when a restart's late attach fails", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({ worktreePath: app, launch: false });
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+					late.resolve({
+						summary: {
+							policy: 'auto',
+							status: 'failed',
+							reason: 'failed',
+							reasonText: 'The local backend did not start.',
+							appEnvNames: [],
+							warnings: [],
+						},
+					});
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend?.status).toBe('failed')
+					);
+					// Queued behind that late attach; the stack is back with the same
+					// values, so this Metro needs no restart.
+					await up({ worktreePath: app, launch: false });
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("tells a restored required lane whose Metro still has the backend's values how to keep the app's values", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.backend?.status).toBe('ready');
+					await declare(
+						['EXAMPLE_VARIANT', URL_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${URL_NAME}=https://example.supabase.co`,
+						]
+					);
+					backends.answers.push({
+						summary: laneBackendYieldedSummary('required', [URL_NAME]),
+					});
+					await restart();
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							policy: 'required',
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+							metro: 'needs-restart',
+						})
+					);
+					// A lane up would be refused: the launch says what does work.
+					const launched = await lanes.runOperation({
+						actionId: 'op-launch-restored-required',
+						kind: 'lane.launch',
+						laneId: started.lane?.id as string,
+					});
+					expect(launched.completed).toBe(false);
+					expect(launched.error).toContain(
+						"Its Metro still has the local backend's values."
+					);
+					expect(launched.error).toContain(
+						'start the lane with backend auto or off'
+					);
+					expect(launched.error).not.toContain('to restart it without them');
+				});
+
+				it('tells the port to let go of a lane it yields to at a late attach', async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const late = deferred<LaneBackendLateAttach>();
+					backends.answers.push(starting(late.promise));
+					const receipt = await up({ worktreePath: app });
+					await declare(
+						['EXAMPLE_VARIANT', KEY_NAME],
+						[
+							'EXAMPLE_VARIANT=development',
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					late.resolve(ready());
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+						})
+					);
+					expect(backends.yielded).toEqual([receipt.lane?.id]);
+					expect(backends.detached).toEqual([]);
+					// Its Metro never had the backend's values: it is left as it was.
+					expect(spawnedEnv).toHaveLength(1);
+					expect(metro.stopped).toEqual([]);
+				});
+
+				it('refuses a required lane up on a running lane whose app lists a name the backend sets, before the Simulator boots', async () => {
+					await declare(
+						[URL_NAME, KEY_NAME],
+						[
+							`${URL_NAME}=https://example.supabase.co`,
+							`${KEY_NAME}=sb_publishable_hosted_example`,
+						]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					simulator.state = simulatorState([
+						{ udid: UDID, state: 'shutdown' },
+						{ udid: OTHER_UDID, state: 'booted' },
+					]);
+					simulator.actions.length = 0;
+					backends.appEnvNames = () => [URL_NAME, KEY_NAME];
+					const refused = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(refused.completed).toBe(false);
+					expect(refused.error).toBe(
+						`.rndevtools.json lane.envNames lists ${URL_NAME}, ${KEY_NAME}, which the local backend sets when it serves a lane. To use the local backend, remove them from lane.envNames and from the app's .env files; to keep the app's values, start the lane with backend auto or off.`
+					);
+					// The receipt carries the yield, so whoever asked is told that
+					// keeping the app's value or using the backend is the user's call.
+					expect(refused.backend).toMatchObject({
+						policy: 'required',
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					expect(simulator.actions).toEqual([]);
+					// The lane keeps its auto backend: a plain lane up completes, and
+					// keeps the Metro that never had the backend's values.
+					backends.answers.push(yielded([URL_NAME]));
+					expect(
+						(await up({ worktreePath: app, launch: false })).completed
+					).toBe(true);
+					expect(metro.stopped).toEqual([]);
+					expect(spawnedEnv).toHaveLength(1);
+				});
+
+				it("leaves a restored lane whose Metro never had the backend's values as it was", async () => {
+					await declare(
+						[URL_NAME],
+						[`${URL_NAME}=https://example.supabase.co`]
+					);
+					backends.answers.push(yielded([URL_NAME]));
+					const started = await up({ worktreePath: app, launch: false });
+					expect(started.backend).toMatchObject({
+						status: 'skipped',
+						reason: 'dotenv-shadowed',
+					});
+					backends.answers.push(yielded([URL_NAME]));
+					await restart();
+					await eventually(() =>
+						expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+							status: 'skipped',
+							reason: 'dotenv-shadowed',
+						})
+					);
+					expect(lanes.getState().lanes[0]?.backend).not.toHaveProperty(
+						'metro'
+					);
+					expect(lanes.getState().lanes[0]?.metroPid).toBe(
+						started.lane?.metroPid
+					);
+				});
+
+				it('refuses a lane.ios bundle identifier a lane record would refuse, before the Simulator boots', async () => {
+					worktrees.readExpoIdentity = readExpoIdentity;
+					await writeFile(
+						path.join(app, '.rndevtools.json'),
+						JSON.stringify({
+							lane: {
+								ios: { scheme: 'exampleapp', bundleIdentifier: '-example.app' },
+							},
+						})
+					);
+					const refused = await up({
+						worktreePath: app,
+						backend: 'off',
+						launch: false,
+					});
+					expect(refused).toMatchObject({
+						completed: false,
+						error:
+							'Invalid .rndevtools.json. Check lane.envNames and the lane.ios scheme and bundle identifier.',
+					});
+					expect(simulator.actions).toEqual([]);
+					expect(spawnedEnv).toEqual([]);
+					expect(lanes.getState().lanes).toEqual([]);
+				});
+
+				it("gives a required backend's values to an app that leaves its names out of lane.envNames", async () => {
+					await declare(['EXAMPLE_VARIANT'], ['EXAMPLE_VARIANT=development']);
+					const started = await up({
+						worktreePath: app,
+						backend: 'required',
+						launch: false,
+					});
+					expect(started.completed).toBe(true);
+					expect(backends.ensured).toHaveLength(1);
+					expect(spawnedEnv).toHaveLength(1);
+					expect(spawnedEnv[0]).toMatchObject({
+						EXAMPLE_VARIANT: 'development',
+						[URL_NAME]: API_URL,
+						[KEY_NAME]: PUBLISHABLE_KEY,
+					});
+				});
+			});
+		});
 
 		it('restores a backend hold after restart without replacing Metro or reopening the app', async () => {
 			const started = await up();
@@ -4261,6 +6075,895 @@ describe('LaneService', () => {
 			expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
 			expect(metro.started).toHaveLength(2);
 			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+		});
+
+		it('lets go of an off lane at a refused ask for backend required, which it goes on saying until its next lane up', async () => {
+			const started = await up({ backend: 'off' });
+			const laneId = started.lane?.id as string;
+			const opened = () => kinds().filter((kind) => kind === 'url.open');
+			expect(opened()).toHaveLength(1);
+			// An app .env file sets a name the backend sets: the stack serves the
+			// lane, but a required lane gets none of its values, so this lane up
+			// is refused and the lane runs off as it was.
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `.env:1 sets ${URL_NAME}; Expo reads it instead of the lane's value. Remove it from the app's .env files.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			// A lane that runs off holds no stack: the port lets go of it at
+			// once, and the refused ask stays recorded for its retry, naming
+			// neither the stack nor its URL.
+			expect(backends.detached).toEqual([laneId]);
+			const refusal = lanes.getState().lanes[0]?.backend;
+			expect(refusal).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+				reasonText: expect.stringContaining('.env:1 sets'),
+			});
+			expect(refusal).not.toHaveProperty('stackId');
+			expect(refusal).not.toHaveProperty('apiUrl');
+			// Nothing holds the stack now, so it stops. The lane still says why
+			// its ask was refused, and so does a launch, which waits for that
+			// backend.
+			const initial = createSupabaseDemoState();
+			const template = initial.stacks[0];
+			if (!template) throw new Error('Demo stack fixture missing.');
+			backends.runtimeState = {
+				...initial,
+				stacks: [
+					{
+						...template,
+						id: STACK_ID,
+						state: 'stopped',
+						lifecycle: 'stopped',
+						exposure: { verdict: 'loopback' },
+						mode: { value: 'managed' },
+						flags: [],
+					},
+				],
+			};
+			lanes.backendsChanged();
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			const launch = await lanes.runOperation({
+				actionId: 'off-refused-launch',
+				kind: 'lane.launch',
+				laneId,
+			});
+			expect(launch.completed).toBe(false);
+			expect(launch.error).toContain('.env:1 sets');
+			// A Metro restart the stack asked for while the ask held the lane
+			// (its ports moved meanwhile) comes once the port has let go of it.
+			// The lane holds no stack, so its Metro, its app and the refused ask
+			// stay as they were.
+			// Whoever asked is told what to run once the cause is fixed.
+			const refusedRestart = lanes.restartMetro(laneId, 'ports-moved');
+			await expect(refusedRestart).rejects.toThrow('holds no stack');
+			await expect(refusedRestart).rejects.toThrow(
+				'Run `rndevtools lane --operation up --worktree <app directory> --backend required` again once what the refusal names is fixed.'
+			);
+			expect(metro.started).toHaveLength(1);
+			expect(opened()).toHaveLength(1);
+			expect(backends.detached).toEqual([laneId]);
+			expect(backends.ensured).toHaveLength(1);
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			// Its next lane up that goes through ends the ask, and a Metro
+			// restart then runs the lane off as before: Metro restarts without
+			// the backend's values, and its app opens again.
+			const resumed = await up({ backend: 'off', launch: false });
+			expect(resumed.completed).toBe(true);
+			expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+			expect(opened()).toHaveLength(2);
+			expect(backends.ensured).toHaveLength(1);
+		});
+
+		it('keeps the backend of a lane that runs auto when its ask for backend required is refused', async () => {
+			const started = await up({ launch: false });
+			expect(started.backend?.status).toBe('ready');
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `.env:1 sets ${URL_NAME}; Expo reads it instead of the lane's value. Remove it from the app's .env files.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			// The lane runs on as it was, with the stack's values: the port
+			// keeps it, and the refused ask stays recorded for its retry.
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('auto');
+			expect(backends.detached).toEqual([]);
+			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+			});
+			expect(metro.started).toHaveLength(1);
+			expect(metro.stopped).toEqual([]);
+		});
+
+		it('runs a lane stored with no backend policy as before when its ask for backend required is refused, holding no stack', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			// A lane stored before lanes kept a policy holds no stack: none is
+			// restored for it.
+			expect(backends.ensured).toEqual([]);
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `.env:1 sets ${URL_NAME}; Expo reads it instead of the lane's value. Remove it from the app's .env files.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+			// It held no stack before the ask (a Metro restart that gives such a
+			// lane a hold stores auto), so the port lets go of it, as of a lane
+			// that runs off, and the refused ask stays recorded.
+			expect(backends.detached).toEqual([laneId]);
+			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+			});
+			// Its app comes to list a name the backend sets. The retry asks for
+			// required again and is refused with the yield, but the lane never
+			// ran required: its Metro, which has no backend values, stays.
+			backends.answers.push({
+				summary: laneBackendYieldedSummary('required', [URL_NAME]),
+			});
+			const retried = await up({ launch: false });
+			expect(retried.completed).toBe(false);
+			expect(backends.ensured.at(-1)).toMatchObject({ policy: 'required' });
+			expect(metro.stopped).toEqual([]);
+			expect(backends.yielded).toEqual([]);
+			expect(backends.detached).toEqual([laneId, laneId]);
+			// A Metro restart the stack asked for while an ask held the lane
+			// comes once the port has let go of it: nothing is asked for the
+			// lane, which holds no stack, and its Metro stays.
+			const asked = backends.ensured.length;
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'holds no stack'
+			);
+			expect(backends.ensured).toHaveLength(asked);
+			expect(metro.started).toHaveLength(1);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+		});
+
+		it('leaves a lane stored with no backend policy as it was at a Metro restart the stack asked for while a refused ask held it', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			// The ask joins a start someone else asked for. That start moves the
+			// stack's ports, so the engine restarts the Metro of every lane the
+			// stack lists, this one too, and the restart waits behind the lane up.
+			const answer = deferred<LaneBackendEnsureResult>();
+			backends.answers.push(answer.promise);
+			const restarted = deferred<string>();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				void lanes.restartMetro(laneId, 'ports-moved').then(
+					() => restarted.resolve('restarted'),
+					(error: unknown) =>
+						restarted.resolve(
+							error instanceof Error ? error.message : String(error)
+						)
+				);
+			};
+			const refused = up({ backend: 'required', launch: false });
+			await eventually(() => expect(backends.ensured).toHaveLength(1));
+			answer.resolve({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			expect((await refused).completed).toBe(false);
+			// The port let go of the lane at the refusal, so the restart asks
+			// for nothing: the lane gets none of the stack's values and no hold,
+			// and goes on saying why its ask was refused.
+			const outcome = await restarted.promise;
+			expect(backends.ensured.map((input) => input.policy)).toEqual([
+				'required',
+			]);
+			expect(metro.started).toHaveLength(1);
+			expect(backends.detached).toEqual([laneId]);
+			expect(outcome).toContain('holds no stack');
+			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+			});
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+		});
+
+		it('keeps the hold of a lane stored with no backend policy once a Metro restart ran it as auto', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			// A restart runs a lane with no policy as auto: the port holds it,
+			// and its Metro gets the stack's values.
+			await lanes.restartMetro(laneId, 'operator');
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+			// So a refused ask for required keeps the hold those values need, as
+			// for any lane that runs auto, and the lane runs as auto from then on.
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([]);
+			expect(lanes.getState().lanes[0]?.backend).toMatchObject({
+				policy: 'required',
+				status: 'shadowed',
+				stackId: STACK_ID,
+			});
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('auto');
+			// A desktop restart gives it its hold back, as any lane that runs auto.
+			const asked = backends.ensured.length;
+			await restart();
+			await eventually(() => expect(backends.ensured).toHaveLength(asked + 1));
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+		});
+
+		it('holds an off lane a refused ask let go of once its next lane up asks for auto, and restarts its Metro with the values', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([laneId]);
+			// Its next lane up asks for auto and goes through: the port holds the
+			// lane and the refused ask ends, so a Metro restart the stack asks for
+			// then restarts it with the stack's values.
+			const resumed = await up({ backend: 'auto', launch: false });
+			expect(resumed.completed).toBe(true);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('auto');
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+		});
+
+		it('lets go again of an off lane whose retry of a refused ask is cancelled, which goes on saying why it was refused', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([laneId]);
+			const refusal = lanes.getState().lanes[0]?.backend;
+			// Its retry asks again, and the port holds the lane for the ask. The
+			// retry is cancelled meanwhile, so it does not go through: the port
+			// lets go of the lane again, which goes on saying why its ask was
+			// refused.
+			const answer = deferred<LaneBackendEnsureResult>();
+			backends.answers.push(answer.promise);
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'required',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(2);
+			expect(backends.detached).toEqual([laneId, laneId]);
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			// The answer the retry left comes all the same, and the port may
+			// have taken the hold only after the cancel: it lets go once more.
+			answer.resolve(ready());
+			await eventually(() =>
+				expect(backends.detached).toEqual([laneId, laneId, laneId])
+			);
+			// The lane holds no stack, so a Metro restart leaves it as it was.
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'holds no stack'
+			);
+			expect(metro.started).toHaveLength(1);
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+		});
+
+		it('lets go of an off lane whose ask for backend auto is cancelled, now and once the ask settles, and runs it off as before', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			// The port holds the lane for the ask, which is cancelled: the lane
+			// up does not go through, so the port lets go of the lane, now and
+			// once the ask settles.
+			const answer = deferred<LaneBackendEnsureResult>();
+			backends.answers.push(answer.promise);
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.detached).toEqual([laneId]);
+			answer.resolve(ready());
+			await eventually(() =>
+				expect(backends.detached).toEqual([laneId, laneId])
+			);
+			// The lane runs off as before.
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.ensured).toHaveLength(1);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+		});
+
+		it('lets go of a lane stored with no backend policy whose ask is cancelled', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			// Such a lane holds no stack, as one that runs off.
+			const answer = deferred<LaneBackendEnsureResult>();
+			backends.answers.push(answer.promise);
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.detached).toEqual([laneId]);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+			answer.resolve(ready());
+			await eventually(() =>
+				expect(backends.detached).toEqual([laneId, laneId])
+			);
+		});
+
+		it('keeps the hold of an auto lane whose ask for backend required is cancelled', async () => {
+			const started = await up({ backend: 'auto', launch: false });
+			const laneId = started.lane?.id as string;
+			// An auto lane holds the stack by its own policy, so a lane up that
+			// does not go through leaves the hold as it was, and so does the
+			// answer it left.
+			const answer = deferred<LaneBackendEnsureResult>();
+			backends.answers.push(answer.promise);
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'required',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(2);
+			expect(backends.detached).toEqual([]);
+			answer.resolve(ready());
+			// The restart waits behind whatever the answer started for the app.
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.detached).toEqual([]);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('auto');
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+		});
+
+		it('keeps the hold of a required lane whose ask is cancelled', async () => {
+			const started = await up({ backend: 'required', launch: false });
+			const laneId = started.lane?.id as string;
+			// So does a lane that runs required.
+			const answer = deferred<LaneBackendEnsureResult>();
+			backends.answers.push(answer.promise);
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'required',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.detached).toEqual([]);
+			answer.resolve(ready());
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.detached).toEqual([]);
+			expect(backends.ensured.at(-1)).toMatchObject({
+				laneId,
+				policy: 'required',
+			});
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+		});
+
+		it('keeps the hold a later lane up that went through gave an off lane when the cancelled ask before it settles', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			const answer = deferred<LaneBackendEnsureResult>();
+			backends.answers.push(answer.promise);
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.detached).toEqual([laneId]);
+			// The next lane up asks for auto, and the port holds the lane for it.
+			// The answer the cancelled one left comes while it waits for its own.
+			const second = deferred<LaneBackendEnsureResult>();
+			backends.answers.push(second.promise);
+			const resumed = up({ backend: 'auto', launch: false });
+			await eventually(() => expect(backends.ensured).toHaveLength(2));
+			answer.resolve(ready());
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(backends.detached).toEqual([laneId]);
+			// It goes through, and the lane runs auto: the port keeps its hold,
+			// so a Metro restart gives Metro the stack's values.
+			second.resolve(ready());
+			expect((await resumed).completed).toBe(true);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('auto');
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.detached).toEqual([laneId]);
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+		});
+
+		it('keeps on record a refused ask that let go of a lane through a detach restart, so the restarts after it leave the lane as it was', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			// From a build that kept no hash of what its Metro was given.
+			delete stored.lanes[0].backendEnvHash;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			const refusal = lanes.getState().lanes[0]?.backend;
+			// A detach restart takes any backend values out of the lane's Metro,
+			// so this one restarts without them. The lane holds no stack, and
+			// its refused ask stays on record, mark and all.
+			await lanes.restartMetro(laneId, 'detach');
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			// So a restart after it leaves the lane as it was.
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'holds no stack'
+			);
+			expect(backends.ensured.map((input) => input.policy)).toEqual([
+				'required',
+			]);
+			expect(metro.started).toHaveLength(2);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+		});
+
+		it('asks nothing for an off lane whose lane up is cancelled before it asks, and runs it off as before', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			// The cancel comes while the lane up reads the Simulator inventory,
+			// before it asks the port, so the wait for an answer would not see
+			// it: the lane up ends there and asks nothing.
+			const asked = backends.ensured.length;
+			const controller = new AbortController();
+			const refresh = simulator.refresh;
+			simulator.refresh = async () => {
+				simulator.refresh = refresh;
+				controller.abort();
+				return simulator.state;
+			};
+			const ended = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(ended.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(asked);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			// Nothing holds the lane, which runs off as before.
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.ensured).toHaveLength(asked);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+		});
+
+		it('asks nothing for the retry of a refused ask cancelled before it asks, so the lane goes on holding no stack and saying why', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([laneId]);
+			const refusal = lanes.getState().lanes[0]?.backend;
+			// Its retry is cancelled before it asks again, so the port does not
+			// hold the lane for it.
+			const asked = backends.ensured.length;
+			const controller = new AbortController();
+			const refresh = simulator.refresh;
+			simulator.refresh = async () => {
+				simulator.refresh = refresh;
+				controller.abort();
+				return simulator.state;
+			};
+			const ended = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'required',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(ended.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(asked);
+			expect(backends.detached).toEqual([laneId]);
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			// The lane holds no stack, as its refused ask says, so a Metro
+			// restart leaves it as it was.
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'holds no stack'
+			);
+			expect(metro.started).toHaveLength(1);
+		});
+
+		it('asks nothing for a lane stored with no backend policy whose lane up times out before it asks', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const stored = JSON.parse(await readFile(file, 'utf8'));
+			delete stored.lanes[0].backendPolicy;
+			await writeFile(file, JSON.stringify(stored));
+			await restart();
+			// A plain lane up asks for the environment's default. This one
+			// reaches its deadline before it asks.
+			const asked = backends.ensured.length;
+			const controller = new AbortController();
+			const refresh = simulator.refresh;
+			simulator.refresh = async () => {
+				simulator.refresh = refresh;
+				controller.abort(
+					new DOMException('RN Devtools stopped waiting.', 'TimeoutError')
+				);
+				return simulator.state;
+			};
+			const ended = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(ended.timedOut).toBe(true);
+			expect(backends.ensured).toHaveLength(asked);
+			expect(backends.detached).toEqual([]);
+			expect(lanes.getState().lanes[0]?.id).toBe(laneId);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBeUndefined();
+		});
+
+		it('lets go of an off lane whose lane up is cancelled once its answer came, before it took it', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			// The port holds the lane for the ask and answers at once, and the
+			// cancel comes with the answer: the lane up ends before it takes
+			// it, so it lets go of the lane, as one cancelled during the wait.
+			backends.answers.push(ready());
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(1);
+			await eventually(() =>
+				expect(backends.detached).toEqual([laneId, laneId])
+			);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.ensured).toHaveLength(1);
+			expect(metro.started.at(-1)).not.toHaveProperty('laneEnv');
+		});
+
+		it('keeps the hold of an auto lane whose lane up is cancelled once its answer came', async () => {
+			const started = await up({ backend: 'auto', launch: false });
+			const laneId = started.lane?.id as string;
+			// An auto lane holds the stack by its own policy, so the cancelled
+			// lane up leaves the hold as it was.
+			backends.answers.push(ready());
+			const controller = new AbortController();
+			backends.onEnsure = () => {
+				backends.onEnsure = undefined;
+				controller.abort();
+			};
+			const cancelled = await lanes.runOperation(
+				{
+					actionId: 'op-backend-cancelled',
+					kind: 'lane.start',
+					worktreePath: WORKTREE,
+					simulatorUdid: UDID,
+					environment: 'development',
+					launch: false,
+					backend: 'auto',
+					agent: { kind: 'claude', sessionId: 'session-1' },
+				},
+				controller.signal
+			);
+			expect(cancelled.cancelled).toBe(true);
+			expect(backends.ensured).toHaveLength(2);
+			expect(backends.detached).toEqual([]);
+			// The restart waits behind whatever the answer started for the app.
+			await lanes.restartMetro(laneId, 'ports-moved');
+			expect(backends.detached).toEqual([]);
+			expect(backends.ensured.at(-1)).toMatchObject({ laneId, policy: 'auto' });
+			expect(metro.started.at(-1)?.laneEnv).toEqual(backendEnv(API_URL));
+		});
+
+		it('names the environment of a lane a refused ask let go of in the lane up its restart refusal gives', async () => {
+			const started = await up({
+				backend: 'off',
+				environment: 'staging',
+				launch: false,
+			});
+			const laneId = started.lane?.id as string;
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({
+				backend: 'required',
+				environment: 'staging',
+				launch: false,
+			});
+			expect(refused.completed).toBe(false);
+			expect(backends.detached).toEqual([laneId]);
+			// A lane up for the app's directory resumes the lane in whichever
+			// environment it names, so the refusal names the lane's own.
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'Run `rndevtools lane --operation up --worktree <app directory> --environment staging --backend required` again once what the refusal names is fixed.'
+			);
+		});
+
+		it('drops a late attach from before the backend was turned off, even once a refused ask recorded the lane anew', async () => {
+			const started = await up({ backend: 'off', launch: false });
+			const laneId = started.lane?.id as string;
+			// A lane up for auto while the stack starts leaves a late attach.
+			const late = deferred<LaneBackendLateAttach>();
+			backends.answers.push(starting(late.promise));
+			expect((await up({ backend: 'auto', launch: false })).completed).toBe(
+				true
+			);
+			// Turned off, the lane's record goes, and a refused ask then records
+			// the lane anew.
+			expect((await up({ backend: 'off', launch: false })).completed).toBe(
+				true
+			);
+			backends.answers.push({
+				summary: {
+					policy: 'required',
+					status: 'shadowed',
+					reason: 'dotenv-shadowed',
+					stackId: STACK_ID,
+					apiUrl: API_URL,
+					appEnvNames: [],
+					warnings: ['dotenv-shadowed'],
+					reasonText: `Remove ${URL_NAME} from the app's .env files, where Expo reads it instead of the lane's value: .env:1 sets ${URL_NAME}.`,
+				},
+			});
+			const refused = await up({ backend: 'required', launch: false });
+			expect(refused.completed).toBe(false);
+			const refusal = lanes.getState().lanes[0]?.backend;
+			const starts = metro.started.length;
+			// The first lane up's answer comes only now. Every answer since
+			// superseded it, so it changes nothing.
+			late.resolve(ready());
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			// The restart waits behind the late attach.
+			await expect(lanes.restartMetro(laneId, 'ports-moved')).rejects.toThrow(
+				'holds no stack'
+			);
+			expect(lanes.getState().lanes[0]?.backend).toEqual(refusal);
+			expect(metro.started).toHaveLength(starts);
+			expect(backends.detached).toEqual([laneId, laneId]);
 		});
 
 		it('restores a late backend without restarting the surviving Metro or launching', async () => {
@@ -4529,6 +7232,22 @@ describe('LaneService', () => {
 			}
 		});
 
+		it('rechecks the port after boot and releases a new lane when another tool took it', async () => {
+			simulator.onBootStarted = () => {
+				metro.busyPorts.add(8_100);
+			};
+			const receipt = await up();
+			expect(receipt.completed).toBe(false);
+			expect(receipt.error).toContain('Metro port 8100 is already in use');
+			expect(kinds()).toEqual(['device.boot']);
+			expect(metro.started).toEqual([]);
+			expect(metro.stopped).toEqual([]);
+			expect(lanes.getState().lanes).toEqual([]);
+			expect(backends.detached).toContain(backends.ensured[0]?.laneId);
+			const retry = await up({ launch: false });
+			expect(retry.lane?.port).toBe(8_101);
+		});
+
 		it('ensures the backend while the Simulator boots, then hands Metro exactly the mapped public names', async () => {
 			const answer = deferred<LaneBackendEnsureResult>();
 			backends.answers.push(answer.promise);
@@ -4719,6 +7438,7 @@ describe('LaneService', () => {
 				appEnvNames: [],
 				warnings: [],
 			});
+			expect(metroStops).toEqual(['Required backend failed to attach']);
 		});
 
 		it("kills a required lane's Metro that outlives its SIGTERM once its late attach fails, and the lane stays stopped", async () => {
@@ -4924,6 +7644,23 @@ describe('LaneService', () => {
 			expect(lanes.getState().lanes).toEqual([]);
 		});
 
+		it('drops a late attach that a later lane up superseded', async () => {
+			const first = deferred<LaneBackendLateAttach>();
+			backends.answers.push(starting(first.promise));
+			await up({ launch: false });
+			const second = deferred<LaneBackendLateAttach>();
+			backends.answers.push(starting(second.promise));
+			await up({ launch: false });
+			first.resolve(ready());
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(metro.started).toHaveLength(1);
+			second.resolve(ready(MOVED_API_URL));
+			await eventually(() => expect(metro.started).toHaveLength(2));
+			expect(metro.started[1]).toMatchObject({
+				laneEnv: backendEnv(MOVED_API_URL),
+			});
+		});
+
 		it('drops a late attach for a lane that stopped meanwhile', async () => {
 			const late = deferred<LaneBackendLateAttach>();
 			backends.answers.push(starting(late.promise));
@@ -5113,6 +7850,261 @@ describe('LaneService', () => {
 			expect(metro.started).toHaveLength(1);
 			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
 			late.resolve(ready());
+		});
+
+		it.each(['refused', 'cancelled'] as const)(
+			'leaves an auto lane as it was, holding its stack, when a lane up turning the backend off is %s at its Metro restart, and its retry restarts Metro without the values',
+			async (ending) => {
+				const started = await up({ launch: false });
+				const laneId = started.lane?.id as string;
+				expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+				const controller = new AbortController();
+				const check = metro.checkStart;
+				metro.checkStart = async () => {
+					metro.checkStart = check;
+					if (ending === 'cancelled') controller.abort();
+					else throw new Error('The Metro preflight refused.');
+				};
+				const ended = await lanes.runOperation(
+					{
+						actionId: 'op-backend-turn-off',
+						kind: 'lane.start',
+						worktreePath: WORKTREE,
+						simulatorUdid: UDID,
+						environment: 'development',
+						launch: false,
+						backend: 'off',
+						agent: { kind: 'claude', sessionId: 'session-1' },
+					},
+					controller.signal
+				);
+				expect(ended.completed).toBe(false);
+				// The lane runs auto as before: it holds the stack whose values its
+				// Metro still has.
+				expect(lanes.getState().lanes[0]).toMatchObject({
+					backendPolicy: 'auto',
+					metroPid: started.lane?.metroPid,
+					backend: { policy: 'auto', status: 'ready' },
+				});
+				expect(backends.detached).toEqual([]);
+				expect(metro.started).toHaveLength(1);
+
+				const retried = await up({ backend: 'off', launch: false });
+				expect(retried.completed).toBe(true);
+				expect(metro.stopped).toEqual([
+					{ pid: started.lane?.metroPid, port: started.lane?.port },
+				]);
+				expect(metro.started).toHaveLength(2);
+				expect(metro.started[1]).not.toHaveProperty('laneEnv');
+				expect(backends.detached).toEqual([laneId]);
+				expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+				expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
+				expect(backends.ensured).toHaveLength(1);
+			}
+		);
+
+		it('restarts the Metro of a lane stored with no backend policy without the values once a lane up turns the backend off', async () => {
+			const started = await up({ launch: false });
+			expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+			await lanes.stop();
+			const file = path.join(root, 'lanes.json');
+			const saved = JSON.parse(await readFile(file, 'utf8'));
+			delete saved.lanes[0].backendPolicy;
+			delete saved.lanes[0].backendEnvHash;
+			await writeFile(file, JSON.stringify(saved));
+			await restart();
+			const off = await up({ backend: 'off', launch: false });
+			expect(off.completed).toBe(true);
+			expect(metro.stopped).toEqual([
+				{ pid: started.lane?.metroPid, port: started.lane?.port },
+			]);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			expect(backends.ensured).toHaveLength(1);
+		});
+
+		it("keeps an auto lane's record, its hold and its policy when a lane up turning the backend off fails once its old Metro stopped, and its retry starts a Metro without the values", async () => {
+			const started = await up({ launch: false });
+			const laneId = started.lane?.id as string;
+			expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+			const start = metro.start;
+			metro.start = async () => {
+				metro.start = start;
+				throw new Error('spawn EAGAIN');
+			};
+			const off = await up({ backend: 'off', launch: false });
+			expect(off.completed).toBe(false);
+			expect(off.error).toContain('spawn EAGAIN');
+			// No Metro runs, so none has the backend's values, but the lane up
+			// did not go through: the lane runs auto and holds the stack.
+			expect(metro.stopped).toEqual([
+				{ pid: started.lane?.metroPid, port: started.lane?.port },
+			]);
+			expect(metro.started).toHaveLength(1);
+			expect(lanes.getState().lanes[0]).toMatchObject({
+				backendPolicy: 'auto',
+				backend: { policy: 'auto', status: 'ready' },
+			});
+			expect(backends.detached).toEqual([]);
+
+			const retried = await up({ backend: 'off', launch: false });
+			expect(retried.completed).toBe(true);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+			expect(backends.detached).toEqual([laneId]);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
+			expect(backends.ensured).toHaveLength(1);
+		});
+
+		it.each(['auto', 'required'] as const)(
+			'lets go of a lane that runs %s with no backend record here once a lane up turns the backend off',
+			async (policy) => {
+				const started = await up({ backend: policy, launch: false });
+				const laneId = started.lane?.id as string;
+				expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+				// A desktop restart that cannot prove the lane's Metro its own keeps
+				// no backend record for the lane, though the port may hold it: at
+				// its own start the port attaches each lane stored as auto or
+				// required.
+				const probe = vi
+					.spyOn(metro, 'verifyOwnership')
+					.mockRejectedValueOnce(new Error('lsof timed out.'));
+				try {
+					await restart();
+				} finally {
+					probe.mockRestore();
+				}
+				expect(lanes.getState().lanes[0]).not.toHaveProperty('backend');
+				const off = await up({ backend: 'off', launch: false });
+				expect(off.completed).toBe(true);
+				expect(metro.started).toHaveLength(2);
+				expect(metro.started[1]).not.toHaveProperty('laneEnv');
+				expect(backends.detached).toEqual([laneId]);
+				expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+				expect(backends.ensured).toHaveLength(1);
+			}
+		);
+
+		/**
+		 * Turns the backend off for a lane whose Metro has its values and whose
+		 * app is open, and has `ask` ask for one more Metro restart during that
+		 * lane up: at its Simulator refresh, before it turns the backend off,
+		 * or while it stops the old Metro. The port asks so when the stack
+		 * moves its ports meanwhile, as it still holds the lane. Waits for that
+		 * lane up and for the restart it asked for. The lane runs `auto`, or
+		 * `required` when `backend` says so.
+		 */
+		async function turnOffWhileAsked(
+			at: 'refresh' | 'stop',
+			ask: (laneId: string) => Promise<void>,
+			backend?: 'required'
+		): Promise<void> {
+			const started = await up(backend ? { backend } : {});
+			const laneId = started.lane?.id as string;
+			expect(metro.started[0]?.laneEnv).toEqual(backendEnv());
+			let asked: Promise<void> | undefined;
+			if (at === 'refresh') {
+				const refresh = simulator.refresh;
+				simulator.refresh = async () => {
+					simulator.refresh = refresh;
+					asked = ask(laneId);
+					return refresh();
+				};
+			} else {
+				const stop = metro.stop;
+				metro.stop = async (pid, port, directory) => {
+					metro.stop = stop;
+					asked = ask(laneId);
+					return stop(pid, port, directory);
+				};
+			}
+			const off = await up({ backend: 'off', launch: false });
+			expect(off.completed).toBe(true);
+			expect(backends.detached).toEqual([laneId]);
+			expect(asked).toBeDefined();
+			await asked;
+		}
+
+		it.each([
+			['attach', 'stop'],
+			['ports-moved', 'stop'],
+			['follow', 'stop'],
+			['ports-moved', 'refresh'],
+		] as const)(
+			'leaves the Metro and app of a lane that a lane up turned off as they are when the stack asks for a Metro restart (%s) during that lane up, at its %s',
+			async (reason, at) => {
+				const opened = () => kinds().filter((kind) => kind === 'url.open');
+				await turnOffWhileAsked(at, (laneId) =>
+					lanes.restartMetro(laneId, reason)
+				);
+				expect(metro.started).toHaveLength(2);
+				expect(metro.started[1]).not.toHaveProperty('laneEnv');
+				expect(opened()).toHaveLength(1);
+				expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+				expect(backends.ensured).toHaveLength(1);
+			}
+		);
+
+		it('leaves the Metro and app of a required lane that a lane up turned off as they are when the stack asks for a Metro restart during that lane up', async () => {
+			const opened = () => kinds().filter((kind) => kind === 'url.open');
+			await turnOffWhileAsked(
+				'stop',
+				(laneId) => lanes.restartMetro(laneId, 'ports-moved'),
+				'required'
+			);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.started[1]).not.toHaveProperty('laneEnv');
+			expect(opened()).toHaveLength(1);
+			expect(lanes.getState().lanes[0]?.backendPolicy).toBe('off');
+			expect(backends.ensured).toHaveLength(1);
+		});
+
+		it('restarts the Metro of a lane that a lane up turned off, and opens its app, at an operator restart asked for during that lane up', async () => {
+			const opened = () => kinds().filter((kind) => kind === 'url.open');
+			await turnOffWhileAsked('stop', (laneId) =>
+				lanes.restartMetro(laneId, 'operator')
+			);
+			expect(metro.started).toHaveLength(3);
+			expect(metro.started[2]).not.toHaveProperty('laneEnv');
+			expect(opened()).toHaveLength(2);
+			expect(backends.ensured).toHaveLength(1);
+		});
+
+		it('refuses a backend restart from a different session without touching Metro', async () => {
+			const started = await up({ launch: false });
+			const laneId = started.lane?.id as string;
+			await expect(
+				lanes.restartMetro(laneId, 'attach', {
+					holder: { kind: 'codex', sessionId: 'thread-9' },
+					signal: new AbortController().signal,
+				})
+			).rejects.toThrow(/owner/);
+			expect(metro.stopped).toEqual([]);
+			expect(metro.started).toHaveLength(1);
+		});
+
+		it('drops a cancelled backend restart while it waits for a lane operation', async () => {
+			const started = await up({ launch: false });
+			const laneId = started.lane?.id as string;
+			const controller = new AbortController();
+			const stop = metro.stop;
+			let cancelled: Promise<void> | undefined;
+			metro.stop = async (pid, port, directory) => {
+				metro.stop = stop;
+				cancelled = lanes.restartMetro(laneId, 'attach', {
+					holder: { kind: 'claude', sessionId: 'session-1' },
+					signal: controller.signal,
+				});
+				controller.abort();
+				void cancelled.catch(() => {});
+				return stop(pid, port, directory);
+			};
+			await lanes.restartMetro(laneId, 'operator');
+			await expect(cancelled).rejects.toThrow(/cancel/i);
+			expect(metro.started).toHaveLength(2);
+			expect(metro.stopped).toHaveLength(1);
 		});
 
 		it('refuses to restart a Metro whose PID cannot be proven, or one that is not running', async () => {
@@ -5600,12 +8592,36 @@ describe('LaneService', () => {
 			});
 		}
 
-		it('prefers a free booted device when no Simulator is named', async () => {
+		it('leaves a booted device for its external viewer when no Simulator is named', async () => {
 			const receipt = await up();
 			expect(receipt.completed).toBe(true);
 			// OTHER_UDID is booted in the fixture, UDID is shut down.
-			expect(receipt.lane?.simulatorUdid).toBe(OTHER_UDID);
+			expect(receipt.lane?.simulatorUdid).toBe(UDID);
 			expect(receipt.deviceRequest).toBeUndefined();
+		});
+
+		it('parks instead of taking a running device and accepts an explicit retry without a stale clone request', async () => {
+			simulator.state = simulatorState([{ udid: OTHER_UDID, state: 'booted' }]);
+			const waiting = await up();
+			expect(waiting.deviceRequest?.message).toContain('exact --udid');
+			expect(simulator.actions).toEqual([]);
+			expect(metro.started).toEqual([]);
+			const selected = await up({ simulatorUdid: OTHER_UDID });
+			expect(selected.lane?.simulatorUdid).toBe(OTHER_UDID);
+			expect((await up()).lane?.id).toBe(selected.lane?.id);
+			expect(service.getState().deviceRequests[0]).toMatchObject({
+				id: waiting.deviceRequest?.id,
+				status: 'dismissed',
+			});
+			expect(simulator.actions).toEqual([]);
+			expect(metro.started).toHaveLength(1);
+		});
+
+		it('never automatically takes a device in transition', async () => {
+			for (const device of simulator.state.devices) device.state = 'booting';
+			expect((await up()).deviceRequest?.status).toBe('pending');
+			expect(simulator.actions).toEqual([]);
+			expect(metro.started).toEqual([]);
 		});
 
 		it('skips devices other sessions hold and devices with lanes', async () => {
@@ -5646,6 +8662,41 @@ describe('LaneService', () => {
 			expect(again.lane?.id).toBe(first.lane?.id);
 			expect(service.getState().lanes).toHaveLength(1);
 		});
+
+		it.each([
+			{
+				change: 'a variant change',
+				identity: { scheme: 'exampledev', bundleIdentifier: 'com.example.dev' },
+			},
+			{ change: 'removing the app config', identity: {} },
+			{
+				change: 'losing the scheme',
+				identity: { bundleIdentifier: 'com.example.app' },
+			},
+		])(
+			'prevents a stale lane from terminating the old app after $change',
+			async ({ identity }) => {
+				const started = await up({ simulatorUdid: OTHER_UDID, backend: 'off' });
+				const laneId = started.lane?.id as string;
+				metro.healthyPorts.add(8100);
+				worktrees.identity = identity;
+				for (const receipt of [
+					await up({ launch: true }),
+					await service.runOperation({
+						actionId: 'stale-app',
+						kind: 'lane.launch',
+						laneId,
+						restart: true,
+					}),
+				]) {
+					expect(receipt.completed).toBe(false);
+					expect(receipt.error).toContain('iOS identity changed');
+					expect(receipt.error).toContain(`--backend off --udid ${OTHER_UDID}`);
+				}
+				expect(simulator.actions).toEqual([]);
+				expect(metro.started).toHaveLength(1);
+			}
+		);
 
 		it('parks a device request when nothing is free, and the user settles it', async () => {
 			// Take both devices with lanes for other apps.
@@ -5870,7 +8921,7 @@ describe('LaneService', () => {
 				[
 					'a restart cannot name the app',
 					{ launch: true, restart: true },
-					"A restart terminates the app by its bundle identifier, and the worktree's app.json declares no ios.bundleIdentifier. Declare it there, or run this without restart.",
+					"A restart terminates the app by its bundle identifier, and neither the worktree's .rndevtools.json lane.ios nor its app.json names a bundle identifier. Set lane.ios in .rndevtools.json or ios.bundleIdentifier in app.json, or run this without restart.",
 				],
 				[
 					'the SimSlim profile is unknown',
@@ -5895,7 +8946,7 @@ describe('LaneService', () => {
 				['RNDEVTOOLS_CHILD_ENV_STRIP is malformed now', MALFORMED_STRIP],
 				[
 					'the app.json lost the bundle identifier a restart needs',
-					"A restart terminates the app by its bundle identifier, and the worktree's app.json declares no ios.bundleIdentifier. Declare it there, or run this without restart.",
+					"A restart terminates the app by its bundle identifier, and neither the worktree's .rndevtools.json lane.ios nor its app.json names a bundle identifier. Set lane.ios in .rndevtools.json or ios.bundleIdentifier in app.json, or run this without restart.",
 				],
 			] as const)(
 				'settles no request with a clone when %s, and clones nothing',
@@ -6018,7 +9069,7 @@ describe('LaneService', () => {
 				)
 			);
 			expect(request?.message).toContain(
-				` Metro on port ${settled.lane?.port} is still running. The lane keeps its Simulator and port ${settled.lane?.port}. Once the cause is fixed, run \`rndevtools lane --operation up --worktree ${THIRD_WORKTREE}\` to launch it again; it starts Metro again first if Metro exited. \`rndevtools lane --operation log --lane-id ${laneId}\` shows Metro's output.`
+				` Metro on port ${settled.lane?.port} is still running. The lane keeps its Simulator and port ${settled.lane?.port}. Once the cause is fixed, run \`rndevtools lane --operation up --worktree ${THIRD_WORKTREE} --backend off\` to launch it again; it starts Metro again first if Metro exited. \`rndevtools lane --operation log --lane-id ${laneId}\` shows Metro's output.`
 			);
 			// Settled once, it cannot be settled again into a second lane.
 			const again = await service.runOperation({
@@ -6074,7 +9125,7 @@ describe('LaneService', () => {
 			// The restart the start asked for goes with its retry.
 			expect(message).toMatch(
 				new RegExp(
-					`run \`rndevtools lane --operation up --worktree ${THIRD_WORKTREE} --restart\` to launch it again; it starts Metro again first if Metro exited\\. \`rndevtools lane --operation log --lane-id ${settled.lane?.id}\` shows Metro's output\\.$`
+					`run \`rndevtools lane --operation up --worktree ${THIRD_WORKTREE} --backend off --restart\` to launch it again; it starts Metro again first if Metro exited\\. \`rndevtools lane --operation log --lane-id ${settled.lane?.id}\` shows Metro's output\\.$`
 				)
 			);
 		});
@@ -6254,7 +9305,7 @@ describe('LaneService', () => {
 			const laneId = receipt.lane?.id as string;
 			expect(laneId).toBeDefined();
 			expect(receipt.error).toBe(
-				`Lane ${laneId} has no URL scheme: the worktree's app.json gave none when the lane started, so its dev client has no launch URL. Open it with \`rndevtools lane --operation launch --lane-id ${laneId} --url <full launch URL>\`; the up operation takes no URL.`
+				`Lane ${laneId} has no URL scheme: neither the worktree's .rndevtools.json lane.ios nor its app.json gave one when the lane started, so its dev client has no launch URL. Open it with \`rndevtools lane --operation launch --lane-id ${laneId} --url <full launch URL>\`; the up operation takes no URL.`
 			);
 			// A full launch URL opens it.
 			const opened = await service.runOperation({
@@ -6374,7 +9425,7 @@ describe('LaneService', () => {
 				expect(opened.kinds).toEqual(['url.open']);
 				expect(opened.receipt.warnings).toEqual([
 					expect.stringMatching(
-						/^The lane's first launch did not restart the app: the worktree's app\.json declared no ios\.bundleIdentifier/
+						/^The lane's first launch did not restart the app: neither the worktree's \.rndevtools\.json lane\.ios nor its app\.json named a bundle identifier/
 					),
 				]);
 				expect(metro.notes.map(({ note }) => note)).toEqual(
@@ -6392,7 +9443,7 @@ describe('LaneService', () => {
 				expect(missing.receipt.completed).toBe(false);
 				const laneId = missing.receipt.lane?.id;
 				expect(missing.receipt.error).toContain(
-					`then \`rndevtools lane --operation launch --lane-id ${laneId} --url '<scheme>://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8100&disableOnboarding=1&disableAutoLaunch=1' --restart\`, with <scheme> the URL scheme the app registers: the build opens the app against port 8081, and the restart reopens it with this lane's Metro.`
+					`After installation run \`rndevtools lane --operation launch --lane-id ${laneId} --url '<scheme>://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8100&disableOnboarding=1&disableAutoLaunch=1' --restart\`, with <scheme> the URL scheme the app registers.`
 				);
 			});
 
@@ -6425,12 +9476,13 @@ describe('LaneService', () => {
 			});
 			expect(receipt.completed).toBe(false);
 			expect(receipt.error).toMatch(/com\.example\.app is not installed/);
-			// Expo CLI refuses --port with --no-bundler, so the build names no
-			// port and the restart afterwards points the app at this lane.
+			expect(receipt.lane?.metro).toBe('ready');
+			expect(receipt.lane?.lastLaunchedAt).toBeUndefined();
+			expect(receipt.error).toContain('matching cached install');
 			expect(receipt.error).toContain(
-				`run \`npx expo run:ios --device ${UDID} --no-bundler\` from the worktree, then \`rndevtools lane --operation launch --lane-id ${receipt.lane?.id} --restart\`: the build opens the app against port 8081, and the restart reopens it with this lane's Metro.`
+				`After installation run \`rndevtools lane --operation launch --lane-id ${receipt.lane?.id} --restart\``
 			);
-			expect(receipt.error).not.toMatch(/`npx expo run:ios[^`]*--port/);
+			expect(receipt.error).not.toContain('expo run:ios');
 			expect(receipt.error).toMatch(/Metro on port 8100 is still running/);
 			// The plan it asks for names this lane's app directory and Simulator.
 			expect(receipt.error).toContain(
@@ -6780,7 +9832,7 @@ describe('LaneService', () => {
 
 		it('says on the receipt when a first launch had no bundle identifier to restart the app by', async () => {
 			worktrees.identity = { scheme: 'exampleapp' };
-			const note = `The lane's first launch did not restart the app: the worktree's app.json declared no ios.bundleIdentifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data, and launch the lane again; or declare ios.bundleIdentifier in app.json and replace the lane; or ask the user to quit the app.`;
+			const note = `The lane's first launch did not restart the app: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data, and launch the lane again; or set lane.ios in .rndevtools.json, or ios.bundleIdentifier in app.json, and replace the lane; or ask the user to quit the app.`;
 			const started = await start();
 			expect(started.completed).toBe(true);
 			expect(kinds()).toEqual(['device.boot', 'url.open']);
@@ -6811,6 +9863,25 @@ describe('LaneService', () => {
 				expect(service.getState().lanes[0]?.lastLaunchedAt).toBe(now);
 			}
 		);
+
+		it('invalidates a queued termination and URL open when the lane releases the device', async () => {
+			const started = await start({ launch: false });
+			const laneId = started.lane?.id as string;
+			const run = simulator.runAction;
+			const guards: Array<() => void> = [];
+			simulator.runAction = (action, context) => {
+				if (action.kind === 'app.terminate' || action.kind === 'url.open') {
+					const guard = context?.assertLifecycleOwnership;
+					if (guard) guards.push(guard);
+				}
+				return run(action);
+			};
+			expect((await launch(laneId, { restart: true })).completed).toBe(true);
+			expect(guards).toHaveLength(2);
+			for (const guard of guards) expect(guard).not.toThrow();
+			await service.stopLane(laneId);
+			for (const guard of guards) expect(guard).toThrow('does not exist');
+		});
 
 		it('stops waiting for the terminate when the launch is cancelled, and cancels its job', async () => {
 			const started = await start({ launch: false });
@@ -6898,7 +9969,7 @@ describe('LaneService', () => {
 			const refused = await start({ restart: true });
 			expect(refused.completed).toBe(false);
 			expect(refused.error).toBe(
-				"A restart terminates the app by its bundle identifier, and the worktree's app.json declares no ios.bundleIdentifier. Declare it there, or run this without restart."
+				"A restart terminates the app by its bundle identifier, and neither the worktree's .rndevtools.json lane.ios nor its app.json names a bundle identifier. Set lane.ios in .rndevtools.json or ios.bundleIdentifier in app.json, or run this without restart."
 			);
 			expect(simulator.actions).toEqual([]);
 			expect(metro.started).toEqual([]);
@@ -6923,7 +9994,7 @@ describe('LaneService', () => {
 			]) {
 				expect(refusedAgain.completed).toBe(false);
 				expect(refusedAgain.error).toBe(
-					`A restart terminates the app by its bundle identifier, and lane ${laneId} has none: the worktree's app.json declared no ios.bundleIdentifier when the lane started. To start the app fresh anyway, run \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data, and then this without restart. Or declare it, then replace the lane with \`rndevtools lane --operation down --lane-id ${laneId}\` and \`rndevtools lane --operation up --worktree <app directory>\`: a new lane's first dev-client launch restarts the app. Or ask the user to quit the app, and run this without restart.`
+					`A restart terminates the app by its bundle identifier, and lane ${laneId} has none: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started. To start the app fresh anyway, run \`rndevtools simulator --operation shutdown --udid ${UDID}\`, then \`rndevtools simulator --operation boot --udid ${UDID}\`, which keep the lane, its Metro and the Simulator's data, and then this without restart. Or set one, then replace the lane with \`rndevtools lane --operation down --lane-id ${laneId}\` and \`rndevtools lane --operation up --worktree <app directory>\`: a new lane's first dev-client launch restarts the app. Or ask the user to quit the app, and run this without restart.`
 				);
 				// Not a failed launch: retrying it as one would fail again.
 				expect(refusedAgain.lane).toBeUndefined();
