@@ -590,6 +590,46 @@ describe('SimulatorIdleShutdownService', () => {
 		});
 	});
 
+	it('keeps a Simulator whose claim ended booted while an app is connected to it', async () => {
+		const h = await createHarness();
+		h.broker.setState(
+			makeBrokerState([
+				{
+					info: {
+						id: 'device-3',
+						name: 'ExampleApp',
+						platform: 'ios',
+						simulatorUdid: UDID_A,
+						capabilities: [],
+					},
+					status: 'online',
+					connectedAt: h.now(),
+					lastSeenAt: h.now(),
+					sequence: 1,
+					latencyMs: 5,
+					tools: createEmptyDeviceTools(),
+				},
+			])
+		);
+		h.setHolds([
+			{
+				simulatorUdid: UDID_A,
+				via: 'claim',
+				holder: { kind: 'claude', sessionId: 'claimer' },
+				holderLive: true,
+			},
+		]);
+		h.advance(5 * MINUTE);
+		h.setHolds([]);
+		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS + 1_000);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'protected',
+			protectionReason: 'connected-session',
+		});
+	});
+
 	it('keeps a released Simulator booted when it is used or held again before the delay ends', async () => {
 		const h = await createHarness({
 			devices: [

@@ -210,8 +210,10 @@ export class SimulatorIdleShutdownService {
 	 * something uses them again, they are held again, or they shut down.
 	 */
 	readonly #releasedAt = new Map<string, number>();
+	/** Released Simulators whose last hold was a lane, which started its app. */
+	readonly #releasedFromLane = new Set<string>();
 	/** The Simulators held at the last look, to notice a release. */
-	#heldUdids: ReadonlySet<string> | undefined;
+	#heldVia: ReadonlyMap<string, DeviceHold['via']> | undefined;
 	#releaseSweepTimer: NodeJS.Timeout | undefined;
 
 	#onlineSessionUdids = new Set<string>();
@@ -392,7 +394,7 @@ export class SimulatorIdleShutdownService {
 		this.#lastActivityByDevice.set(key, next);
 		this.#failedShutdownCooldownUntil.delete(key);
 		// Someone is using it after all: it waits out the idle timeout instead.
-		this.#releasedAt.delete(key);
+		this.#clearRelease(key);
 		if (this.#bootedDevices.has(key)) {
 			this.#emitIfChanged();
 		}
@@ -504,7 +506,7 @@ export class SimulatorIdleShutdownService {
 			if (evaluation.status === 'protected' && evaluation.keepsActive) {
 				this.#lastActivityByDevice.set(key, Math.max(lastActivityAt, now));
 				// In use after all: it waits out the idle timeout instead.
-				this.#releasedAt.delete(key);
+				this.#clearRelease(key);
 				continue;
 			}
 			if (!evaluation.eligible) continue;
@@ -722,13 +724,15 @@ export class SimulatorIdleShutdownService {
 				: {}),
 			...(context.holds.has(key) ? { hold: context.holds.get(key) } : {}),
 			discovery: context.discovery,
-			// The app a released lane left running is no sign of use: only a
-			// session that connected after the release keeps the device.
+			// The app a stopped lane left running is no sign of use: only a
+			// session that connected after the lane went keeps the device. A
+			// claim did not start the app, so any session keeps a device whose
+			// claim ended.
 			hasOnlineSession:
-				releasedAt === undefined
-					? context.onlineSessions.has(key)
-					: (context.onlineSessions.get(key) ?? Number.NEGATIVE_INFINITY) >
-						releasedAt,
+				releasedAt !== undefined && this.#releasedFromLane.has(key)
+					? (context.onlineSessions.get(key) ?? Number.NEGATIVE_INFINITY) >
+						releasedAt
+					: context.onlineSessions.has(key),
 			hasActiveSimulatorJob: context.activeSimulatorJobUdids.has(key),
 			hasActiveSlimmingJob: context.slimmingUdids.has(key),
 			hasActiveRecipeRun: context.recipeUdids.has(key),
@@ -743,25 +747,33 @@ export class SimulatorIdleShutdownService {
 	 * claim released or expired. The first look only records what is held.
 	 */
 	#observeHolds(): void {
-		let current: Set<string>;
+		const current = new Map<string, DeviceHold['via']>();
 		try {
-			current = new Set(
-				[...this.#agents.holds().keys()].map((udid) => udid.toUpperCase())
-			);
+			for (const [udid, hold] of this.#agents.holds()) {
+				current.set(udid.toUpperCase(), hold.via);
+			}
 		} catch {
 			return;
 		}
 		const now = this.#now();
 		let released = false;
-		for (const previous of this.#heldUdids ?? []) {
+		for (const [previous, via] of this.#heldVia ?? []) {
 			if (!current.has(previous) && this.#bootedDevices.has(previous)) {
 				this.#releasedAt.set(previous, now);
+				if (via === 'lane') this.#releasedFromLane.add(previous);
+				else this.#releasedFromLane.delete(previous);
 				released = true;
 			}
 		}
-		for (const udid of current) this.#releasedAt.delete(udid);
-		this.#heldUdids = current;
+		for (const udid of current.keys()) this.#clearRelease(udid);
+		this.#heldVia = current;
 		if (released) this.#scheduleReleaseSweep();
+	}
+
+	/** Something used or holds the Simulator: it waits out the idle timeout. */
+	#clearRelease(key: string): void {
+		this.#releasedAt.delete(key);
+		this.#releasedFromLane.delete(key);
 	}
 
 	/** Sweeps once the release delay is over, instead of at the next interval. */
@@ -796,7 +808,7 @@ export class SimulatorIdleShutdownService {
 					Math.max(this.#lastActivityByDevice.get(key) ?? 0, now)
 				);
 				this.#failedShutdownCooldownUntil.delete(key);
-				this.#releasedAt.delete(key);
+				this.#clearRelease(key);
 			}
 		}
 		for (const previous of [...this.#bootedDevices]) {
@@ -804,7 +816,7 @@ export class SimulatorIdleShutdownService {
 				this.#bootedDevices.delete(previous);
 				this.#lastActivityByDevice.delete(previous);
 				this.#failedShutdownCooldownUntil.delete(previous);
-				this.#releasedAt.delete(previous);
+				this.#clearRelease(previous);
 			}
 		}
 
@@ -836,7 +848,7 @@ export class SimulatorIdleShutdownService {
 				this.#failedShutdownCooldownUntil.delete(key);
 				const releasedAt = this.#releasedAt.get(key);
 				if (releasedAt !== undefined && timestamp > releasedAt) {
-					this.#releasedAt.delete(key);
+					this.#clearRelease(key);
 				}
 			}
 		}
@@ -888,7 +900,7 @@ export class SimulatorIdleShutdownService {
 				// A session that connected after a release is someone using it.
 				const releasedAt = this.#releasedAt.get(key);
 				if (releasedAt !== undefined && session.connectedAt > releasedAt) {
-					this.#releasedAt.delete(key);
+					this.#clearRelease(key);
 				}
 				if (this.#bootedDevices.has(key)) {
 					this.#lastActivityByDevice.set(
@@ -969,7 +981,7 @@ export class SimulatorIdleShutdownService {
 				);
 				const releasedAt = this.#releasedAt.get(key);
 				if (releasedAt !== undefined && agent.lastSeenAt > releasedAt) {
-					this.#releasedAt.delete(key);
+					this.#clearRelease(key);
 				}
 			}
 		}

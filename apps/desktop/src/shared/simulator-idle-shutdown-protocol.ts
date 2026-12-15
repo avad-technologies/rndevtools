@@ -28,7 +28,9 @@ import { simulatorJobIdSchema, udidSchema } from './simulator-protocol';
  *   without waiting out the idle timeout: once nothing holds it for
  *   {@link RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS} and nothing has used it since,
  *   it shuts down under every guard above. Lanes only pick shut-down devices,
- *   so a released device left booted is lost to them.
+ *   so a released device left booted is lost to them. The caller decides what
+ *   counts as a connected session then: the app a stopped lane left running
+ *   does not.
  * - When discovery for a held Simulator's agent kind is `unavailable`, clocks
  *   fail closed (`discovery-unavailable`) and the Simulator is not shut down.
  */
