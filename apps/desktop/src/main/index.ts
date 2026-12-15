@@ -123,6 +123,8 @@ import {
 	simulatorActionNeedsConfirmation,
 	simulatorConfirmationCopy,
 } from './simulator-confirmation';
+import { createSimulatorIdleShutdownIpcHandlers } from './simulator-idle-shutdown-ipc';
+import { SimulatorIdleShutdownService } from './simulator-idle-shutdown-service';
 import { SimulatorMutationCoordinator } from './simulator-mutation-coordinator';
 import {
 	createSimulatorOnboardingIpcHandlers,
@@ -192,6 +194,7 @@ const confirmationStore = new ActionConfirmationStore();
 let brokerStopped = false;
 let shutdownStarted = false;
 let simulatorService: SimulatorService | undefined;
+let simulatorIdleShutdownService: SimulatorIdleShutdownService | undefined;
 let slimmingService: SlimmingService | undefined;
 let recipeService: RecipeService | undefined;
 let agentCliService: AgentCliService | undefined;
@@ -738,6 +741,7 @@ function rejectedSimulatorAction(
 
 function registerIpc(
 	simulator: SimulatorService,
+	idleShutdown: SimulatorIdleShutdownService,
 	slimming: SlimmingService,
 	recipes: RecipeService,
 	buildInsights: BuildInsightsService,
@@ -982,6 +986,11 @@ function registerIpc(
 			nativeTheme.themeSource = preference;
 		},
 	});
+	const idleShutdownHandlers = createSimulatorIdleShutdownIpcHandlers({
+		assertTrustedRenderer,
+		getState: () => idleShutdown.getState(),
+		setSettings: (next) => idleShutdown.setSettings(next),
+	});
 	ipcMain.handle(IPC_CHANNELS.getAppearance, appearanceHandlers.getAppearance);
 	ipcMain.handle(IPC_CHANNELS.setAppearance, appearanceHandlers.setAppearance);
 	ipcMain.handle(IPC_CHANNELS.getUpdateState, (event) => {
@@ -1005,6 +1014,14 @@ function registerIpc(
 			return answer.response === 0 && !owner.isDestroyed();
 		});
 	});
+	ipcMain.handle(
+		IPC_CHANNELS.getIdleSimulatorShutdownState,
+		idleShutdownHandlers.getState
+	);
+	ipcMain.handle(
+		IPC_CHANNELS.setIdleSimulatorShutdownSettings,
+		idleShutdownHandlers.setSettings
+	);
 	ipcMain.handle(IPC_CHANNELS.getBootstrap, (event): DesktopBootstrap => {
 		assertTrustedRenderer(event);
 		return {
@@ -1040,6 +1057,12 @@ function registerIpc(
 					error: 'Action cancelled by the desktop operator.',
 				};
 			}
+		}
+		const targetDevice = broker
+			.getState()
+			.devices.find((candidate) => candidate.info.id === action.deviceId);
+		if (targetDevice?.info.simulatorUdid) {
+			idleShutdown.recordActivity(targetDevice.info.simulatorUdid);
 		}
 		return broker.dispatchAction(action);
 	});
@@ -1254,7 +1277,11 @@ function registerIpc(
 				throw error;
 			}
 			const receipt = simulatorActionReceiptSchema.parse(rawReceipt);
-			if (!receipt.accepted) await stagedCertificate?.cleanup();
+			if (!receipt.accepted) {
+				await stagedCertificate?.cleanup();
+			} else if ('udid' in action && action.kind !== 'device.shutdown') {
+				idleShutdown.recordActivity(action.udid);
+			}
 			return receipt;
 		}
 	);
@@ -1385,7 +1412,15 @@ function registerIpc(
 					error: 'A fresh, exact action confirmation is required.',
 				});
 			}
-			return slimmingActionReceiptSchema.parse(slimming.runAction(action));
+			const receipt = slimmingActionReceiptSchema.parse(
+				slimming.runAction(action)
+			);
+			if (receipt.accepted) {
+				for (const udid of action.simulatorUdids) {
+					idleShutdown.recordActivity(udid);
+				}
+			}
+			return receipt;
 		}
 	);
 	ipcMain.handle(IPC_CHANNELS.cancelSlimmingJob, (event, value: unknown) => {
@@ -1420,7 +1455,9 @@ function registerIpc(
 		IPC_CHANNELS.sendSimulatorInput,
 		async (event, value: unknown) => {
 			assertTrustedRenderer(event);
-			return nativeHost.sendSimulatorInput(simulatorInputSchema.parse(value));
+			const input = simulatorInputSchema.parse(value);
+			idleShutdown.recordActivity(input.udid);
+			return nativeHost.sendSimulatorInput(input);
 		}
 	);
 	ipcMain.handle(IPC_CHANNELS.getAgentState, (event) => {
@@ -1842,6 +1879,18 @@ if (!app.requestSingleInstanceLock()) {
 				!app.isPackaged && process.env.RNDEVTOOLS_DEMO === 'true'
 					? undefined
 					: new AndroidService(path.join(app.getPath('userData'), 'android'));
+			simulatorIdleShutdownService = new SimulatorIdleShutdownService({
+				simulator: simulatorService,
+				broker,
+				lanes: laneService,
+				agents: agentService,
+				slimming: slimmingService,
+				recipes: recipeService,
+				readSettings: () => settings.idleSimulatorShutdown,
+				saveSettings: (next) => settings.setIdleSimulatorShutdown(next),
+				onLog: (level, message) =>
+					broker.recordDiagnostic(level, 'simulator-idle', message),
+			});
 			agentCliService = new AgentCliService({
 				socketPath: agentSocketPath,
 				handler: createAgentCommandRouter({
@@ -1856,6 +1905,8 @@ if (!app.requestSingleInstanceLock()) {
 					agents: agentService,
 					supabase: supabaseService,
 					nativePlan: runNativePlan,
+					onSimulatorActivity: (udid) =>
+						simulatorIdleShutdownService?.recordActivity(udid),
 					simulatorInput: (input, signal, assertAccess) =>
 						nativeHostClient.sendSimulatorInput(input, signal, assertAccess),
 					recipes: {
@@ -1893,6 +1944,7 @@ if (!app.requestSingleInstanceLock()) {
 			});
 			registerIpc(
 				simulatorService,
+				simulatorIdleShutdownService,
 				slimmingService,
 				recipeService,
 				buildInsightsService,
@@ -1909,6 +1961,9 @@ if (!app.requestSingleInstanceLock()) {
 				failureService?.observeSimulator(state);
 				broadcast(IPC_CHANNELS.simulatorStateChanged, state);
 			});
+			simulatorIdleShutdownService.subscribe((state) =>
+				broadcast(IPC_CHANNELS.idleSimulatorShutdownStateChanged, state)
+			);
 			slimmingService.subscribe((state) =>
 				broadcast(IPC_CHANNELS.slimmingStateChanged, state)
 			);
@@ -1957,6 +2012,7 @@ if (!app.requestSingleInstanceLock()) {
 			]);
 			// Restored lanes reacquire backend holds after policy and stack state load.
 			await laneService.start();
+			simulatorIdleShutdownService.start();
 			await agentCliService.start();
 			if (shutdownStarted) return;
 			// The first diagnostic report scan reads and parses every recent
@@ -2010,11 +2066,13 @@ app.on('before-quit', (event) => {
 	// Running recipes cancel first: their teardown still needs the Simulator,
 	// slimming, and broker services, which stop once it has finished.
 	void stopForQuit(recipeService?.stop(), () => {
+		const idleShutdownStop = simulatorIdleShutdownService?.stop();
 		const simulatorShutdown = simulatorService?.stop();
 		const certificateShutdown = simulatorShutdown
 			? simulatorShutdown.finally(() => stagedCertificateStore?.stop())
 			: stagedCertificateStore?.stop();
 		return [
+			idleShutdownStop,
 			broker.stop(),
 			simulatorShutdown,
 			slimmingService?.stop(),

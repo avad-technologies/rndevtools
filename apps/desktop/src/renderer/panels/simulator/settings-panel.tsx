@@ -1,9 +1,12 @@
 import { Button } from '@heroui/react/button';
+import { Input } from '@heroui/react/input';
+import { Switch } from '@heroui/react/switch';
 import {
 	Accessibility,
 	ArrowUpRight,
 	AudioLines,
 	Camera,
+	Clock,
 	Command,
 	DatabaseZap,
 	FolderCog,
@@ -14,6 +17,7 @@ import {
 	MonitorUp,
 	Moon,
 	Network,
+	Power,
 	Rocket,
 	ShieldCheck,
 	Smartphone,
@@ -22,7 +26,7 @@ import {
 	TerminalSquare,
 	Video,
 } from 'lucide-react';
-import { type ComponentType, useMemo, useState } from 'react';
+import { type ComponentType, useEffect, useMemo, useState } from 'react';
 import {
 	BridgeUnavailableNotice,
 	RefreshSimulatorsButton,
@@ -33,8 +37,15 @@ import {
 	PanelNotice,
 	ReadinessRow,
 	type ReadinessStatus,
+	StatusPill,
 } from '@/components/ui';
 import { setAppearancePreference, useAppearance } from '@/lib/appearance';
+import { formatClock } from '@/lib/format';
+import {
+	idleShutdownStatusPill,
+	updateIdleSimulatorShutdownSettings,
+	useIdleSimulatorShutdown,
+} from '@/lib/idle-simulator-shutdown';
 import { openSetup, setChecklistHidden, useOnboarding } from '@/lib/onboarding';
 import {
 	type SimulatorOnboardingOperationInput,
@@ -45,6 +56,12 @@ import {
 	useSupabaseState,
 } from '@/state/supabase-runtime';
 import type { AppearancePreference } from '../../../shared/appearance-protocol';
+import {
+	IDLE_SIMULATOR_SHUTDOWN_PRESET_MINUTES,
+	MAX_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
+	MIN_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
+	parseIdleShutdownMinutesInput,
+} from '../../../shared/simulator-idle-shutdown-protocol';
 import type {
 	SimulatorCapability,
 	SimulatorNativeState,
@@ -288,7 +305,7 @@ export function SettingsPanel() {
 		<section className="panel-root">
 			<PanelHeader
 				actions={<RefreshSimulatorsButton />}
-				description="Check Xcode, manage optional macOS permissions, and choose a theme. Basic simulator controls work without a connected app."
+				description="Check Xcode, configure idle simulator auto-shutdown, manage optional macOS permissions, and choose a theme. Basic simulator controls work without a connected app."
 				meta={requiredReady ? 'Core controls ready' : 'Setup required'}
 				title="Settings"
 			/>
@@ -321,6 +338,8 @@ export function SettingsPanel() {
 							</div>
 						</Disclosure>
 					</section>
+
+					<IdleSimulatorShutdownSurface />
 
 					<AppearanceSurface />
 
@@ -404,6 +423,171 @@ const APPEARANCE_OPTIONS: readonly {
 	{ value: 'light', label: 'Light', icon: Sun },
 	{ value: 'dark', label: 'Dark', icon: Moon },
 ];
+
+export function IdleSimulatorShutdownSurface() {
+	const { state, available, saving, error } = useIdleSimulatorShutdown();
+	const { settings, recentEvents } = state;
+	const [minutesInput, setMinutesInput] = useState(
+		String(settings.timeoutMinutes)
+	);
+	useEffect(() => {
+		setMinutesInput(String(settings.timeoutMinutes));
+	}, [settings.timeoutMinutes]);
+
+	const pill = idleShutdownStatusPill(settings);
+	const parsed = parseIdleShutdownMinutesInput(minutesInput);
+	const customChanged =
+		parsed.minutes !== undefined && parsed.minutes !== settings.timeoutMinutes;
+	const controlsDisabled = !available || saving;
+	const timeoutDisabled = controlsDisabled || !settings.enabled;
+
+	const saveTimeout = async (timeoutMinutes: number) => {
+		await updateIdleSimulatorShutdownSettings({
+			enabled: settings.enabled,
+			timeoutMinutes,
+		});
+	};
+
+	return (
+		<section className="sim-surface">
+			<header className="sim-surface-header">
+				<div>
+					<h2>Idle simulator shutdown</h2>
+				</div>
+				<StatusPill tone={pill.tone}>{pill.label}</StatusPill>
+			</header>
+			<div className="sim-capability-list">
+				<div className="sim-capability-row">
+					<span className="sim-capability-icon">
+						<Power className="h-4 w-4" />
+					</span>
+					<div className="sim-capability-copy">
+						<div>
+							<strong>Auto-shutdown inactive simulators</strong>
+						</div>
+						<p>
+							Shuts down booted Simulators after inactivity, and 30 seconds
+							after their last lane or claim is released, to free memory and
+							return them to the pool. Simulator data and installed apps are
+							preserved; devices are never erased.
+						</p>
+						{error ? <p className="sim-field-error">{error}</p> : null}
+					</div>
+					<Switch
+						aria-label="Auto-shutdown inactive simulators"
+						isDisabled={controlsDisabled}
+						isSelected={settings.enabled}
+						size="sm"
+						onChange={(enabled) =>
+							void updateIdleSimulatorShutdownSettings({
+								enabled,
+								timeoutMinutes: settings.timeoutMinutes,
+							})
+						}
+					>
+						<Switch.Control>
+							<Switch.Thumb />
+						</Switch.Control>
+					</Switch>
+				</div>
+				<div className="sim-capability-row">
+					<span className="sim-capability-icon">
+						<Clock className="h-4 w-4" />
+					</span>
+					<div className="sim-capability-copy">
+						<div>
+							<strong>Inactivity timeout</strong>
+						</div>
+						<p>
+							Active lane Metro, connected app sessions, live holds, and running
+							jobs always keep a Simulator awake. Stale unconfirmed holds still
+							allow shutdown while keeping claim ownership.
+						</p>
+						{parsed.error ? (
+							<p className="sim-field-error" role="alert">
+								{parsed.error}
+							</p>
+						) : null}
+					</div>
+					<div className="sim-idle-timeout-controls">
+						<fieldset className="sim-layout-toggle">
+							<legend className="sr-only">Inactivity timeout presets</legend>
+							{IDLE_SIMULATOR_SHUTDOWN_PRESET_MINUTES.map((minutes) => (
+								<Button
+									aria-pressed={settings.timeoutMinutes === minutes}
+									isDisabled={timeoutDisabled}
+									key={minutes}
+									size="sm"
+									variant={
+										settings.timeoutMinutes === minutes ? 'secondary' : 'ghost'
+									}
+									onPress={() => void saveTimeout(minutes)}
+								>
+									{minutes}m
+								</Button>
+							))}
+						</fieldset>
+						<div className="sim-idle-custom-minutes">
+							<Input
+								aria-invalid={parsed.error ? true : undefined}
+								aria-label="Custom inactivity timeout in minutes"
+								className="sim-idle-minutes-input"
+								disabled={timeoutDisabled}
+								inputMode="numeric"
+								placeholder={`${MIN_IDLE_SIMULATOR_SHUTDOWN_MINUTES}–${MAX_IDLE_SIMULATOR_SHUTDOWN_MINUTES}`}
+								value={minutesInput}
+								onChange={(event) => setMinutesInput(event.currentTarget.value)}
+							/>
+							<span className="sim-idle-minutes-unit">min</span>
+							<Button
+								isDisabled={timeoutDisabled || !customChanged}
+								size="sm"
+								variant="secondary"
+								onPress={() => {
+									if (parsed.minutes !== undefined) {
+										void saveTimeout(parsed.minutes);
+									}
+								}}
+							>
+								Apply
+							</Button>
+						</div>
+					</div>
+				</div>
+			</div>
+			{recentEvents.length > 0 ? (
+				<Disclosure
+					title={`Recent automatic shutdowns · ${recentEvents.length}`}
+				>
+					<div className="sim-activity-list panel-scroll">
+						{recentEvents.map((event) => (
+							<div className="sim-activity-row" key={event.id}>
+								<div>
+									<strong>{event.deviceName}</strong>
+									<span>
+										{formatClock(event.completedAt ?? event.triggeredAt)} ·{' '}
+										{event.message}
+									</span>
+								</div>
+								<StatusPill
+									tone={
+										event.status === 'failed'
+											? 'danger'
+											: event.status === 'complete'
+												? 'default'
+												: 'info'
+									}
+								>
+									{event.status}
+								</StatusPill>
+							</div>
+						))}
+					</div>
+				</Disclosure>
+			) : null}
+		</section>
+	);
+}
 
 function AppearanceSurface() {
 	const { preference, available, error } = useAppearance();

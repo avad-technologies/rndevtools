@@ -26,6 +26,7 @@ import {
 	isSyntheticHolder,
 	resolveDeviceHolds,
 	resolveHolderLiveness,
+	UNCONFIRMED_HOLD_IDLE_MS,
 } from '../shared/device-hold';
 import {
 	discoverAgentSessions,
@@ -43,6 +44,12 @@ const DEFAULT_POLL_INTERVAL_MS = 10_000;
 const HIDDEN_POLL_INTERVAL_MS = 60_000;
 const MAX_CLAIMS = 200;
 const MAX_TOUCHES = 1_000;
+const MAX_ACTIVITY = 1_000;
+/**
+ * How often recorded activity may reach the disk. The idle window it feeds
+ * is a day long, so a minute's worth lost to a crash changes nothing.
+ */
+const ACTIVITY_WRITE_INTERVAL_MS = 60_000;
 const EVERY_AGENT_KIND: ReadonlySet<AgentKind> = new Set([
 	'claude',
 	'codex',
@@ -125,6 +132,59 @@ class AgentClaimStore {
 	}
 }
 
+const storedActivitySchema = z.strictObject({
+	version: z.literal(1),
+	activity: z.record(
+		z.string().min(1).max(256),
+		z.number().finite().nonnegative()
+	),
+});
+
+/**
+ * When each Codex or other session last showed activity, by `kind:sessionId`.
+ * It decides when such a session's holds end, so it survives a desktop
+ * restart: lanes and claims alone keep only when they started.
+ */
+class AgentActivityStore {
+	readonly #file: string;
+	#writeQueue: Promise<void> = Promise.resolve();
+
+	constructor(directory: string) {
+		this.#file = path.join(directory, 'activity.json');
+	}
+
+	async load(): Promise<Map<string, number>> {
+		try {
+			const parsed = storedActivitySchema.safeParse(
+				JSON.parse(await readFile(this.#file, 'utf8'))
+			);
+			if (!parsed.success) return new Map();
+			// Oldest first, so the newest survive the bound and stay last in
+			// insertion order.
+			return new Map(
+				Object.entries(parsed.data.activity)
+					.sort(([, left], [, right]) => left - right)
+					.slice(-MAX_ACTIVITY)
+			);
+		} catch {
+			return new Map();
+		}
+	}
+
+	async save(activity: ReadonlyMap<string, number>): Promise<void> {
+		const snapshot = `${JSON.stringify(
+			{ version: 1, activity: Object.fromEntries(activity) },
+			null,
+			'\t'
+		)}\n`;
+		const write = this.#writeQueue.then(() =>
+			writeFileAtomic(this.#file, snapshot, 'activity')
+		);
+		this.#writeQueue = write.catch(() => undefined);
+		await write;
+	}
+}
+
 export type AgentLaneSource = () => readonly {
 	id: string;
 	simulatorUdid: string;
@@ -136,6 +196,11 @@ export type AgentLaneSource = () => readonly {
 	agent?: { kind: 'claude' | 'codex' | 'other'; sessionId: string } | undefined;
 	metro: 'starting' | 'ready' | 'stopped';
 	startedAt: number;
+	/**
+	 * The latest stored sign of the lane's agent: its start, or its own last
+	 * launch. Absent, the start counts.
+	 */
+	lastActivityAt?: number | undefined;
 	/**
 	 * A start that has reserved its device but not stored its lane: it holds
 	 * the device against newcomers and yields to an existing claim.
@@ -162,6 +227,21 @@ type AgentListener = (state: AgentState) => void;
  */
 export class AgentService {
 	readonly #store: AgentClaimStore;
+	readonly #activityStore: AgentActivityStore;
+	/**
+	 * When each Codex or other session last showed activity, by
+	 * `kind:sessionId`, oldest first: its calls, touches and claims, and the
+	 * Codex threads discovery lists. Claude sessions have a real liveness
+	 * signal and are not recorded.
+	 */
+	#activity = new Map<string, number>();
+	#activityDirty = false;
+	#activityWrittenAt = 0;
+	/**
+	 * Whether discovery has run once since the start. Until it has, no session
+	 * is known to be live, so no unconfirmed holder's idle window may end.
+	 */
+	#discovered = false;
 	readonly #lanes: AgentLaneSource;
 	readonly #holders: AgentHolderSource;
 	readonly #discover: () => Promise<SessionDiscoveryResult>;
@@ -213,6 +293,7 @@ export class AgentService {
 		now?: () => number;
 	}) {
 		this.#store = new AgentClaimStore(directory);
+		this.#activityStore = new AgentActivityStore(directory);
 		this.#lanes = lanes;
 		this.#holders = holders;
 		this.#discover = discover;
@@ -223,6 +304,7 @@ export class AgentService {
 
 	async start(): Promise<void> {
 		await this.#store.start();
+		this.#activity = await this.#activityStore.load();
 		await this.refresh();
 		// A quit that arrived while starting must not leave a poll behind.
 		if (this.#stopped) return;
@@ -237,6 +319,7 @@ export class AgentService {
 	async stop(): Promise<void> {
 		this.#stopped = true;
 		if (this.#timer) clearInterval(this.#timer);
+		await this.#saveActivity(true);
 	}
 
 	/**
@@ -266,10 +349,12 @@ export class AgentService {
 	 * Whether the holder of some other resource is still around, on the same
 	 * clocks as device holds. List the resource's holders in the `holders`
 	 * option: a holder no lane, claim, or listed resource names has no clock,
-	 * and reads as gone from now on every call.
+	 * and reads as gone from now on every call. An unconfirmed holder (Codex,
+	 * other) has no idle window here: only devices end one's hold for idling.
 	 */
 	holderLiveness(holder: DeviceHolder, directory?: string): HolderLiveness {
-		return resolveHolderLiveness(holder, this.#livenessInputs(), directory);
+		const { lastActivityAt: _deviceOnly, ...inputs } = this.#livenessInputs();
+		return resolveHolderLiveness(holder, inputs, directory);
 	}
 
 	/** Whether `requester` (an agent, or the operator when undefined) may touch the device. */
@@ -331,6 +416,8 @@ export class AgentService {
 	 * claims, device touches and shared MCP names cannot renew it.
 	 */
 	noteSessionActivity(agent: DeviceHolder): void {
+		// Any call keeps a Codex or other session's holds from idling out.
+		this.#recordActivity(agent, this.#now());
 		if (agent.kind !== 'claude' || isSyntheticHolder(agent)) return;
 		const key = agentSessionKey(agent);
 		if (this.#sessions.some((session) => agentSessionKey(session) === key))
@@ -373,12 +460,14 @@ export class AgentService {
 	): void {
 		const udid = simulatorUdid.toUpperCase();
 		const key = `${udid}|${agentSessionKey(agent)}`;
+		const now = this.#now();
 		this.#touches.set(key, {
 			simulatorUdid: udid,
 			kind: agent.kind,
 			sessionId: agent.sessionId,
-			lastSeenAt: this.#now(),
+			lastSeenAt: now,
 		});
+		this.#recordActivity(agent, now);
 		if (this.#touches.size > MAX_TOUCHES) {
 			const oldest = [...this.#touches.entries()].sort(
 				(a, b) => a[1].lastSeenAt - b[1].lastSeenAt
@@ -474,14 +563,89 @@ export class AgentService {
 				codex: result.codex,
 				...(result.error ? { error: result.error } : {}),
 			};
+			// A listed Codex thread was updated recently; its update is the
+			// latest sign of it once it drops out of the list.
+			for (const session of this.#sessions) {
+				this.#recordActivity(
+					session,
+					Math.min(session.updatedAt ?? this.#now(), this.#now())
+				);
+			}
+			this.#discovered = true;
 			this.#runHolderClocks(unseenKinds(result));
 			await this.#expireAbandonedClaims();
 			this.#pruneTouches();
+			await this.#saveActivity(false);
 		} catch (error) {
 			this.#discovery = { ...this.#discovery, error: errorText(error) };
 		}
 		this.#touch();
 		return this.getState();
+	}
+
+	/**
+	 * Records that a Codex or other session showed activity at `at`. Claude
+	 * sessions are left out: discovery sees their processes.
+	 */
+	#recordActivity(agent: DeviceHolder, at: number): void {
+		if (agent.kind === 'claude') return;
+		const key = agentSessionKey(agent);
+		const previous = this.#activity.get(key);
+		if (previous !== undefined && previous >= at) return;
+		// Re-inserted, so insertion order stays oldest first for the bound.
+		this.#activity.delete(key);
+		this.#activity.set(key, at);
+		if (this.#activity.size > MAX_ACTIVITY) {
+			const oldest = this.#activity.keys().next().value;
+			if (oldest !== undefined) this.#activity.delete(oldest);
+		}
+		this.#activityDirty = true;
+	}
+
+	/** Persists recorded activity at most once a minute, or now when `force`. */
+	async #saveActivity(force: boolean): Promise<void> {
+		if (!this.#activityDirty) return;
+		const now = this.#now();
+		if (!force && now - this.#activityWrittenAt < ACTIVITY_WRITE_INTERVAL_MS) {
+			return;
+		}
+		this.#activityDirty = false;
+		this.#activityWrittenAt = now;
+		try {
+			await this.#activityStore.save(this.#activity);
+		} catch {
+			// Kept in memory; the next save tries again.
+			this.#activityDirty = true;
+		}
+	}
+
+	/**
+	 * The last activity of every unconfirmed holder (Codex, other) a lane or
+	 * claim names: recorded activity, or the lane's or claim's own stored
+	 * times, whichever is later. None until discovery has run, and none for
+	 * Codex holders while Codex cannot be read, so a holder that cannot be seen
+	 * right now never idles out for it.
+	 */
+	#lastActivityAt(): ReadonlyMap<string, number> | undefined {
+		if (!this.#discovered) return undefined;
+		const codexUnseen = this.#discovery.codex === 'unavailable';
+		const latest = new Map<string, number>();
+		const note = (holder: DeviceHolder, at: number) => {
+			if (holder.kind === 'claude') return;
+			if (holder.kind === 'codex' && codexUnseen) return;
+			const key = agentSessionKey(holder);
+			const recorded = latest.get(key) ?? this.#activity.get(key);
+			latest.set(key, recorded === undefined ? at : Math.max(recorded, at));
+		};
+		for (const lane of this.#lanes()) {
+			if (lane.agent) {
+				note(lane.agent, lane.lastActivityAt ?? lane.startedAt);
+			}
+		}
+		for (const claim of this.#store.claims()) {
+			note(claim, claim.claimedAt);
+		}
+		return latest;
 	}
 
 	#livenessInputs(
@@ -498,10 +662,12 @@ export class AgentService {
 			}
 			clocks = effective;
 		}
+		const lastActivityAt = this.#lastActivityAt();
 		return {
 			liveSessionKeys: new Set(sessions.map(agentSessionKey)),
 			liveSessions: this.#sessions,
 			missingSince: clocks,
+			...(lastActivityAt ? { lastActivityAt } : {}),
 			now,
 		};
 	}
@@ -631,6 +797,12 @@ export class AgentService {
 		for (const [key, touch] of this.#touches) {
 			if (now - touch.lastSeenAt > AGENT_TOUCH_TTL_MS)
 				this.#touches.delete(key);
+		}
+		// Activity this old has ended every idle window it could extend.
+		for (const [key, at] of this.#activity) {
+			if (now - at <= 2 * UNCONFIRMED_HOLD_IDLE_MS) continue;
+			this.#activity.delete(key);
+			this.#activityDirty = true;
 		}
 	}
 

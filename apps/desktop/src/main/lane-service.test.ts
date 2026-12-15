@@ -55,6 +55,7 @@ import {
 	LaneService,
 	type LaneSimulatorPort,
 	type LaneSlimmingPort,
+	OPERATOR_LANE_STOPPED_TTL_MS,
 } from './lane-service';
 import { LaneStore } from './lane-store';
 import {
@@ -2723,6 +2724,86 @@ describe('LaneService', () => {
 		});
 		expect(next.lane?.port).toBe(8_100);
 		await reopened.stop();
+	});
+
+	it('ends an operator lane an hour after its Metro stopped, never an agent’s, and starts the hour over after a restart', async () => {
+		await service.stop();
+		const reasons: string[] = [];
+		const open = () =>
+			new LaneService({
+				store: new LaneStore(root),
+				simulator,
+				metro,
+				worktrees,
+				now: () => now,
+				onMetroStop: async (lane, reason) => {
+					reasons.push(`${lane.id}: ${reason}`);
+				},
+			});
+		service = open();
+		await service.start();
+		const start = async (
+			worktreePath: string,
+			simulatorUdid: string,
+			agent?: { kind: 'claude'; sessionId: string }
+		) =>
+			(
+				await service.runOperation({
+					actionId: `op-start-${simulatorUdid}`,
+					kind: 'lane.start',
+					worktreePath,
+					simulatorUdid,
+					environment: 'development',
+					launch: false,
+					...(agent ? { agent } : {}),
+				})
+			).lane as Lane;
+		const operator = await start(WORKTREE, UDID);
+		const owned = await start(OTHER_WORKTREE, OTHER_UDID, {
+			kind: 'claude',
+			sessionId: 'session-1',
+		});
+		let pass = 0;
+		const refresh = () => {
+			pass += 1;
+			return service.runOperation({
+				actionId: `op-refresh-${pass}`,
+				kind: 'lane.refresh',
+			});
+		};
+		const laneIds = () => service.getState().lanes.map((lane) => lane.id);
+
+		metro.deadPids.add(operator.metroPid as number);
+		metro.deadPids.add(owned.metroPid as number);
+		await refresh();
+		expect(service.getState().lanes).toMatchObject([
+			{ id: operator.id, metro: 'stopped' },
+			{ id: owned.id, metro: 'stopped' },
+		]);
+
+		// A restart 50 minutes in: the hour starts over from the first pass
+		// that sees the Metro stopped.
+		now += 50 * 60_000;
+		await service.stop();
+		service = open();
+		await service.start();
+		const restartedAt = now;
+		now = restartedAt + OPERATOR_LANE_STOPPED_TTL_MS - 1;
+		await refresh();
+		expect(laneIds()).toEqual([operator.id, owned.id]);
+		expect(metro.stopped).toEqual([]);
+
+		now += 1;
+		await refresh();
+		await vi.waitFor(() => expect(laneIds()).toEqual([owned.id]));
+		expect(reasons).toEqual([
+			`${operator.id}: Operator lane Metro stopped for an hour`,
+		]);
+
+		// The agent's lane is the agent service's to end, however long it sits.
+		now += 10 * OPERATOR_LANE_STOPPED_TTL_MS;
+		await refresh();
+		expect(laneIds()).toEqual([owned.id]);
 	});
 
 	it('releases a lane whose owner has been gone past the grace period, and only then', async () => {

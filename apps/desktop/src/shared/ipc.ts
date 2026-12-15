@@ -23,6 +23,12 @@ export const IPC_CHANNELS = {
 		'rndevtools-desktop:simulator:capture:run-operation',
 	runSimulatorOnboardingOperation:
 		'rndevtools-desktop:simulator:onboarding:run-operation',
+	getIdleSimulatorShutdownState:
+		'rndevtools-desktop:simulator:idle-shutdown:get-state',
+	idleSimulatorShutdownStateChanged:
+		'rndevtools-desktop:simulator:idle-shutdown:state-changed',
+	setIdleSimulatorShutdownSettings:
+		'rndevtools-desktop:simulator:idle-shutdown:set-settings',
 	getSlimmingState: 'rndevtools-desktop:slimming:get-state',
 	slimmingStateChanged: 'rndevtools-desktop:slimming:state-changed',
 	refreshSlimming: 'rndevtools-desktop:slimming:refresh',

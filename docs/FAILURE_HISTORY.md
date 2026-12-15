@@ -80,3 +80,23 @@ Metro, and Supabase hold across desktop restarts. Release explicitly when done;
 supported client session-end hooks also release. Claude sessions with confirmed
 process exit retain the existing ten-minute grace period. Data is not destroyed
 by release.
+
+Retaining such holds forever let dead sessions keep Simulators for weeks and
+starved every later `lane up`. A Codex or other session's lanes and claims
+now end once a day passes with no sign of it: no RN Devtools call, touch,
+claim, own launch, or Codex thread update. That record is kept on disk, so a
+restart neither ends an active session's hold nor restarts the day. While
+Codex cannot be read, or before the first discovery after a start, no such
+hold ends. Supabase stack holds keep the explicit-release rule. A lane started
+from the desktop, which has no session to end, ends an hour after its Metro
+stops.
+
+Ending a lane never shut its Simulator down, and a new lane only picks a
+Simulator that is shut down, so every released device stayed booted and lost to
+the pool. With auto-shutdown on, a Simulator whose last lane or claim is
+released shuts down 30 seconds later unless something uses or holds it first
+(the app a stopped lane leaves running, still connected, does not count, while
+any connected app keeps a device whose claim ended);
+any other unheld booted Simulator shuts down after the inactivity timeout. A
+Codex or other hold that has not yet gone a day without activity does not keep
+its device booted past that timeout.

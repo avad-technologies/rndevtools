@@ -16,8 +16,10 @@ import type { Lane } from './lane-protocol';
  * hold whose holder has gone away (its agent session exited) is **abandoned**
  * and still enforced until its releaseAt, {@link DEVICE_HOLD_GRACE_MS} after
  * a confirmed exit, when the desktop releases it. Codex recency is not
- * exit evidence: an unlisted Codex holder is retained until explicit release,
- * as is a holder of kind other, whose session nothing can see.
+ * exit evidence, and nothing can see a holder of kind other at all, so such
+ * a holder is **unconfirmed** rather than gone: its hold stays while the
+ * session keeps showing activity, and releases
+ * {@link UNCONFIRMED_HOLD_IDLE_MS} after the last.
  *
  * A lane start holds its Simulator from the moment it reserves it, before
  * its lane is stored, but yields to a claim that was there first.
@@ -28,6 +30,13 @@ import type { Lane } from './lane-protocol';
 
 /** How long an abandoned hold survives before the desktop releases it. */
 export const DEVICE_HOLD_GRACE_MS = 10 * 60 * 1_000;
+
+/**
+ * How long a hold whose session nothing can confirm (Codex, other) survives
+ * without any sign of that session: a call to RN Devtools, a claim, a lane
+ * start or launch, or a Codex thread update.
+ */
+export const UNCONFIRMED_HOLD_IDLE_MS = 24 * 60 * 60 * 1_000;
 
 /**
  * The CLI creates a random mcp-* owner per MCP server when it has no
@@ -54,6 +63,12 @@ export const deviceHoldSchema = z.strictObject({
 	holder: deviceHolderSchema.optional(),
 	/** Whether the holder is still alive: its session is running, or it is the operator. */
 	holderLive: z.boolean(),
+	/**
+	 * The holder is not known to be gone, only not seen: a Codex or other
+	 * session. Its releaseAt, when it has one, is the end of its idle window,
+	 * not a grace period after an exit.
+	 */
+	unconfirmed: z.literal(true).optional(),
 	/** When the holder was last known alive, once it is not. */
 	abandonedSince: z.number().int().nonnegative().optional(),
 	/** When the desktop will release an abandoned hold, once it is abandoned. */
@@ -110,6 +125,14 @@ export type HolderLivenessInputs = {
 	 * `now`, so its release never comes closer until a clock starts.
 	 */
 	missingSince: ReadonlyMap<string, number>;
+	/**
+	 * When each unconfirmed holder (Codex, other) last showed activity, by
+	 * `kind:sessionId`. Given, such a holder's hold releases
+	 * {@link UNCONFIRMED_HOLD_IDLE_MS} after it; a holder missing from it, or
+	 * no map at all, is retained until released. Device holds pass it; local
+	 * Supabase stacks do not, and keep their own rules.
+	 */
+	lastActivityAt?: ReadonlyMap<string, number>;
 	now: number;
 };
 
@@ -121,7 +144,20 @@ export type HolderLiveness =
 			abandonedSince?: undefined;
 			releaseAt?: undefined;
 	  }
-	| { live: false; abandonedSince: number; releaseAt: number };
+	| {
+			live: false;
+			unconfirmed: true;
+			/** The holder's last activity. */
+			abandonedSince: number;
+			/** The end of its idle window. */
+			releaseAt: number;
+	  }
+	| {
+			live: false;
+			unconfirmed?: undefined;
+			abandonedSince: number;
+			releaseAt: number;
+	  };
 
 /**
  * Whether the holder of a resource (a Simulator here, any held resource in
@@ -154,10 +190,18 @@ export function resolveHolderLiveness(
 	// registry. An idle/open chat, long tool call, or older result outside its
 	// LIMIT must never be treated as an exit and terminate its resources.
 	// Nothing at all discovers sessions of kind other, known only by their
-	// RNDEVTOOLS_AGENT_SESSION_ID, so no clock ever starts for them either.
-	// Explicit release/session-end remains authoritative.
+	// RNDEVTOOLS_AGENT_SESSION_ID, so no exit clock ever starts for them
+	// either. Neither kind is gone, only unconfirmed; what ends the hold is a
+	// day without any sign of the session, or an explicit release.
 	if (holder.kind === 'codex' || holder.kind === 'other') {
-		return { live: false, unconfirmed: true };
+		const lastActivityAt = inputs.lastActivityAt?.get(holderKey(holder));
+		if (lastActivityAt === undefined) return { live: false, unconfirmed: true };
+		return {
+			live: false,
+			unconfirmed: true,
+			abandonedSince: lastActivityAt,
+			releaseAt: lastActivityAt + UNCONFIRMED_HOLD_IDLE_MS,
+		};
 	}
 	const since =
 		inputs.missingSince.get(holderClockKey(holder, directory)) ?? inputs.now;
@@ -255,12 +299,13 @@ function finish(
 	if (liveness.live) {
 		return { ...stripUndefined(partial), holderLive: true };
 	}
-	return {
-		...stripUndefined(partial),
+	return stripUndefined({
+		...partial,
 		holderLive: false,
+		unconfirmed: liveness.unconfirmed,
 		abandonedSince: liveness.abandonedSince,
 		releaseAt: liveness.releaseAt,
-	};
+	});
 }
 
 function stripUndefined<T extends object>(value: T): T {
@@ -276,7 +321,8 @@ export type DeviceAccessDecision =
 /**
  * Whether `requester` may mutate or drive the device. The operator (no
  * requester) may touch anything; an agent may touch a free device, a device it
- * holds, or a device whose hold is abandoned and past its grace period.
+ * holds, or a device whose hold is abandoned and past its grace period (or,
+ * for an unconfirmed holder, past its idle window).
  *
  * A synthetic holder may also serve an identified CLI session. A session of
  * that kind working inside the held lane's checkout (`scope`) is the one
@@ -325,11 +371,13 @@ export function decideDeviceAccess(
 		? ''
 		: hold.releaseAt === undefined
 			? ' (session activity is unconfirmed; the hold is retained)'
-			: ` (its session is gone; the hold releases ${
-					hold.releaseAt
-						? `in ${Math.max(0, Math.ceil((hold.releaseAt - now) / 60_000))} min`
-						: 'soon'
-				})`;
+			: hold.unconfirmed
+				? ` (its session shows no activity; the hold releases in ${formatHoldDuration(hold.releaseAt - now)} unless the session is active again)`
+				: ` (its session is gone; the hold releases ${
+						hold.releaseAt
+							? `in ${Math.max(0, Math.ceil((hold.releaseAt - now) / 60_000))} min`
+							: 'soon'
+					})`;
 	return {
 		allowed: false,
 		hold,
@@ -377,6 +425,11 @@ export type HoldCountdownInput = {
 	holder?: 'operator' | 'lane' | 'claim' | 'session' | 'worktree' | undefined;
 	/** A shared `mcp-*` identity; it reads as held by its worktree. */
 	synthetic?: boolean | undefined;
+	/**
+	 * The holder is not seen rather than gone (Codex, other): its releaseAt
+	 * ends an idle window, and it reads as idle, not gone.
+	 */
+	unconfirmed?: boolean | undefined;
 };
 
 export type HoldCountdownOptions = {
@@ -398,8 +451,9 @@ export type HoldCountdownLabel = {
 
 /**
  * The one countdown wording for holds: `live`, `by worktree`, `operator`,
- * `clocks paused`, or `gone · stops in 7 min`. A Simulator hold and a
- * Supabase stack hold read the same, only the verb differs.
+ * `clocks paused`, `gone · stops in 7 min`, or, for a holder nothing can
+ * confirm, `idle · releases in 23 h`. A Simulator hold and a Supabase stack
+ * hold read the same, only the verb differs.
  */
 export function holdCountdownLabel(
 	hold: HoldCountdownInput,
@@ -418,17 +472,18 @@ export function holdCountdownLabel(
 	if (hold.releaseAt === undefined)
 		return { text: 'unconfirmed · retained', tone: 'info' };
 	const verb = options.verb ?? 'releases';
+	const state = hold.unconfirmed === true ? 'idle' : 'gone';
 	const remainingMs = Math.max(0, hold.releaseAt - now);
 	if (remainingMs === 0) {
 		return {
-			text: `gone · ${verb === 'stops' ? 'stopping' : 'releasing'} now`,
+			text: `${state} · ${verb === 'stops' ? 'stopping' : 'releasing'} now`,
 			tone: 'warning',
 			remainingMs,
 		};
 	}
 	return {
-		text: `gone · ${verb} in ${formatHoldDuration(remainingMs)}`,
-		tone: 'warning',
+		text: `${state} · ${verb} in ${formatHoldDuration(remainingMs)}`,
+		tone: state === 'idle' ? 'info' : 'warning',
 		remainingMs,
 	};
 }

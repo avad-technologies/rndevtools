@@ -5,6 +5,11 @@ import {
 	type AppearancePreference,
 	appearancePreferenceSchema,
 } from '../shared/appearance-protocol';
+import {
+	DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
+	type IdleSimulatorShutdownSettings,
+	idleSimulatorShutdownSettingsSchema,
+} from '../shared/simulator-idle-shutdown-protocol';
 import { writeFileAtomic } from './private-files';
 
 const MAX_SETTINGS_BYTES = 64 * 1024;
@@ -16,6 +21,7 @@ const settingsSchema = z.strictObject({
 		.max(4 * 1024)
 		.optional(),
 	appearance: appearancePreferenceSchema.optional(),
+	idleSimulatorShutdown: idleSimulatorShutdownSettingsSchema.optional(),
 });
 type DesktopSettings = z.infer<typeof settingsSchema>;
 type DesktopSettingsPatch = Partial<Omit<DesktopSettings, 'version'>>;
@@ -51,12 +57,26 @@ export class DesktopSettingsStore {
 		return this.#settings.appearance ?? 'system';
 	}
 
+	get idleSimulatorShutdown(): IdleSimulatorShutdownSettings {
+		return this.#settings.idleSimulatorShutdown
+			? { ...this.#settings.idleSimulatorShutdown }
+			: { ...DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS };
+	}
+
 	async setXcodeDeveloperDirectory(value: string | undefined): Promise<void> {
 		await this.#update({ xcodeDeveloperDirectory: value || undefined });
 	}
 
 	async setAppearance(value: AppearancePreference): Promise<void> {
 		await this.#update({ appearance: value });
+	}
+
+	async setIdleSimulatorShutdown(
+		value: IdleSimulatorShutdownSettings
+	): Promise<void> {
+		await this.#update({
+			idleSimulatorShutdown: idleSimulatorShutdownSettingsSchema.parse(value),
+		});
 	}
 
 	/**

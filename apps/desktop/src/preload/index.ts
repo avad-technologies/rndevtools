@@ -80,6 +80,13 @@ import {
 	recipeSummarySchema,
 } from '../shared/recipe-protocol';
 import {
+	type IdleSimulatorShutdownSettings,
+	type IdleSimulatorShutdownState,
+	idleSimulatorShutdownSettingsSchema,
+	idleSimulatorShutdownStateSchema,
+	type SimulatorIdleShutdownBridge,
+} from '../shared/simulator-idle-shutdown-protocol';
+import {
 	type SimulatorInput,
 	type SimulatorInputBridge,
 	type SimulatorInputResult,
@@ -234,6 +241,7 @@ const bridge: DesktopBridge &
 	AppearanceBridge &
 	UpdateBridge &
 	SimulatorBridge &
+	SimulatorIdleShutdownBridge &
 	SlimmingBridge &
 	RecipeBridge &
 	BuildInsightsBridge &
@@ -352,6 +360,30 @@ const bridge: DesktopBridge &
 				validatedOperation
 			)
 		) as SimulatorOnboardingReceipt;
+	},
+	getIdleSimulatorShutdownState: async () =>
+		idleSimulatorShutdownStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.getIdleSimulatorShutdownState)
+		) as IdleSimulatorShutdownState,
+	subscribeIdleSimulatorShutdownState: (
+		listener: (state: IdleSimulatorShutdownState) => void
+	) =>
+		subscribeToState(
+			IPC_CHANNELS.idleSimulatorShutdownStateChanged,
+			'Idle simulator shutdown state',
+			(value) => idleSimulatorShutdownStateSchema.safeParse(value),
+			listener
+		),
+	setIdleSimulatorShutdownSettings: async (
+		settings: IdleSimulatorShutdownSettings
+	) => {
+		const validated = idleSimulatorShutdownSettingsSchema.parse(settings);
+		return idleSimulatorShutdownStateSchema.parse(
+			await ipcRenderer.invoke(
+				IPC_CHANNELS.setIdleSimulatorShutdownSettings,
+				validated
+			)
+		) as IdleSimulatorShutdownState;
 	},
 	getSlimmingState: async () =>
 		slimmingStateSchema.parse(

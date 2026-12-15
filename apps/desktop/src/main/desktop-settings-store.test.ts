@@ -56,6 +56,35 @@ describe('DesktopSettingsStore', () => {
 		expect(reloaded.appearance).toBe('light');
 	});
 
+	it('defaults idle simulator shutdown to enabled at 30 minutes and persists updates', async () => {
+		const { root, store } = await fixture();
+		await store.load();
+		expect(store.idleSimulatorShutdown).toEqual({
+			enabled: true,
+			timeoutMinutes: 30,
+		});
+		await store.setIdleSimulatorShutdown({
+			enabled: false,
+			timeoutMinutes: 60,
+		});
+		expect(store.idleSimulatorShutdown).toEqual({
+			enabled: false,
+			timeoutMinutes: 60,
+		});
+		const reloaded = new DesktopSettingsStore(root);
+		expect(await reloaded.load()).toEqual({
+			version: 1,
+			idleSimulatorShutdown: { enabled: false, timeoutMinutes: 60 },
+		});
+		expect(reloaded.idleSimulatorShutdown).toEqual({
+			enabled: false,
+			timeoutMinutes: 60,
+		});
+		await expect(
+			store.setIdleSimulatorShutdown({ enabled: true, timeoutMinutes: 0 })
+		).rejects.toThrow();
+	});
+
 	it('keeps every other field when one changes, even with writes queued together', async () => {
 		const { root, store } = await fixture();
 		await store.load();

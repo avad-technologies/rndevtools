@@ -6,6 +6,7 @@ import type { FailureBridge } from '../shared/failure-protocol';
 import type { LaneBridge } from '../shared/lane-protocol';
 import type { DesktopBridge } from '../shared/protocol';
 import type { RecipeBridge } from '../shared/recipe-protocol';
+import type { SimulatorIdleShutdownBridge } from '../shared/simulator-idle-shutdown-protocol';
 import type { SimulatorInputBridge } from '../shared/simulator-input-protocol';
 import type { SimulatorBridge } from '../shared/simulator-protocol';
 import type { SimulatorStreamBridge } from '../shared/simulator-stream-protocol';
@@ -21,6 +22,7 @@ declare global {
 			AppearanceBridge &
 			UpdateBridge &
 			SimulatorBridge &
+			SimulatorIdleShutdownBridge &
 			SlimmingBridge &
 			RecipeBridge &
 			BuildInsightsBridge &

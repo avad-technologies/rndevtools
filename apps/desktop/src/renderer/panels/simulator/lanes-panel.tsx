@@ -1081,7 +1081,12 @@ function LaneHoldNote({ udid }: { udid: string }) {
 		);
 	}
 	const countdown = holdCountdownLabel(
-		{ live: false, releaseAt: hold.releaseAt, holder: hold.via },
+		{
+			live: false,
+			releaseAt: hold.releaseAt,
+			holder: hold.via,
+			unconfirmed: hold.unconfirmed,
+		},
 		now
 	);
 	return (

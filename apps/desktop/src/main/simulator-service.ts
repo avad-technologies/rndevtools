@@ -78,10 +78,19 @@ const EMPTY_FEATURES: SimulatorCapability['features'] = {
 
 type SimulatorListener = (state: SimulatorState) => void;
 
+type SimulatorActionJobMessages = {
+	queued?: string;
+	running?: string;
+	complete?: string;
+	cancelled?: string;
+};
+
 export type SimulatorActionContext = {
 	/** Main-owned authorization rechecked after the coordinator and inventory await. */
 	assertLifecycleOwnership?: () => void;
 	cleanupSelectedInput?: () => Promise<void>;
+	/** Optional main-owned lifecycle copy for automated jobs such as idle shutdown. */
+	jobMessages?: SimulatorActionJobMessages;
 	materializeCertificatePath?: () => Promise<{
 		cleanup: () => Promise<void>;
 		path: string;
@@ -951,7 +960,9 @@ export class SimulatorService {
 				progressSequence: 0,
 				phase: 'queued',
 				createdAt: this.#now(),
-				message: 'Waiting for earlier simulator work…',
+				message:
+					context.jobMessages?.queued?.slice(0, MAX_JOB_ERROR_LENGTH) ??
+					'Waiting for earlier simulator work…',
 				...(actionDeviceUdid(action)
 					? { deviceUdid: actionDeviceUdid(action) }
 					: {}),
@@ -1039,7 +1050,9 @@ export class SimulatorService {
 			status: 'running',
 			progressSequence: job.public.progressSequence + 1,
 			phase: 'executing',
-			message: 'Running simulator action…',
+			message:
+				context.jobMessages?.running?.slice(0, MAX_JOB_ERROR_LENGTH) ??
+				'Running simulator action…',
 		};
 		this.#touch();
 		// Published as soon as it is recorded, so whatever the job ends in
@@ -1079,7 +1092,8 @@ export class SimulatorService {
 					finishedAt: this.#now(),
 					message: capture
 						? 'Recording stopped and saved.'
-						: 'Action cancelled.',
+						: (context.jobMessages?.cancelled?.slice(0, MAX_JOB_ERROR_LENGTH) ??
+							'Action cancelled.'),
 					...(capture ? { captureId: capture.id } : {}),
 				};
 			} else {
@@ -1089,7 +1103,9 @@ export class SimulatorService {
 					progressSequence: job.public.progressSequence + 1,
 					phase: 'complete',
 					finishedAt: this.#now(),
-					message: 'Simulator action completed.',
+					message:
+						context.jobMessages?.complete?.slice(0, MAX_JOB_ERROR_LENGTH) ??
+						'Simulator action completed.',
 					...(capture ? { captureId: capture.id } : {}),
 				};
 			}
@@ -1103,7 +1119,14 @@ export class SimulatorService {
 				progressSequence: job.public.progressSequence + 1,
 				phase: cancelled ? 'cancelled' : 'failed',
 				finishedAt: this.#now(),
-				message: cancelled ? 'Action cancelled.' : errorText(error),
+				message: cancelled
+					? error instanceof SimulatorCommandError &&
+						error.kind === 'aborted' &&
+						context.jobMessages?.cancelled !== undefined
+						? errorText(error)
+						: (context.jobMessages?.cancelled?.slice(0, MAX_JOB_ERROR_LENGTH) ??
+							'Action cancelled.')
+					: errorText(error),
 			};
 		} finally {
 			this.#touch();

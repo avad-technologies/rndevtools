@@ -12,6 +12,7 @@ import {
 	isSyntheticHolder,
 	resolveDeviceHolds,
 	resolveHolderLiveness,
+	UNCONFIRMED_HOLD_IDLE_MS,
 } from './device-hold';
 
 const A = 'AAAAAAAA-0000-4000-8000-000000000001';
@@ -180,7 +181,8 @@ describe('decideDeviceAccess', () => {
 
 	it('says a hold whose session nothing can see is retained, not released soon', () => {
 		// Nothing discovers sessions known only by RNDEVTOOLS_AGENT_SESSION_ID,
-		// so no clock ever starts for them: their holds stay until released.
+		// so no exit clock ever starts for them. Without a record of their
+		// activity, their holds stay until released.
 		const other = { kind: 'other', sessionId: 'harness-1' } as const;
 		for (const elapsed of [0, 40 * 60_000, 24 * 60 * 60_000]) {
 			const at = now + elapsed;
@@ -202,6 +204,78 @@ describe('decideDeviceAccess', () => {
 				expect(refused.reason).not.toMatch(/releases/);
 			}
 		}
+	});
+});
+
+describe('unconfirmed holders with recorded activity', () => {
+	const other = { kind: 'other', sessionId: 'harness-1' } as const;
+	const lastSeen = now - 60 * 60_000;
+	const inputs = {
+		lanes: [lane(A, codex), lane(B, other)],
+		claims: [],
+		liveSessionKeys: new Set(['claude:s1']),
+		missingSince: new Map([['codex:t1', now - 60_000]]),
+		lastActivityAt: new Map([
+			['codex:t1', lastSeen],
+			['other:harness-1', lastSeen],
+		]),
+	};
+
+	it('holds a Codex or other session’s device for a day after its last activity', () => {
+		const holds = resolveDeviceHolds({ ...inputs, now });
+		for (const udid of [A, B]) {
+			expect(holds.get(udid)).toMatchObject({
+				holderLive: false,
+				unconfirmed: true,
+				abandonedSince: lastSeen,
+				releaseAt: lastSeen + UNCONFIRMED_HOLD_IDLE_MS,
+			});
+		}
+		const refused = decideDeviceAccess(holds.get(A), claude, now);
+		expect(refused.allowed).toBe(false);
+		if (!refused.allowed) {
+			expect(refused.reason).toBe(
+				`Simulator ${A} is held by codex session t1 through lane lane-1 (its session shows no activity; the hold releases in 23 h unless the session is active again). Pick a free device, or ask the user to release it.`
+			);
+		}
+		expect(freeDevices([A, B], holds, now)).toEqual([]);
+
+		const later = lastSeen + UNCONFIRMED_HOLD_IDLE_MS;
+		const expired = resolveDeviceHolds({ ...inputs, now: later });
+		expect(decideDeviceAccess(expired.get(A), claude, later)).toEqual({
+			allowed: true,
+		});
+		expect(freeDevices([A, B], expired, later)).toEqual([A, B]);
+	});
+
+	it('never idles out a live Codex session, a Claude session, or a holder with no record', () => {
+		const at = lastSeen + 2 * UNCONFIRMED_HOLD_IDLE_MS;
+		const liveCodex = resolveDeviceHolds({
+			...inputs,
+			liveSessionKeys: new Set(['codex:t1']),
+			now: at,
+		});
+		expect(liveCodex.get(A)).toMatchObject({ holderLive: true });
+		expect(liveCodex.get(A)?.releaseAt).toBeUndefined();
+		const unrecorded = resolveHolderLiveness(
+			{ kind: 'codex', sessionId: 't2' },
+			{ ...inputs, now: at }
+		);
+		expect(unrecorded).toEqual({ live: false, unconfirmed: true });
+		// A gone Claude session runs on its exit clock, not on activity.
+		expect(
+			resolveHolderLiveness(claude, {
+				...inputs,
+				liveSessionKeys: new Set(),
+				missingSince: new Map([['claude:s1', at - 60_000]]),
+				lastActivityAt: new Map([['claude:s1', at]]),
+				now: at,
+			})
+		).toEqual({
+			live: false,
+			abandonedSince: at - 60_000,
+			releaseAt: at - 60_000 + DEVICE_HOLD_GRACE_MS,
+		});
 	});
 });
 
@@ -484,6 +558,27 @@ describe('holdCountdownLabel', () => {
 			{ live: false, releaseAt: now },
 			{},
 			{ text: 'gone · releasing now', tone: 'warning', remainingMs: 0 },
+		],
+		[
+			'an idle unconfirmed holder',
+			{
+				live: false,
+				holder: 'lane',
+				unconfirmed: true,
+				releaseAt: now + 23 * 60 * 60_000,
+			},
+			{},
+			{
+				text: 'idle · releases in 23 h',
+				tone: 'info',
+				remainingMs: 23 * 60 * 60_000,
+			},
+		],
+		[
+			'an unconfirmed holder whose idle window ran out',
+			{ live: false, holder: 'claim', unconfirmed: true, releaseAt: now },
+			{},
+			{ text: 'idle · releasing now', tone: 'warning', remainingMs: 0 },
 		],
 		[
 			'a gone holder with no clock yet',
