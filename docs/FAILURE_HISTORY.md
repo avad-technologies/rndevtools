@@ -80,3 +80,11 @@ Metro, and Supabase hold across desktop restarts. Release explicitly when done;
 supported client session-end hooks also release. Claude sessions with confirmed
 process exit retain the existing ten-minute grace period. Data is not destroyed
 by release.
+
+Retaining such holds forever let dead sessions keep Simulators for weeks and
+starved every later `lane up`. A Codex or other session's lanes and claims
+now end once a day passes with no sign of it: no RN Devtools call, touch,
+claim, own launch, or Codex thread update. That record is kept on disk, so a
+restart neither ends an active session's hold nor restarts the day. While
+Codex cannot be read, or before the first discovery after a start, no such
+hold ends. Supabase stack holds keep the explicit-release rule.

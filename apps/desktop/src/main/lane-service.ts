@@ -853,6 +853,8 @@ export class LaneService {
 		agent?: Pick<LaneAgent, 'kind' | 'sessionId'> | undefined;
 		metro: Lane['metro'];
 		startedAt: number;
+		/** The latest stored sign of the lane's agent: its start or its own launch. */
+		lastActivityAt: number;
 		starting?: true;
 	}[] {
 		return [
@@ -863,6 +865,7 @@ export class LaneService {
 				agent: lane.agent,
 				metro: lane.metro,
 				startedAt: lane.startedAt,
+				lastActivityAt: Math.max(lane.startedAt, lane.agent?.lastSeenAt ?? 0),
 			})),
 			...[...this.#reservations].flatMap(
 				({ laneId, simulatorUdid, worktreePath, agent, startedAt }) =>
@@ -878,6 +881,7 @@ export class LaneService {
 									agent,
 									metro: 'starting' as const,
 									startedAt,
+									lastActivityAt: startedAt,
 									starting: true as const,
 								},
 							]

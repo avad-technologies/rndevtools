@@ -152,10 +152,11 @@ a private local socket.
   ```
 
   A Claude hold with a confirmed dead session is released after 10 minutes.
-  Codex’s recent-thread list is not a process-liveness signal: an idle or
-  unlisted Codex chat keeps its lanes and databases until explicit release.
-  So does a session known only by `RNDEVTOOLS_AGENT_SESSION_ID`, whose end
-  RN Devtools cannot see.
+  Codex’s recent-thread list is not a process-liveness signal, and RN
+  Devtools cannot see the end of a session known only by
+  `RNDEVTOOLS_AGENT_SESSION_ID`. Such a session keeps its databases until
+  explicit release, and its lanes and claims until a day passes with no
+  sign of it: no RN Devtools call, and no Codex thread update.
   Supported session-end hooks release at once. Run `release --all` when the
   task is finished unless the user wants the lanes left running.
 - **Use a single controller for each task.** Codex, Claude Code, T3 Code

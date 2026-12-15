@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSession } from '../shared/agent-protocol';
-import { DEVICE_HOLD_GRACE_MS, type DeviceHolder } from '../shared/device-hold';
+import {
+	DEVICE_HOLD_GRACE_MS,
+	type DeviceHolder,
+	UNCONFIRMED_HOLD_IDLE_MS,
+} from '../shared/device-hold';
 import type { Lane } from '../shared/lane-protocol';
 import { type AgentLaneSource, AgentService } from './agent-service';
 import { type CodexDatabase, discoverAgentSessions } from './agent-sessions';
@@ -351,6 +355,7 @@ describe('AgentService', () => {
 	});
 
 	it('answers who holds each device and who may touch it', async () => {
+		const claimedAt = clock;
 		await service.runOperation({
 			kind: 'agent.claim',
 			simulatorUdid: B,
@@ -388,17 +393,112 @@ describe('AgentService', () => {
 		clock += DEVICE_HOLD_GRACE_MS;
 		await service.refresh();
 		expect(service.access(B, claude).allowed).toBe(false);
-		expect(service.getState().claims).toHaveLength(1);
-
-		// A readable recent-thread list still cannot prove this session exited.
-		codexDiscovery = 'ok';
-		await service.refresh();
-		expect(service.access(B, claude).allowed).toBe(false);
-		clock += 24 * 60 * 60_000;
-		await service.refresh();
-		expect(service.access(B, claude).allowed).toBe(false);
 		expect(service.holds().get(B)?.releaseAt).toBeUndefined();
 		expect(service.getState().claims).toHaveLength(1);
+
+		// A readable recent-thread list cannot prove this session exited
+		// either, but a day without any sign of it ends the claim.
+		codexDiscovery = 'ok';
+		await service.refresh();
+		expect(service.holds().get(B)).toMatchObject({
+			holderLive: false,
+			unconfirmed: true,
+			abandonedSince: claimedAt,
+			releaseAt: claimedAt + UNCONFIRMED_HOLD_IDLE_MS,
+		});
+		const refused = service.access(B, claude);
+		expect(refused.allowed).toBe(false);
+		if (!refused.allowed) {
+			expect(refused.reason).toContain(
+				'(its session shows no activity; the hold releases in 24 h unless the session is active again)'
+			);
+		}
+		clock = claimedAt + UNCONFIRMED_HOLD_IDLE_MS - 1;
+		await service.refresh();
+		expect(service.getState().claims).toHaveLength(1);
+		clock += 1;
+		await service.refresh();
+		expect(service.access(B, claude).allowed).toBe(true);
+		expect(service.getState().claims).toEqual([]);
+	});
+
+	it('extends a Codex or other session’s idle window with every call and touch', async () => {
+		codexDiscovery = 'ok';
+		const codex = { kind: 'codex' as const, sessionId: 'codex-9' };
+		const other = { kind: 'other' as const, sessionId: 'harness-1' };
+		// A is the fixture lane's, so the claims go on B and C.
+		const C = 'AAAAAAAA-0000-4000-8000-000000000003';
+		for (const [udid, agent] of [
+			[B, codex],
+			[C, other],
+		] as const) {
+			await service.runOperation({
+				kind: 'agent.claim',
+				simulatorUdid: udid,
+				agent,
+			});
+		}
+		clock += UNCONFIRMED_HOLD_IDLE_MS - 60_000;
+		// A read proves the Codex session is here; a device command proves the
+		// other one is.
+		service.noteSessionActivity(codex);
+		service.touch(other, C);
+		const lastSeen = clock;
+		clock += 60_000;
+		await service.refresh();
+		expect(service.getState().claims).toHaveLength(2);
+		for (const udid of [B, C]) {
+			expect(service.holds().get(udid)).toMatchObject({
+				unconfirmed: true,
+				releaseAt: lastSeen + UNCONFIRMED_HOLD_IDLE_MS,
+			});
+		}
+		clock = lastSeen + UNCONFIRMED_HOLD_IDLE_MS;
+		await service.refresh();
+		expect(service.getState().claims).toEqual([]);
+	});
+
+	it('keeps recorded activity across a restart and never idles out a holder before the first discovery', async () => {
+		codexDiscovery = 'ok';
+		const codex = { kind: 'codex' as const, sessionId: 'codex-9' };
+		await service.runOperation({
+			kind: 'agent.claim',
+			simulatorUdid: B,
+			agent: codex,
+		});
+		clock += UNCONFIRMED_HOLD_IDLE_MS / 2;
+		service.noteSessionActivity(codex);
+		const lastSeen = clock;
+		await service.stop();
+
+		// A day after the claim and half a day after the last call: the claim
+		// alone would have ended, the recorded call keeps it.
+		clock += UNCONFIRMED_HOLD_IDLE_MS / 2 + 60_000;
+		let discoveries = 0;
+		let release: () => void = () => undefined;
+		const firstDiscovery = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		service = new AgentService({
+			directory: root,
+			lanes: () => [],
+			discover: async () => {
+				discoveries += 1;
+				if (discoveries === 1) await firstDiscovery;
+				return { sessions: [], claude: 'ok', codex: 'ok' };
+			},
+			now: () => clock,
+		});
+		const started = service.start();
+		await vi.waitFor(() => expect(discoveries).toBe(1));
+		// Nothing has been seen yet, so nothing has an idle window yet.
+		expect(service.holds().get(B)?.releaseAt).toBeUndefined();
+		release();
+		await started;
+		expect(service.getState().claims).toHaveLength(1);
+		expect(service.holds().get(B)).toMatchObject({
+			releaseAt: lastSeen + UNCONFIRMED_HOLD_IDLE_MS,
+		});
 	});
 
 	it('keeps clocks for holders other resources name, and answers their liveness', async () => {
@@ -981,14 +1081,19 @@ describe('AgentService holds through the lane reconcile', () => {
 		await tick();
 		expect(laneIds()).toEqual([LANE_A, LANE_B]);
 
-		// Moving out of the activity window never releases either hold.
+		// Moving out of the activity window releases neither hold: only a day
+		// without any sign of the shared id does.
 		sessions = [session('codex', 'thread-1', '/Users/dev/elsewhere')];
 		await tick();
 		clock += DEVICE_HOLD_GRACE_MS;
 		await tick();
 		expect(laneIds()).toEqual([LANE_A, LANE_B]);
 		expect(metro.stopped).toEqual([]);
-		expect(agents.holds().get(B)?.releaseAt).toBeUndefined();
+		expect(agents.holds().get(B)).toMatchObject({
+			holderLive: false,
+			unconfirmed: true,
+			releaseAt: now + UNCONFIRMED_HOLD_IDLE_MS,
+		});
 	});
 
 	it('keeps a monorepo app lane while a session of its synthetic holder works from the checkout root', async () => {
@@ -1051,11 +1156,12 @@ describe('AgentService holds through the lane reconcile', () => {
 		expect(laneIds()).toEqual([]);
 	});
 
-	it('starts no clock for a holder whose kind cannot be seen at all', async () => {
+	it('starts no exit clock for a holder whose kind cannot be seen, and idles out a Codex one only while Codex can be read', async () => {
 		discovery = { claude: 'ok', codex: 'unavailable' };
 		await start([
 			lane(LANE_A, A, APP, { kind: 'codex', sessionId: 'thread-1' }),
-			// No discovery exists for `other` sessions, so they are never known gone.
+			// No discovery exists for `other` sessions, so they are never known
+			// gone; a day without a call ends their hold all the same.
 			lane(
 				LANE_B,
 				B,
@@ -1066,29 +1172,55 @@ describe('AgentService holds through the lane reconcile', () => {
 		]);
 		await tick();
 		clock += 3 * DEVICE_HOLD_GRACE_MS;
+		agents.noteSessionActivity({ kind: 'other', sessionId: 'harness-1' });
+		const harnessCall = clock;
 		await tick();
 		expect(laneIds()).toEqual([LANE_A, LANE_B]);
+		expect(agents.holds().get(A)?.releaseAt).toBeUndefined();
+		expect(agents.holds().get(B)).toMatchObject({
+			unconfirmed: true,
+			releaseAt: harnessCall + UNCONFIRMED_HOLD_IDLE_MS,
+		});
 
+		// While Codex cannot be read, a Codex holder never idles out.
+		clock = now + UNCONFIRMED_HOLD_IDLE_MS;
+		await tick();
+		expect(laneIds()).toEqual([LANE_A, LANE_B]);
+		expect(agents.holds().get(A)?.releaseAt).toBeUndefined();
+		expect(metro.stopped).toEqual([]);
+
+		// Readable again, and the thread is not among the recent ones: the
+		// day since its lane started has passed.
 		discovery = { claude: 'ok', codex: 'ok' };
 		await tick();
-		expect(agents.holds().get(A)?.releaseAt).toBeUndefined();
-		clock += 24 * 60 * 60_000;
+		await vi.waitFor(() => expect(laneIds()).toEqual([LANE_B]));
+		expect(metro.stopped).toEqual([{ pid: 4_100, port: 8_100 }]);
+
+		clock = harnessCall + UNCONFIRMED_HOLD_IDLE_MS;
 		await tick();
-		expect(laneIds()).toEqual([LANE_A, LANE_B]);
-		expect(metro.stopped).toEqual([]);
+		await vi.waitFor(() => expect(laneIds()).toEqual([]));
 	});
 
-	it('retains both idle Codex lanes through 24 hours and two desktop restarts', async () => {
+	it('keeps idle Codex lanes through desktop restarts until a day after the session’s last activity', async () => {
 		const owner = { kind: 'codex' as const, sessionId: 'idle-thread' };
-		sessions = [session('codex', owner.sessionId, APP)];
 		await start([
 			lane(LANE_A, A, APP, owner),
 			lane(LANE_B, B, OTHER_APP, owner, 8_101),
 		]);
+		// Two hours after its lanes started the thread is updated: that
+		// update, not the lanes' start, is its last sign.
+		clock += 2 * 60 * 60_000;
+		const lastActivity = clock - 60_000;
+		sessions = [
+			{ ...session('codex', owner.sessionId, APP), updatedAt: lastActivity },
+		];
 		await tick();
 		sessions = [];
-		for (const elapsed of [41 * 60_000, 24 * 60 * 60_000]) {
-			clock += elapsed;
+		const releaseAt = lastActivity + UNCONFIRMED_HOLD_IDLE_MS;
+		// Two restarts inside the idle window keep both lanes: the update is on
+		// disk, though nothing lists the thread any more.
+		for (const at of [lastActivity + 41 * 60_000, releaseAt - 1]) {
+			clock = at;
 			await tick();
 			expect(laneIds()).toEqual([LANE_A, LANE_B]);
 			expect(metro.stopped).toEqual([]);
@@ -1097,10 +1229,25 @@ describe('AgentService holds through the lane reconcile', () => {
 			await start([]);
 			await tick();
 			expect(laneIds()).toEqual([LANE_A, LANE_B]);
-			expect(agents.holds().get(A)?.releaseAt).toBeUndefined();
-			expect(agents.holds().get(B)?.releaseAt).toBeUndefined();
+			for (const udid of [A, B]) {
+				expect(agents.holds().get(udid)).toMatchObject({
+					holderLive: false,
+					unconfirmed: true,
+					abandonedSince: lastActivity,
+					releaseAt,
+				});
+			}
 			expect(metro.stopped).toEqual([]);
 		}
+		clock = releaseAt;
+		await tick();
+		await vi.waitFor(() => expect(laneIds()).toEqual([]));
+		expect(metro.stopped).toEqual(
+			expect.arrayContaining([
+				{ pid: 4_100, port: 8_100 },
+				{ pid: 4_101, port: 8_101 },
+			])
+		);
 	});
 
 	it('drops the clock of a holder nothing names any more', async () => {

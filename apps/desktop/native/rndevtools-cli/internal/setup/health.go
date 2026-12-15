@@ -18,7 +18,7 @@ import (
 )
 
 const healthFileLimit = 2 * 1024 * 1024
-const healthRulesVersion = "2026-12-11.1"
+const healthRulesVersion = "2026-12-15.1"
 const viewerGuidance = "This tool can bypass RN Devtools holds. To share a Simulator, select the lane's exact UDID in its viewer, keep Metro and lifecycle in RN Devtools, and use one input controller at a time. Disabling the tool is optional."
 
 // HealthOptions are local filesystem inputs, never accepted through the MCP.
