@@ -1,5 +1,18 @@
 # Changelog
 
+## Desktop 0.3.1 preview
+
+- Return released Simulators to the pool. A Simulator whose last lane or
+  claim ends shuts down 30 seconds later unless something uses or holds it
+  first, and any other unheld booted Simulator shuts down after 30 minutes of
+  inactivity (configurable in Settings, on by default). New lanes only pick
+  shut-down devices, so released devices left booted used to be lost.
+- End Codex and other non-Claude Simulator holds once a day passes with no
+  sign of the session, instead of never. Each RN Devtools call, touch, claim
+  or Codex thread update restarts the day, and the record survives restarts.
+  Supabase stack holds still need an explicit release.
+- End a lane started from the desktop an hour after its Metro stops.
+
 ## Desktop 0.3.0 preview
 
 - Run Android emulators alongside iOS Simulators. The desktop, CLI and MCP
