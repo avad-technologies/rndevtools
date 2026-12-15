@@ -4,9 +4,9 @@
 
 A desktop workspace for React Native diagnostics, iOS Simulators, Android emulators, and parallel development across git worktrees.
 
-**[Download the macOS preview](https://github.com/avad-technologies/rndevtools/releases/download/desktop-v0.3.0/RN-Devtools-0.3.0-arm64.dmg)** · Apple silicon · Version 0.3.0
+**[Download the macOS preview](https://github.com/avad-technologies/rndevtools/releases/download/desktop-v0.3.1/RN-Devtools-0.3.1-arm64.dmg)** · Apple silicon · Version 0.3.1
 
-Signed and notarized. No HeroUI account or license is needed to run the app. [Release notes and checksums](https://github.com/avad-technologies/rndevtools/releases/tag/desktop-v0.3.0).
+Signed and notarized. No HeroUI account or license is needed to run the app. [Release notes and checksums](https://github.com/avad-technologies/rndevtools/releases/tag/desktop-v0.3.1).
 
 ![RN Devtools Simulator fleet and worktree lanes](docs/images/simulator-fleet.png)
 
@@ -18,6 +18,7 @@ The 0.3.0 desktop adds Android and in-app updates. If you have the original
 - **Android emulators.** Start a local virtual device, install a development APK, and control it from the desktop, CLI or MCP. Each worktree has its own emulator and Metro port.
 - **Desktop updates.** Click **Update available** at the bottom left to verify and install a new release.
 - **Parallel Simulator lanes.** Give each worktree its own Simulator and Metro port. Reuse native builds when fingerprints match.
+- **Simulators return to the pool.** A Simulator shuts down 30 seconds after its last lane or claim is released, idle unheld Simulators shut down after 30 minutes, and holds from sessions that have gone quiet for a day are released.
 - **Local Supabase per worktree.** Run Postgres, REST, Auth, Storage, Realtime, and Functions locally without Docker. Inspect services, logs, and migrations. This integration is alpha.
 - **Connected app diagnostics.** Inspect network requests, console output, storage, React Query, Zustand, navigation, performance, environment, and components.
 - **Simulator automation.** Control apps, deep links, and permissions; capture screenshots and recordings; run recipes through the desktop app, bundled CLI, or MCP.
