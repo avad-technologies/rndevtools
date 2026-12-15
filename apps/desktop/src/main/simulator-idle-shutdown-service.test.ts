@@ -15,6 +15,7 @@ import type { RecipeState } from '../shared/recipe-protocol';
 import {
 	DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
 	type IdleSimulatorShutdownSettings,
+	RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
 } from '../shared/simulator-idle-shutdown-protocol';
 import type {
 	SimulatorCapability,
@@ -429,6 +430,111 @@ describe('SimulatorIdleShutdownService', () => {
 					entry.message.includes('Shut down Slim 1 · iPhone 17 Pro')
 			)
 		).toBe(true);
+	});
+
+	it('shuts a Simulator down shortly after its last lane or claim is released, not 30 minutes later', async () => {
+		const h = await createHarness({
+			devices: [
+				makeDevice(UDID_A, 'Released Device'),
+				makeDevice(UDID_B, 'Still Held Device'),
+			],
+		});
+		const laneHold = (udid: string): DeviceHold => ({
+			simulatorUdid: udid,
+			via: 'lane',
+			holder: { kind: 'claude', sessionId: `sess-${udid}` },
+			holderLive: true,
+		});
+		h.setHolds([laneHold(UDID_A), laneHold(UDID_B)]);
+
+		h.advance(10 * MINUTE);
+		h.setHolds([laneHold(UDID_B)]);
+
+		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS - 1_000);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'idle',
+			idleUntilAt: h.now() + 1_000,
+		});
+
+		h.advance(1_000);
+		await h.idleService.sweep();
+		await waitForCondition(
+			() => h.idleService.getState().recentEvents[0]?.status === 'complete'
+		);
+		expect(h.host.shutdownCalls).toEqual([UDID_A]);
+		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
+			udid: UDID_A,
+			status: 'complete',
+			trigger: 'released',
+		});
+		const job = h.simulator
+			.getState()
+			.jobs.find((candidate) =>
+				candidate.actionId.startsWith(IDLE_SHUTDOWN_ACTION_PREFIX)
+			);
+		expect(job?.message).toContain('its lane or claim was released');
+		expect(h.idleService.getState().byDevice[UDID_B]).toMatchObject({
+			status: 'protected',
+			protectionReason: 'live-hold',
+		});
+	});
+
+	it('keeps a released Simulator booted when it is used or held again before the delay ends', async () => {
+		const h = await createHarness({
+			devices: [
+				makeDevice(UDID_A, 'Used Again Device'),
+				makeDevice(UDID_B, 'Held Again Device'),
+			],
+		});
+		const claim = (udid: string, sessionId: string): DeviceHold => ({
+			simulatorUdid: udid,
+			via: 'claim',
+			holder: { kind: 'claude', sessionId },
+			holderLive: true,
+		});
+		h.setHolds([claim(UDID_A, 'first'), claim(UDID_B, 'first')]);
+		h.advance(5 * MINUTE);
+		h.setHolds([]);
+
+		h.advance(10_000);
+		h.idleService.recordActivity(UDID_A);
+		h.setHolds([claim(UDID_B, 'second')]);
+		h.setHolds([]);
+		// B's second release restarts its delay.
+		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS - 1_000);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+
+		h.advance(1_000);
+		await h.idleService.sweep();
+		await waitForCondition(() => h.host.shutdownCalls.length === 1);
+		expect(h.host.shutdownCalls).toEqual([UDID_B]);
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'idle',
+		});
+
+		// A, used after its release, waits out the ordinary idle timeout.
+		h.advance(29 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([UDID_B]);
+		h.advance(1 * MINUTE);
+		await h.idleService.sweep();
+		await waitForCondition(() => h.host.shutdownCalls.length === 2);
+		expect(h.host.shutdownCalls).toEqual([UDID_B, UDID_A]);
+		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
+			udid: UDID_A,
+			trigger: 'idle',
+		});
+	});
+
+	it('does not count a Simulator held when the desktop started as released', async () => {
+		const h = await createHarness();
+		h.setHolds([]);
+		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS + 1_000);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
 	});
 
 	it('resets the inactivity timer on explicit activity (HID/CLI/UI) and simulator actions', async () => {

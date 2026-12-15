@@ -17,13 +17,18 @@ import { simulatorJobIdSchema, udidSchema } from './simulator-protocol';
  *   Claude Code sessions, and Codex sessions active in the last 30 minutes).
  * - Confirmed dead holds (`holderLive: false` with a `releaseAt` deadline)
  *   remain protected until `releaseAt` so `DEVICE_HOLD_GRACE_MS` is honored.
- * - Unconfirmed stale holds (`holderLive: false` with `releaseAt === undefined`,
- *   such as Codex outside its 30-minute activity window or `other` agents) do
- *   NOT block idle shutdown once the Simulator has had no activity for the
- *   configured timeout and no active Metro/session/job, and discovery for that
- *   agent kind is healthy. To match `device-hold.ts` (explicit release remains
- *   authoritative for unconfirmed holders), the hold record itself is retained
- *   while the Simulator is shut down to reclaim RAM.
+ * - Unconfirmed holds (`unconfirmed: true`, or `holderLive: false` with no
+ *   `releaseAt`: a Codex session outside its recent-thread window, or an
+ *   `other` agent) do NOT block idle shutdown once the Simulator has had no
+ *   activity for the configured timeout and no active Metro/session/job, and
+ *   discovery for that agent kind is healthy. The hold record itself is
+ *   retained while the Simulator is shut down to reclaim RAM, until the
+ *   holder releases it or its idle window in `device-hold.ts` ends.
+ * - A Simulator whose lane or claim was just released returns to the pool
+ *   without waiting out the idle timeout: once nothing holds it for
+ *   {@link RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS} and nothing has used it since,
+ *   it shuts down under every guard above. Lanes only pick shut-down devices,
+ *   so a released device left booted is lost to them.
  * - When discovery for a held Simulator's agent kind is `unavailable`, clocks
  *   fail closed (`discovery-unavailable`) and the Simulator is not shut down.
  */
@@ -35,6 +40,11 @@ export const IDLE_SIMULATOR_SHUTDOWN_PRESET_MINUTES = [
 	15, 30, 60, 120,
 ] as const;
 export const MAX_IDLE_SHUTDOWN_EVENTS = 20;
+/**
+ * How long a Simulator stays booted after its last hold is released. A lane
+ * that is stopped and started again on the same device takes it back first.
+ */
+export const RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS = 30_000;
 
 const MAX_SHORT_TEXT = 4 * 1024;
 const identifierSchema = z.string().trim().min(1).max(256);
@@ -104,6 +114,8 @@ const idleSimulatorShutdownEventSchema = z.strictObject({
 	status: z.enum(['queued', 'complete', 'cancelled', 'failed']),
 	message: shortTextSchema,
 	retainedUnconfirmedHold: z.boolean().optional(),
+	/** `released` when the shutdown followed a hold's release, not the idle timeout. */
+	trigger: z.enum(['idle', 'released']).optional(),
 });
 export type IdleSimulatorShutdownEvent = z.infer<
 	typeof idleSimulatorShutdownEventSchema
@@ -154,6 +166,12 @@ export type IdleSimulatorEvaluationInput = Readonly<{
 	hasActiveRecipeRun: boolean;
 	/** True when an automated idle-shutdown job is already queued or running for this UDID. */
 	shutdownPending?: boolean;
+	/**
+	 * When the Simulator's last lane or claim was released, if nothing has
+	 * used it since. It may then shut down `releaseDelayMs` after that.
+	 */
+	releasedAt?: number | undefined;
+	releaseDelayMs?: number | undefined;
 }>;
 
 export type IdleSimulatorEvaluation =
@@ -194,6 +212,8 @@ export type IdleSimulatorEvaluation =
 			idleUntilAt: number;
 			retainedUnconfirmedHold: boolean;
 			expiredConfirmedClaim: boolean;
+			/** Eligible because its hold was released, before the idle timeout. */
+			released: boolean;
 			deadHoldPresent: boolean;
 	  }>;
 
@@ -217,6 +237,8 @@ export function evaluateBootedSimulatorIdle(
 		hasActiveSlimmingJob,
 		hasActiveRecipeRun,
 		shutdownPending = false,
+		releasedAt,
+		releaseDelayMs = RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
 	} = input;
 	const deadHoldPresent = Boolean(hold && !hold.holderLive);
 
@@ -305,7 +327,11 @@ export function evaluateBootedSimulatorIdle(
 				deadHoldPresent: true,
 			};
 		}
-		if (hold.releaseAt !== undefined && now < hold.releaseAt) {
+		if (
+			hold.unconfirmed !== true &&
+			hold.releaseAt !== undefined &&
+			now < hold.releaseAt
+		) {
 			return {
 				eligible: false,
 				status: 'protected',
@@ -317,10 +343,21 @@ export function evaluateBootedSimulatorIdle(
 	}
 
 	const idleMs = Math.max(0, Math.round(now - lastActivityAt));
-	const idleUntilAt = lastActivityAt + timeoutMs;
-	if (idleMs >= timeoutMs) {
+	// A released Simulator nothing holds goes back to the pool soon after.
+	const releaseUntilAt =
+		releasedAt !== undefined && !hold ? releasedAt + releaseDelayMs : undefined;
+	const idleUntilAt =
+		releaseUntilAt === undefined
+			? lastActivityAt + timeoutMs
+			: Math.min(lastActivityAt + timeoutMs, releaseUntilAt);
+	const released =
+		releaseUntilAt !== undefined && now >= releaseUntilAt && idleMs < timeoutMs;
+	if (idleMs >= timeoutMs || released) {
 		const retainedUnconfirmedHold = Boolean(
-			hold && !hold.holderLive && hold.releaseAt === undefined
+			hold &&
+				!hold.holderLive &&
+				(hold.releaseAt === undefined ||
+					(hold.unconfirmed === true && now < hold.releaseAt))
 		);
 		const expiredConfirmedClaim = Boolean(
 			hold &&
@@ -337,6 +374,7 @@ export function evaluateBootedSimulatorIdle(
 			idleUntilAt,
 			retainedUnconfirmedHold,
 			expiredConfirmedClaim,
+			released,
 			deadHoldPresent,
 		};
 	}

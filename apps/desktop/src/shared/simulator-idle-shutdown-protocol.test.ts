@@ -9,6 +9,7 @@ import {
 	MAX_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
 	MIN_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
 	parseIdleShutdownMinutesInput,
+	RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
 } from './simulator-idle-shutdown-protocol';
 
 const UDID = '11111111-2222-3333-4444-555555555555';
@@ -86,8 +87,68 @@ describe('simulator idle shutdown protocol', () => {
 			idleUntilAt: 50 * MINUTE,
 			retainedUnconfirmedHold: false,
 			expiredConfirmedClaim: false,
+			released: false,
 			deadHoldPresent: false,
 		});
+	});
+
+	it('shuts a released simulator down after the release delay unless it is held again', () => {
+		const releasedAt = 55 * MINUTE;
+		const releaseInput = {
+			...BASE_INPUT,
+			now: releasedAt + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS - 1,
+			lastActivityAt: 54 * MINUTE,
+			releasedAt,
+		};
+		expect(evaluateBootedSimulatorIdle(releaseInput)).toEqual({
+			eligible: false,
+			status: 'idle',
+			keepsActive: false,
+			idleMs: releaseInput.now - 54 * MINUTE,
+			idleUntilAt: releasedAt + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
+			deadHoldPresent: false,
+		});
+
+		const due = releasedAt + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS;
+		expect(
+			evaluateBootedSimulatorIdle({ ...releaseInput, now: due })
+		).toMatchObject({
+			eligible: true,
+			released: true,
+			idleUntilAt: due,
+			retainedUnconfirmedHold: false,
+		});
+
+		// Held again: the release no longer counts.
+		expect(
+			evaluateBootedSimulatorIdle({
+				...releaseInput,
+				now: due,
+				hold: {
+					simulatorUdid: UDID,
+					via: 'lane',
+					holder: { kind: 'claude', sessionId: 'sess-new' },
+					holderLive: true,
+				},
+			})
+		).toMatchObject({ eligible: false, protectionReason: 'live-hold' });
+
+		// Work on the device still protects it.
+		expect(
+			evaluateBootedSimulatorIdle({
+				...releaseInput,
+				now: due,
+				hasActiveSimulatorJob: true,
+			})
+		).toMatchObject({ eligible: false, protectionReason: 'active-job' });
+
+		// Past the idle timeout it is an ordinary idle shutdown.
+		expect(
+			evaluateBootedSimulatorIdle({
+				...releaseInput,
+				now: 90 * MINUTE,
+			})
+		).toMatchObject({ eligible: true, released: false });
 	});
 
 	it('protects simulators with active work and advances their activity window', () => {
@@ -215,6 +276,32 @@ describe('simulator idle shutdown protocol', () => {
 			protectionReason: 'discovery-unavailable',
 			keepsActive: false,
 			deadHoldPresent: true,
+		});
+	});
+
+	it('never treats an idle Codex or other hold as a grace period, but waits out the idle timeout', () => {
+		const hold = {
+			simulatorUdid: UDID,
+			via: 'claim' as const,
+			holder: { kind: 'codex' as const, sessionId: 'mcp-codex' },
+			holderLive: false,
+			unconfirmed: true as const,
+			abandonedSince: 40 * MINUTE,
+			releaseAt: 40 * MINUTE + 24 * 60 * MINUTE,
+		};
+		expect(
+			evaluateBootedSimulatorIdle({
+				...BASE_INPUT,
+				now: 49 * MINUTE,
+				hold,
+				releasedAt: 45 * MINUTE,
+			})
+		).toMatchObject({ eligible: false, status: 'idle' });
+		expect(evaluateBootedSimulatorIdle({ ...BASE_INPUT, hold })).toMatchObject({
+			eligible: true,
+			released: false,
+			retainedUnconfirmedHold: true,
+			expiredConfirmedClaim: false,
 		});
 	});
 

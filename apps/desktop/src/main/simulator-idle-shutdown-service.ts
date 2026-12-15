@@ -13,6 +13,7 @@ import {
 	idleSimulatorShutdownSettingsSchema,
 	idleSimulatorShutdownStateSchema,
 	MAX_IDLE_SHUTDOWN_EVENTS,
+	RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
 } from '../shared/simulator-idle-shutdown-protocol';
 import {
 	type SimulatorAction,
@@ -199,6 +200,14 @@ export class SimulatorIdleShutdownService {
 	readonly #eventsByJobId = new Map<string, IdleSimulatorShutdownEvent>();
 	readonly #failedShutdownCooldownUntil = new Map<string, number>();
 	readonly #recentEvents: IdleSimulatorShutdownEvent[] = [];
+	/**
+	 * Booted Simulators whose last lane or claim went away, and when, until
+	 * something uses them again, they are held again, or they shut down.
+	 */
+	readonly #releasedAt = new Map<string, number>();
+	/** The Simulators held at the last look, to notice a release. */
+	#heldUdids: ReadonlySet<string> | undefined;
+	#releaseSweepTimer: NodeJS.Timeout | undefined;
 
 	#onlineSessionUdids = new Set<string>();
 	#activeMetroUdids = new Set<string>();
@@ -325,6 +334,8 @@ export class SimulatorIdleShutdownService {
 		this.#stopped = true;
 		if (this.#sweepTimer) clearInterval(this.#sweepTimer);
 		this.#sweepTimer = undefined;
+		if (this.#releaseSweepTimer) clearTimeout(this.#releaseSweepTimer);
+		this.#releaseSweepTimer = undefined;
 		for (const unsubscribe of this.#unsubscribers.splice(0)) {
 			try {
 				unsubscribe();
@@ -375,6 +386,8 @@ export class SimulatorIdleShutdownService {
 		const next = Math.max(this.#lastActivityByDevice.get(key) ?? 0, at);
 		this.#lastActivityByDevice.set(key, next);
 		this.#failedShutdownCooldownUntil.delete(key);
+		// Someone is using it after all: it waits out the idle timeout instead.
+		this.#releasedAt.delete(key);
 		if (this.#bootedDevices.has(key)) {
 			this.#emitIfChanged();
 		}
@@ -497,6 +510,7 @@ export class SimulatorIdleShutdownService {
 				idleMs: evaluation.idleMs,
 				timeoutMinutes,
 				retainedUnconfirmedHold: evaluation.retainedUnconfirmedHold,
+				released: evaluation.released,
 			});
 			mutated = true;
 		}
@@ -513,6 +527,7 @@ export class SimulatorIdleShutdownService {
 			idleMs: number;
 			timeoutMinutes: number;
 			retainedUnconfirmedHold: boolean;
+			released: boolean;
 		}
 	): void {
 		const key = udid.toUpperCase();
@@ -523,7 +538,13 @@ export class SimulatorIdleShutdownService {
 		const holdNote = details.retainedUnconfirmedHold
 			? ' (unconfirmed agent hold retained)'
 			: '';
+		const why = details.released
+			? 'its lane or claim was released'
+			: `${idleMinutes} min of inactivity`;
 		const actionId = `${IDLE_SHUTDOWN_ACTION_PREFIX}${key}-${randomUUID()}`;
+		// Queued or refused, the release has had its turn: a failure falls back
+		// to the idle timeout.
+		this.#releasedAt.delete(key);
 		const receipt = this.#simulator.runAction(
 			{
 				actionId,
@@ -532,11 +553,15 @@ export class SimulatorIdleShutdownService {
 			},
 			{
 				assertLifecycleOwnership: () =>
-					this.#assertStillEligibleForShutdown(udid, actionId),
+					this.#assertStillEligibleForShutdown(
+						udid,
+						actionId,
+						details.released
+					),
 				jobMessages: {
-					queued: `Queued automatic shutdown after ${idleMinutes} min of inactivity…`,
-					running: `Shutting down automatically after ${idleMinutes} min of inactivity…`,
-					complete: `Shut down automatically after ${idleMinutes} min of inactivity${holdNote}.`,
+					queued: `Queued automatic shutdown after ${why}…`,
+					running: `Shutting down automatically after ${why}…`,
+					complete: `Shut down automatically after ${why}${holdNote}.`,
 					cancelled: 'Automatic idle shutdown cancelled.',
 				},
 			}
@@ -552,11 +577,12 @@ export class SimulatorIdleShutdownService {
 			...(receipt.jobId ? { jobId: receipt.jobId } : {}),
 			status: receipt.accepted ? 'queued' : 'failed',
 			message: receipt.accepted
-				? `Shutting down after ${idleMinutes} min of inactivity${holdNote}…`
+				? `Shutting down after ${why}${holdNote}…`
 				: (receipt.error ?? 'Idle shutdown action was rejected.'),
 			...(details.retainedUnconfirmedHold
 				? { retainedUnconfirmedHold: true }
 				: {}),
+			trigger: details.released ? 'released' : 'idle',
 			...(!receipt.accepted ? { completedAt: details.now } : {}),
 		};
 		this.#pushEvent(event);
@@ -566,7 +592,7 @@ export class SimulatorIdleShutdownService {
 			this.#eventsByJobId.set(receipt.jobId, event);
 			this.#onLog?.(
 				'info',
-				`Queued idle shutdown for ${deviceName} (${udid}) after ${idleMinutes} min of inactivity${holdNote}.`
+				`Queued idle shutdown for ${deviceName} (${udid}) after ${why}${holdNote}.`
 			);
 			// Handle synchronous mock providers that may already have settled the job.
 			const currentJob = this.#simulator
@@ -592,7 +618,11 @@ export class SimulatorIdleShutdownService {
 	 * per-device mutation lock and refreshing inventory. Aborts the shutdown if
 	 * activity arrived, a hold/lane/session appeared, or the setting was turned off.
 	 */
-	#assertStillEligibleForShutdown(udid: string, ownActionId: string): void {
+	#assertStillEligibleForShutdown(
+		udid: string,
+		ownActionId: string,
+		released: boolean
+	): void {
 		if (this.#stopped || !this.#settings.enabled) {
 			throw new SimulatorCommandError(
 				'Automatic idle shutdown cancelled because auto-shutdown is disabled.',
@@ -610,6 +640,9 @@ export class SimulatorIdleShutdownService {
 			lastActivityAt,
 			context,
 			ignoreShutdownPending: true,
+			// The release was consumed when the job was queued; it still counts
+			// unless the device was used or held again since.
+			releasedAt: released ? this.#releaseCheckAt(key, now) : undefined,
 		});
 		if (!evaluation.eligible) {
 			throw new SimulatorCommandError(
@@ -676,12 +709,14 @@ export class SimulatorIdleShutdownService {
 			lastActivityAt,
 			context,
 			ignoreShutdownPending = false,
+			releasedAt = this.#releasedAt.get(key),
 		}: {
 			now: number;
 			timeoutMs: number;
 			lastActivityAt: number;
 			context: EvaluationContext;
 			ignoreShutdownPending?: boolean;
+			releasedAt?: number | undefined;
 		}
 	) {
 		return evaluateBootedSimulatorIdle({
@@ -700,7 +735,58 @@ export class SimulatorIdleShutdownService {
 			hasActiveRecipeRun: context.recipeUdids.has(key),
 			shutdownPending:
 				!ignoreShutdownPending && this.#pendingShutdownByUdid.has(key),
+			releasedAt,
 		});
+	}
+
+	/**
+	 * The release a queued release shutdown still stands on at execution: one
+	 * whose delay is over, as long as nothing used the device since it was
+	 * queued (`recordActivity` would have restarted its clock past it).
+	 */
+	#releaseCheckAt(key: string, now: number): number | undefined {
+		const lastActivityAt = this.#lastActivityByDevice.get(key);
+		const releasedAt = now - RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS;
+		return lastActivityAt !== undefined && lastActivityAt > releasedAt
+			? undefined
+			: releasedAt;
+	}
+
+	/**
+	 * Notices a booted Simulator's last hold going away: a lane stopped, a
+	 * claim released or expired. The first look only records what is held.
+	 */
+	#observeHolds(): void {
+		let current: Set<string>;
+		try {
+			current = new Set(
+				[...this.#agents.holds().keys()].map((udid) => udid.toUpperCase())
+			);
+		} catch {
+			return;
+		}
+		const now = this.#now();
+		let released = false;
+		for (const previous of this.#heldUdids ?? []) {
+			if (!current.has(previous) && this.#bootedDevices.has(previous)) {
+				this.#releasedAt.set(previous, now);
+				released = true;
+			}
+		}
+		for (const udid of current) this.#releasedAt.delete(udid);
+		this.#heldUdids = current;
+		if (released) this.#scheduleReleaseSweep();
+	}
+
+	/** Sweeps once the release delay is over, instead of at the next interval. */
+	#scheduleReleaseSweep(): void {
+		if (this.#stopped || !this.#started || !this.#settings.enabled) return;
+		if (this.#releaseSweepTimer) clearTimeout(this.#releaseSweepTimer);
+		this.#releaseSweepTimer = setTimeout(() => {
+			this.#releaseSweepTimer = undefined;
+			void this.sweep().catch(() => undefined);
+		}, RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS + 1_000);
+		this.#releaseSweepTimer.unref?.();
 	}
 
 	#ensureBootedActivity(key: string, now: number): number {
@@ -724,6 +810,7 @@ export class SimulatorIdleShutdownService {
 					Math.max(this.#lastActivityByDevice.get(key) ?? 0, now)
 				);
 				this.#failedShutdownCooldownUntil.delete(key);
+				this.#releasedAt.delete(key);
 			}
 		}
 		for (const previous of [...this.#bootedDevices]) {
@@ -731,6 +818,7 @@ export class SimulatorIdleShutdownService {
 				this.#bootedDevices.delete(previous);
 				this.#lastActivityByDevice.delete(previous);
 				this.#failedShutdownCooldownUntil.delete(previous);
+				this.#releasedAt.delete(previous);
 			}
 		}
 
@@ -760,6 +848,10 @@ export class SimulatorIdleShutdownService {
 					Math.max(this.#lastActivityByDevice.get(key) ?? 0, timestamp)
 				);
 				this.#failedShutdownCooldownUntil.delete(key);
+				const releasedAt = this.#releasedAt.get(key);
+				if (releasedAt !== undefined && timestamp > releasedAt) {
+					this.#releasedAt.delete(key);
+				}
 			}
 		}
 	}
@@ -863,6 +955,7 @@ export class SimulatorIdleShutdownService {
 			}
 		}
 		this.#activeMetroUdids = nextActiveMetro;
+		this.#observeHolds();
 	}
 
 	#observeAgentState(state: AgentState): void {
@@ -883,8 +976,13 @@ export class SimulatorIdleShutdownService {
 					key,
 					Math.max(this.#lastActivityByDevice.get(key) ?? 0, agent.lastSeenAt)
 				);
+				const releasedAt = this.#releasedAt.get(key);
+				if (releasedAt !== undefined && agent.lastSeenAt > releasedAt) {
+					this.#releasedAt.delete(key);
+				}
 			}
 		}
+		this.#observeHolds();
 	}
 
 	#observeSlimmingState(state: SlimmingState): void {

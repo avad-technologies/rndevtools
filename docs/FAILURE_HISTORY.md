@@ -90,3 +90,11 @@ Codex cannot be read, or before the first discovery after a start, no such
 hold ends. Supabase stack holds keep the explicit-release rule. A lane started
 from the desktop, which has no session to end, ends an hour after its Metro
 stops.
+
+Ending a lane never shut its Simulator down, and a new lane only picks a
+Simulator that is shut down, so every released device stayed booted and lost to
+the pool. With auto-shutdown on, a Simulator whose last lane or claim is
+released shuts down 30 seconds later unless something uses or holds it first;
+any other unheld booted Simulator shuts down after the inactivity timeout. A
+Codex or other hold that has not yet gone a day without activity does not keep
+its device booted past that timeout.

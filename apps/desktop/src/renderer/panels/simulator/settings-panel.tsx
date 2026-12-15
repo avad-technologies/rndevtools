@@ -466,9 +466,10 @@ export function IdleSimulatorShutdownSurface() {
 							<strong>Auto-shutdown inactive simulators</strong>
 						</div>
 						<p>
-							Shuts down booted Simulators after inactivity to free memory and
-							swap. Simulator data and installed apps are preserved; devices are
-							never erased.
+							Shuts down booted Simulators after inactivity, and 30 seconds
+							after their last lane or claim is released, to free memory and
+							return them to the pool. Simulator data and installed apps are
+							preserved; devices are never erased.
 						</p>
 						{error ? <p className="sim-field-error">{error}</p> : null}
 					</div>
