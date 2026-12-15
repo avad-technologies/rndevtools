@@ -106,6 +106,13 @@ const RECONCILE_INTERVAL_MS = 5_000;
 const WORKTREE_DIRTY_TTL_MS = 30_000;
 /** How long a settled device request stays listed for the agent that made it. */
 const DEVICE_REQUEST_TTL_MS = 30 * 60_000;
+/**
+ * How long a lane the operator owns (no agent) keeps its Simulator once its
+ * Metro has stopped. Nothing else ends such a lane, and a stopped one serves
+ * nobody while it keeps the device out of the pool.
+ */
+export const OPERATOR_LANE_STOPPED_TTL_MS = 60 * 60_000;
+const OPERATOR_LANE_STOPPED_REASON = 'Operator lane Metro stopped for an hour';
 /** How long the Metro log of a lane that is gone is kept once it stops growing. */
 const LANE_LOG_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const LANE_LOG_PRUNE_INTERVAL_MS = 60 * 60_000;
@@ -613,6 +620,15 @@ export class LaneService {
 	readonly #stoppingLanes = new Map<string, Promise<void>>();
 	/** PIDs spawned here or proven to belong to a surviving lease. */
 	readonly #verifiedMetros = new Map<string, number>();
+	/**
+	 * When reconcile first saw each operator lane's Metro stopped, with the
+	 * PID it saw stopped, by lane id. In memory only: after a desktop restart
+	 * the hour starts again from the first pass.
+	 */
+	readonly #operatorMetroStoppedSince = new Map<
+		string,
+		{ pid: number | undefined; since: number }
+	>();
 	/** Why a lane's Metro could not be adopted or cleaned up, by the PID it concerns. */
 	readonly #metroIdentityErrors = new Map<
 		string,
@@ -3223,6 +3239,32 @@ export class LaneService {
 		);
 	}
 
+	/**
+	 * Whether an operator's lane (no agent) has had its Metro stopped for
+	 * OPERATOR_LANE_STOPPED_TTL_MS. The hour runs from the first pass that
+	 * saw this Metro stopped and starts over whenever the lane gets a Metro
+	 * again, or an agent.
+	 */
+	#operatorLaneExpired(
+		lane: Lane,
+		status: Lane['metro'],
+		now: number
+	): boolean {
+		if (lane.agent || status !== 'stopped') {
+			this.#operatorMetroStoppedSince.delete(lane.id);
+			return false;
+		}
+		const seen = this.#operatorMetroStoppedSince.get(lane.id);
+		if (!seen || seen.pid !== lane.metroPid) {
+			this.#operatorMetroStoppedSince.set(lane.id, {
+				pid: lane.metroPid,
+				since: now,
+			});
+			return false;
+		}
+		return now - seen.since >= OPERATOR_LANE_STOPPED_TTL_MS;
+	}
+
 	async #trackMaintenanceWrite(write: Promise<void>): Promise<void> {
 		this.#maintenanceWrites.add(write);
 		try {
@@ -3239,7 +3281,9 @@ export class LaneService {
 	 * whether that owner is still around is the agent service's call (its
 	 * session is alive or not), not a matter of recent CLI touches. When the
 	 * owner has been gone for the grace period the lane is torn down, Metro
-	 * stopped, and the device returns to the pool.
+	 * stopped, and the device returns to the pool. A lane the operator owns
+	 * has no session to go, so it ends once its Metro has been stopped for
+	 * OPERATOR_LANE_STOPPED_TTL_MS instead.
 	 */
 	async #reconcile(): Promise<void> {
 		if (this.#stopped) return;
@@ -3302,6 +3346,21 @@ export class LaneService {
 					this.#store.upsert({ ...current, metro: liveStatus })
 				);
 				changed = true;
+			}
+			if (
+				current &&
+				current.metroPid === lane.metroPid &&
+				this.#operatorLaneExpired(current, liveStatus, now)
+			) {
+				// Not awaited, like an abandoned lane's stop above.
+				void this.#trackMaintenanceWrite(
+					this.stopLane(current.id, OPERATOR_LANE_STOPPED_REASON)
+				).catch(() => undefined);
+			}
+		}
+		for (const laneId of this.#operatorMetroStoppedSince.keys()) {
+			if (!this.#store.get(laneId)) {
+				this.#operatorMetroStoppedSince.delete(laneId);
 			}
 		}
 		if (this.#stopped) return;

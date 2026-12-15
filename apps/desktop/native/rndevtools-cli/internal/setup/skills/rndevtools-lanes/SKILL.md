@@ -156,7 +156,8 @@ a private local socket.
   Devtools cannot see the end of a session known only by
   `RNDEVTOOLS_AGENT_SESSION_ID`. Such a session keeps its databases until
   explicit release, and its lanes and claims until a day passes with no
-  sign of it: no RN Devtools call, and no Codex thread update.
+  sign of it: no RN Devtools call, and no Codex thread update. A lane
+  started from the desktop ends an hour after its Metro stops.
   Supported session-end hooks release at once. Run `release --all` when the
   task is finished unless the user wants the lanes left running.
 - **Use a single controller for each task.** Codex, Claude Code, T3 Code

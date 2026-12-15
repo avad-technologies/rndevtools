@@ -87,4 +87,6 @@ now end once a day passes with no sign of it: no RN Devtools call, touch,
 claim, own launch, or Codex thread update. That record is kept on disk, so a
 restart neither ends an active session's hold nor restarts the day. While
 Codex cannot be read, or before the first discovery after a start, no such
-hold ends. Supabase stack holds keep the explicit-release rule.
+hold ends. Supabase stack holds keep the explicit-release rule. A lane started
+from the desktop, which has no session to end, ends an hour after its Metro
+stops.
