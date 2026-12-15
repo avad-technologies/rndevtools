@@ -481,6 +481,115 @@ describe('SimulatorIdleShutdownService', () => {
 		});
 	});
 
+	it('shuts a stopped lane Simulator down even while the app the lane left running stays connected', async () => {
+		const h = await createHarness();
+		const lane: LaneView = {
+			id: 'lane-11111111-2222-3333-4444-555555555555',
+			worktreePath: '/Users/dev/code/example',
+			branch: 'feat/test',
+			simulatorUdid: UDID_A,
+			environment: 'development',
+			port: 8100,
+			metro: 'ready',
+			logPath: '/Users/dev/lane.log',
+			startedAt: h.now(),
+		};
+		const session: DeviceSession = {
+			info: {
+				id: 'device-1',
+				name: 'ExampleApp',
+				platform: 'ios',
+				simulatorUdid: UDID_A,
+				capabilities: [],
+			},
+			status: 'online',
+			connectedAt: h.now(),
+			lastSeenAt: h.now(),
+			sequence: 1,
+			latencyMs: 5,
+			tools: createEmptyDeviceTools(),
+		};
+		h.lanes.setState(makeLaneState([lane]));
+		h.setHolds([
+			{
+				simulatorUdid: UDID_A,
+				via: 'lane',
+				laneId: lane.id,
+				holder: { kind: 'claude', sessionId: 'sess-lane' },
+				holderLive: true,
+			},
+		]);
+		h.broker.setState(makeBrokerState([session]));
+
+		h.advance(45 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+
+		// The lane stops; its app keeps running and stays connected.
+		h.lanes.setState(makeLaneState([]));
+		h.setHolds([]);
+		const heartbeat = () =>
+			h.broker.setState(
+				makeBrokerState([{ ...session, lastSeenAt: h.now(), sequence: 2 }])
+			);
+		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS - 1_000);
+		heartbeat();
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+
+		h.advance(1_000);
+		heartbeat();
+		await h.idleService.sweep();
+		await waitForCondition(
+			() => h.idleService.getState().recentEvents[0]?.status === 'complete'
+		);
+		expect(h.host.shutdownCalls).toEqual([UDID_A]);
+		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
+			trigger: 'released',
+		});
+	});
+
+	it('keeps a released Simulator booted when an app connects to it after the release', async () => {
+		const h = await createHarness();
+		h.setHolds([
+			{
+				simulatorUdid: UDID_A,
+				via: 'claim',
+				holder: { kind: 'claude', sessionId: 'first' },
+				holderLive: true,
+			},
+		]);
+		h.advance(5 * MINUTE);
+		h.setHolds([]);
+		h.advance(5_000);
+		h.broker.setState(
+			makeBrokerState([
+				{
+					info: {
+						id: 'device-2',
+						name: 'ExampleApp',
+						platform: 'ios',
+						simulatorUdid: UDID_A,
+						capabilities: [],
+					},
+					status: 'online',
+					connectedAt: h.now(),
+					lastSeenAt: h.now(),
+					sequence: 1,
+					latencyMs: 5,
+					tools: createEmptyDeviceTools(),
+				},
+			])
+		);
+		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'protected',
+			protectionReason: 'connected-session',
+		});
+	});
+
 	it('keeps a released Simulator booted when it is used or held again before the delay ends', async () => {
 		const h = await createHarness({
 			devices: [

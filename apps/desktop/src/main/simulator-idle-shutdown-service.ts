@@ -103,7 +103,8 @@ type EvaluationContext = {
 	>;
 	holds: ReadonlyMap<string, DeviceHold>;
 	discovery: AgentState['discovery'];
-	onlineUdids: Set<string>;
+	/** Each Simulator with an online app session: its latest `connectedAt`. */
+	onlineSessions: Map<string, number>;
 	activeSimulatorJobUdids: Set<string>;
 	slimmingUdids: Set<string>;
 	recipeUdids: Set<string>;
@@ -158,13 +159,17 @@ function activeRecipeUdids(state: RecipeState | undefined): Set<string> {
 	return udids;
 }
 
-function onlineSessionUdids(state: DesktopState): Set<string> {
-	const udids = new Set<string>();
+function onlineSessionsByUdid(state: DesktopState): Map<string, number> {
+	const sessions = new Map<string, number>();
 	for (const session of state.devices) {
 		if (session.status !== 'online' || !session.info.simulatorUdid) continue;
-		udids.add(session.info.simulatorUdid.toUpperCase());
+		const key = session.info.simulatorUdid.toUpperCase();
+		sessions.set(
+			key,
+			Math.max(sessions.get(key) ?? session.connectedAt, session.connectedAt)
+		);
 	}
-	return udids;
+	return sessions;
 }
 
 /**
@@ -498,6 +503,8 @@ export class SimulatorIdleShutdownService {
 
 			if (evaluation.status === 'protected' && evaluation.keepsActive) {
 				this.#lastActivityByDevice.set(key, Math.max(lastActivityAt, now));
+				// In use after all: it waits out the idle timeout instead.
+				this.#releasedAt.delete(key);
 				continue;
 			}
 			if (!evaluation.eligible) continue;
@@ -542,9 +549,6 @@ export class SimulatorIdleShutdownService {
 			? 'its lane or claim was released'
 			: `${idleMinutes} min of inactivity`;
 		const actionId = `${IDLE_SHUTDOWN_ACTION_PREFIX}${key}-${randomUUID()}`;
-		// Queued or refused, the release has had its turn: a failure falls back
-		// to the idle timeout.
-		this.#releasedAt.delete(key);
 		const receipt = this.#simulator.runAction(
 			{
 				actionId,
@@ -553,11 +557,7 @@ export class SimulatorIdleShutdownService {
 			},
 			{
 				assertLifecycleOwnership: () =>
-					this.#assertStillEligibleForShutdown(
-						udid,
-						actionId,
-						details.released
-					),
+					this.#assertStillEligibleForShutdown(udid, actionId),
 				jobMessages: {
 					queued: `Queued automatic shutdown after ${why}…`,
 					running: `Shutting down automatically after ${why}…`,
@@ -618,11 +618,7 @@ export class SimulatorIdleShutdownService {
 	 * per-device mutation lock and refreshing inventory. Aborts the shutdown if
 	 * activity arrived, a hold/lane/session appeared, or the setting was turned off.
 	 */
-	#assertStillEligibleForShutdown(
-		udid: string,
-		ownActionId: string,
-		released: boolean
-	): void {
+	#assertStillEligibleForShutdown(udid: string, ownActionId: string): void {
 		if (this.#stopped || !this.#settings.enabled) {
 			throw new SimulatorCommandError(
 				'Automatic idle shutdown cancelled because auto-shutdown is disabled.',
@@ -640,9 +636,6 @@ export class SimulatorIdleShutdownService {
 			lastActivityAt,
 			context,
 			ignoreShutdownPending: true,
-			// The release was consumed when the job was queued; it still counts
-			// unless the device was used or held again since.
-			releasedAt: released ? this.#releaseCheckAt(key, now) : undefined,
 		});
 		if (!evaluation.eligible) {
 			throw new SimulatorCommandError(
@@ -660,7 +653,7 @@ export class SimulatorIdleShutdownService {
 		const holds = this.#agents.holds();
 		const slimmingUdids = activeSlimmingUdids(this.#slimming?.getState());
 		const recipeUdids = activeRecipeUdids(this.#recipes?.getState());
-		const onlineUdids = onlineSessionUdids(brokerState);
+		const onlineSessions = onlineSessionsByUdid(brokerState);
 
 		const laneByUdid = new Map<
 			string,
@@ -694,7 +687,7 @@ export class SimulatorIdleShutdownService {
 			laneByUdid,
 			holds,
 			discovery: agentState.discovery,
-			onlineUdids,
+			onlineSessions,
 			activeSimulatorJobUdids,
 			slimmingUdids,
 			recipeUdids,
@@ -729,7 +722,13 @@ export class SimulatorIdleShutdownService {
 				: {}),
 			...(context.holds.has(key) ? { hold: context.holds.get(key) } : {}),
 			discovery: context.discovery,
-			hasOnlineSession: context.onlineUdids.has(key),
+			// The app a released lane left running is no sign of use: only a
+			// session that connected after the release keeps the device.
+			hasOnlineSession:
+				releasedAt === undefined
+					? context.onlineSessions.has(key)
+					: (context.onlineSessions.get(key) ?? Number.NEGATIVE_INFINITY) >
+						releasedAt,
 			hasActiveSimulatorJob: context.activeSimulatorJobUdids.has(key),
 			hasActiveSlimmingJob: context.slimmingUdids.has(key),
 			hasActiveRecipeRun: context.recipeUdids.has(key),
@@ -737,19 +736,6 @@ export class SimulatorIdleShutdownService {
 				!ignoreShutdownPending && this.#pendingShutdownByUdid.has(key),
 			releasedAt,
 		});
-	}
-
-	/**
-	 * The release a queued release shutdown still stands on at execution: one
-	 * whose delay is over, as long as nothing used the device since it was
-	 * queued (`recordActivity` would have restarted its clock past it).
-	 */
-	#releaseCheckAt(key: string, now: number): number | undefined {
-		const lastActivityAt = this.#lastActivityByDevice.get(key);
-		const releasedAt = now - RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS;
-		return lastActivityAt !== undefined && lastActivityAt > releasedAt
-			? undefined
-			: releasedAt;
 	}
 
 	/**
@@ -899,6 +885,11 @@ export class SimulatorIdleShutdownService {
 			const key = session.info.simulatorUdid.toUpperCase();
 			if (session.status === 'online') {
 				nextOnline.add(key);
+				// A session that connected after a release is someone using it.
+				const releasedAt = this.#releasedAt.get(key);
+				if (releasedAt !== undefined && session.connectedAt > releasedAt) {
+					this.#releasedAt.delete(key);
+				}
 				if (this.#bootedDevices.has(key)) {
 					this.#lastActivityByDevice.set(
 						key,
