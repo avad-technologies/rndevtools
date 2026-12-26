@@ -2,18 +2,23 @@ import { randomUUID } from 'node:crypto';
 import type { AgentState } from '../shared/agent-protocol';
 import type { DeviceHold } from '../shared/device-hold';
 import type { LaneState } from '../shared/lane-protocol';
-import type { DesktopState } from '../shared/protocol';
+import type { DesktopState, DeviceSession } from '../shared/protocol';
 import type { RecipeState } from '../shared/recipe-protocol';
 import {
 	evaluateBootedSimulatorIdle,
+	IDLE_SHUTDOWN_WARNING_MS,
 	type IdleSimulatorDeviceStatus,
+	type IdleSimulatorEvaluation,
 	type IdleSimulatorShutdownEvent,
 	type IdleSimulatorShutdownSettings,
 	type IdleSimulatorShutdownState,
 	idleSimulatorShutdownSettingsSchema,
 	idleSimulatorShutdownStateSchema,
+	keepAwakeSimulatorsSchema,
 	MAX_IDLE_SHUTDOWN_EVENTS,
 	RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
+	type SimulatorKeepAwakeRequest,
+	simulatorKeepAwakeRequestSchema,
 } from '../shared/simulator-idle-shutdown-protocol';
 import {
 	type SimulatorAction,
@@ -22,6 +27,13 @@ import {
 	type SimulatorState,
 	UDID_PATTERN,
 } from '../shared/simulator-protocol';
+import {
+	activeRecipeUdids,
+	activeSimulatorJobUdids,
+	activeSlimmingUdids,
+	isActiveSimulatorJob,
+	isPassiveCapture,
+} from '../shared/simulator-work';
 import type { SlimmingState } from '../shared/slimming-protocol';
 import { SimulatorCommandError } from './simulator-command-runner';
 import type { SimulatorActionContext } from './simulator-service';
@@ -29,18 +41,9 @@ import type { SimulatorActionContext } from './simulator-service';
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 const DEFAULT_FAILURE_COOLDOWN_MS = 5 * 60_000;
 const IDLE_ACTIVITY_EMIT_DELTA_MS = 30_000;
+/** How long after a deadline its own sweep runs, so the deadline has passed. */
+const DEADLINE_SWEEP_MARGIN_MS = 1_000;
 export const IDLE_SHUTDOWN_ACTION_PREFIX = 'idle-shutdown-';
-
-const ACTIVE_SIMULATOR_JOB_STATUSES = new Set<SimulatorJob['status']>([
-	'queued',
-	'preflight',
-	'running',
-	'verifying',
-	'rolling-back',
-]);
-const ACTIVE_RECIPE_RUN_STATUSES = new Set<
-	RecipeState['runs'][number]['status']
->(['queued', 'needs-approval', 'resolving', 'running', 'cancelling']);
 
 export type IdleShutdownSimulatorPort = {
 	getState: () => SimulatorState;
@@ -60,14 +63,7 @@ export type IdleShutdownBrokerPort = {
 export type IdleShutdownLanePort = {
 	getState: () => LaneState;
 	holdingLanes: () => readonly {
-		id: string;
 		simulatorUdid: string;
-		worktreePath: string;
-		agent?:
-			| { kind: 'claude' | 'codex' | 'other'; sessionId: string }
-			| undefined;
-		metro: 'starting' | 'ready' | 'stopped';
-		startedAt: number;
 		starting?: boolean | undefined;
 	}[];
 	subscribe: (listener: (state: LaneState) => void) => () => void;
@@ -76,7 +72,6 @@ export type IdleShutdownLanePort = {
 export type IdleShutdownAgentPort = {
 	getState: () => AgentState;
 	holds: () => ReadonlyMap<string, DeviceHold>;
-	refresh: () => Promise<AgentState>;
 	subscribe: (listener: (state: AgentState) => void) => () => void;
 };
 
@@ -94,25 +89,12 @@ type IdleShutdownListener = (state: IdleSimulatorShutdownState) => void;
 
 type EvaluationContext = {
 	simulatorState: SimulatorState;
-	laneByUdid: Map<
-		string,
-		{
-			starting?: boolean | undefined;
-			metro: 'starting' | 'ready' | 'stopped';
-		}
-	>;
+	startingLaneUdids: ReadonlySet<string>;
 	holds: ReadonlyMap<string, DeviceHold>;
-	discovery: AgentState['discovery'];
-	/** Each Simulator with an online app session: its latest `connectedAt`. */
-	onlineSessions: Map<string, number>;
-	activeSimulatorJobUdids: Set<string>;
-	slimmingUdids: Set<string>;
-	recipeUdids: Set<string>;
+	activeSimulatorJobUdids: ReadonlySet<string>;
+	slimmingUdids: ReadonlySet<string>;
+	recipeUdids: ReadonlySet<string>;
 };
-
-function isActiveSimulatorJob(job: SimulatorJob): boolean {
-	return ACTIVE_SIMULATOR_JOB_STATUSES.has(job.status);
-}
 
 function eventStatusFromJob(
 	status: SimulatorJob['status']
@@ -130,53 +112,30 @@ function eventStatusFromJob(
 	}
 }
 
-function activeSlimmingUdids(state: SlimmingState | undefined): Set<string> {
-	const udids = new Set<string>();
-	if (!state) return udids;
-	for (const job of state.jobs) {
-		if (job.finishedAt !== undefined) continue;
-		for (const target of job.targets) {
-			udids.add(target.simulatorUdid.toUpperCase());
-		}
-	}
-	return udids;
+/**
+ * Changes when a connected app navigates: the screen it shows, and its newest
+ * route event, for whichever of the two it reports. Its list of events may
+ * start or end with the newest.
+ */
+function navigationMarker({ routes, routeEvents }: DeviceSession['tools']) {
+	return JSON.stringify([
+		routes.find((route) => route.isCurrent)?.path,
+		routeEvents[0]?.id,
+		routeEvents.at(-1)?.id,
+	]);
 }
 
-function activeRecipeUdids(state: RecipeState | undefined): Set<string> {
-	const udids = new Set<string>();
-	if (!state) return udids;
-	for (const run of state.runs) {
-		if (
-			run.finishedAt !== undefined ||
-			!ACTIVE_RECIPE_RUN_STATUSES.has(run.status)
-		) {
-			continue;
-		}
-		for (const udid of run.targetUdids) {
-			udids.add(udid.toUpperCase());
-		}
-	}
-	return udids;
-}
-
-function onlineSessionsByUdid(state: DesktopState): Map<string, number> {
-	const sessions = new Map<string, number>();
-	for (const session of state.devices) {
-		if (session.status !== 'online' || !session.info.simulatorUdid) continue;
-		const key = session.info.simulatorUdid.toUpperCase();
-		sessions.set(
-			key,
-			Math.max(sessions.get(key) ?? session.connectedAt, session.connectedAt)
-		);
-	}
-	return sessions;
+/** What a held Simulator keeps after it shuts down, for the job and its event. */
+function keptHoldNote(via: DeviceHold['via'] | undefined): string {
+	if (via === undefined) return '';
+	return via === 'lane' ? ' Its lane is kept.' : ' Its claim is kept.';
 }
 
 /**
- * Tracks per-UDID activity across Simulator jobs, broker sessions, lanes,
- * agent touches/claims, HID input, and CLI/MCP commands, and periodically
- * shuts down idle booted Simulators through RN Devtools' normal
- * `device.shutdown` job queue.
+ * Tracks when each booted Simulator was last used (Simulator jobs, apps that
+ * connect or navigate, lane starts and launches, agent touches and claims, HID
+ * input, and CLI/MCP commands), announces the shutdown of idle ones, and shuts
+ * them down through RN Devtools' normal `device.shutdown` job queue.
  */
 export class SimulatorIdleShutdownService {
 	readonly #simulator: IdleShutdownSimulatorPort;
@@ -189,6 +148,8 @@ export class SimulatorIdleShutdownService {
 	readonly #saveSettings: (
 		settings: IdleSimulatorShutdownSettings
 	) => Promise<void>;
+	readonly #readKeepAwake: () => readonly string[];
+	readonly #saveKeepAwake: (udids: readonly string[]) => Promise<void>;
 	readonly #onLog:
 		| ((level: 'info' | 'warn', message: string) => void)
 		| undefined;
@@ -210,17 +171,25 @@ export class SimulatorIdleShutdownService {
 	 * something uses them again, they are held again, or they shut down.
 	 */
 	readonly #releasedAt = new Map<string, number>();
-	/** Released Simulators whose last hold was a lane, which started its app. */
-	readonly #releasedFromLane = new Set<string>();
+	/**
+	 * Booted Simulators whose shutdown was announced, and when. One from before
+	 * the last use no longer counts; see `evaluateBootedSimulatorIdle`.
+	 */
+	readonly #warnedAt = new Map<string, number>();
 	/** The Simulators held at the last look, to notice a release. */
 	#heldVia: ReadonlyMap<string, DeviceHold['via']> | undefined;
-	#releaseSweepTimer: NodeJS.Timeout | undefined;
+	/** Fires when the nearest announced or released shutdown is due. */
+	#deadlineTimer: NodeJS.Timeout | undefined;
 
 	#onlineSessionUdids = new Set<string>();
-	#activeMetroUdids = new Set<string>();
+	/** Where each connected app last navigated to, by session. */
+	#navigationMarkers = new Map<string, string>();
 	#activeSlimmingUdids = new Set<string>();
 	#activeRecipeUdids = new Set<string>();
 	#settings: IdleSimulatorShutdownSettings;
+	/** Upper-cased UDIDs the operator keeps awake. */
+	#keepAwake: ReadonlySet<string>;
+	#keepAwakeWrites: Promise<void> = Promise.resolve();
 	#revision = 0;
 	#updatedAt: number;
 	#lastBroadcastKey = '';
@@ -239,6 +208,8 @@ export class SimulatorIdleShutdownService {
 		recipes,
 		readSettings,
 		saveSettings,
+		readKeepAwake,
+		saveKeepAwake,
 		onLog,
 		sweepIntervalMs = DEFAULT_SWEEP_INTERVAL_MS,
 		failureCooldownMs = DEFAULT_FAILURE_COOLDOWN_MS,
@@ -252,6 +223,8 @@ export class SimulatorIdleShutdownService {
 		recipes?: IdleShutdownRecipePort;
 		readSettings: () => IdleSimulatorShutdownSettings;
 		saveSettings: (settings: IdleSimulatorShutdownSettings) => Promise<void>;
+		readKeepAwake: () => readonly string[];
+		saveKeepAwake: (udids: readonly string[]) => Promise<void>;
 		onLog?: (level: 'info' | 'warn', message: string) => void;
 		sweepIntervalMs?: number;
 		failureCooldownMs?: number;
@@ -265,6 +238,8 @@ export class SimulatorIdleShutdownService {
 		this.#recipes = recipes;
 		this.#readSettings = readSettings;
 		this.#saveSettings = saveSettings;
+		this.#readKeepAwake = readKeepAwake;
+		this.#saveKeepAwake = saveKeepAwake;
 		this.#onLog = onLog;
 		this.#sweepIntervalMs =
 			Number.isFinite(sweepIntervalMs) && sweepIntervalMs >= 250
@@ -276,6 +251,7 @@ export class SimulatorIdleShutdownService {
 				: DEFAULT_FAILURE_COOLDOWN_MS;
 		this.#now = now;
 		this.#settings = idleSimulatorShutdownSettingsSchema.parse(readSettings());
+		this.#keepAwake = this.#storedKeepAwake();
 		this.#updatedAt = now();
 	}
 
@@ -286,6 +262,7 @@ export class SimulatorIdleShutdownService {
 		this.#settings = idleSimulatorShutdownSettingsSchema.parse(
 			this.#readSettings()
 		);
+		this.#keepAwake = this.#storedKeepAwake();
 		this.#observeSimulatorState(this.#simulator.getState());
 		this.#observeBrokerState(this.#broker.getState());
 		this.#observeLaneState(this.#lanes.getState());
@@ -341,8 +318,8 @@ export class SimulatorIdleShutdownService {
 		this.#stopped = true;
 		if (this.#sweepTimer) clearInterval(this.#sweepTimer);
 		this.#sweepTimer = undefined;
-		if (this.#releaseSweepTimer) clearTimeout(this.#releaseSweepTimer);
-		this.#releaseSweepTimer = undefined;
+		if (this.#deadlineTimer) clearTimeout(this.#deadlineTimer);
+		this.#deadlineTimer = undefined;
 		for (const unsubscribe of this.#unsubscribers.splice(0)) {
 			try {
 				unsubscribe();
@@ -351,6 +328,7 @@ export class SimulatorIdleShutdownService {
 			}
 		}
 		await this.#sweepPromise?.catch(() => undefined);
+		await this.#keepAwakeWrites.catch(() => undefined);
 	}
 
 	subscribe(listener: IdleShutdownListener): () => void {
@@ -358,16 +336,25 @@ export class SimulatorIdleShutdownService {
 		return () => this.#listeners.delete(listener);
 	}
 
-	getState = (): IdleSimulatorShutdownState => {
-		const byDevice = this.#projectDevices(this.#now());
+	getState = (): IdleSimulatorShutdownState =>
+		this.#stateOf(this.#projectDevices(this.#now()));
+
+	#stateOf(
+		byDevice: Record<string, IdleSimulatorDeviceStatus>
+	): IdleSimulatorShutdownState {
 		return idleSimulatorShutdownStateSchema.parse({
 			revision: this.#revision,
 			updatedAt: this.#updatedAt,
 			settings: this.#settings,
+			keepAwake: [...this.#keepAwake],
 			byDevice,
 			recentEvents: this.#recentEvents.map((event) => ({ ...event })),
 		});
-	};
+	}
+
+	#storedKeepAwake(): ReadonlySet<string> {
+		return new Set(this.#readKeepAwake().map((udid) => udid.toUpperCase()));
+	}
 
 	async setSettings(
 		value: IdleSimulatorShutdownSettings
@@ -377,7 +364,47 @@ export class SimulatorIdleShutdownService {
 		await this.#saveSettings(parsed);
 		this.#settings = parsed;
 		this.#failedShutdownCooldownUntil.clear();
+		// What was announced follows the old settings: under the new, it warns anew.
+		this.#warnedAt.clear();
+		// Turned off, a release shuts nothing down, nor once it is on again.
+		if (!parsed.enabled) this.#releasedAt.clear();
 		this.#syncSweepTimer();
+		this.#scheduleDeadlineSweep();
+		this.#touch();
+		return this.getState();
+	}
+
+	/**
+	 * Keeps one Simulator awake, or stops doing so, which starts a whole idle
+	 * window. Changes queue up, so two at once never undo each other.
+	 */
+	async setKeepAwake(
+		value: SimulatorKeepAwakeRequest
+	): Promise<IdleSimulatorShutdownState> {
+		const { udid, keepAwake } = simulatorKeepAwakeRequestSchema.parse(value);
+		const key = udid.toUpperCase();
+		// The click itself is use, even if the disk write takes longer than
+		// the warning has left. Only a successful save opts out permanently.
+		if (keepAwake) this.recordActivity(key);
+		const write = this.#keepAwakeWrites
+			.catch(() => undefined)
+			.then(async () => {
+				// Simulators that no longer exist leave the list with the next change.
+				const known = new Set(
+					this.#simulator
+						.getState()
+						.devices.map((device) => device.udid.toUpperCase())
+				);
+				const next = [...this.#keepAwake].filter(
+					(entry) => entry !== key && (known.size === 0 || known.has(entry))
+				);
+				if (keepAwake) next.push(key);
+				await this.#saveKeepAwake(keepAwakeSimulatorsSchema.parse(next));
+				this.#keepAwake = new Set(next);
+			});
+		this.#keepAwakeWrites = write;
+		await write;
+		if (!keepAwake) this.recordActivity(key);
 		this.#touch();
 		return this.getState();
 	}
@@ -394,16 +421,16 @@ export class SimulatorIdleShutdownService {
 		this.#lastActivityByDevice.set(key, next);
 		this.#failedShutdownCooldownUntil.delete(key);
 		// Someone is using it after all: it waits out the idle timeout instead.
-		this.#clearRelease(key);
+		this.#releasedAt.delete(key);
 		if (this.#bootedDevices.has(key)) {
 			this.#emitIfChanged();
 		}
 	}
 
 	/**
-	 * Evaluates all booted Simulators and queues normal `device.shutdown` jobs
-	 * for any that have been inactive for >= configured timeout and are not
-	 * protected by active work or live holds.
+	 * Evaluates all booted Simulators: announces the shutdown of those that have
+	 * just been unused for the configured timeout, and queues normal
+	 * `device.shutdown` jobs for those announced or released long enough ago.
 	 */
 	sweep(): Promise<void> {
 		if (this.#stopped || !this.#settings.enabled) return Promise.resolve();
@@ -468,63 +495,49 @@ export class SimulatorIdleShutdownService {
 			return;
 		}
 
-		// Refresh agent discovery before acting on any held device so confirmed
-		// dead holds can expire via AgentService and live sessions are fresh.
-		const initialHolds = this.#agents.holds();
-		const anyBootedHeld = booted.some((device) =>
-			initialHolds.has(device.udid.toUpperCase())
-		);
-		if (
-			anyBootedHeld &&
-			this.#now() - this.#agents.getState().updatedAt >= halfSweep
-		) {
-			try {
-				await this.#agents.refresh();
-			} catch {
-				// AgentService records unavailable discovery on failure; policy fails closed.
-			}
-			if (this.#stopped || !this.#settings.enabled) return;
-		}
-
 		const now = this.#now();
-		const timeoutMinutes = this.#settings.timeoutMinutes;
-		const timeoutMs = timeoutMinutes * 60_000;
 		const context = this.#snapshotEvaluationContext();
-		let mutated = false;
-
+		let changed = false;
 		for (const device of booted) {
 			if (this.#stopped || !this.#settings.enabled) break;
 			const key = device.udid.toUpperCase();
 			const lastActivityAt = this.#ensureBootedActivity(key, now);
-			const evaluation = this.#evaluateDevice(key, {
-				now,
-				timeoutMs,
-				lastActivityAt,
-				context,
-			});
+			const evaluation = this.#evaluateDevice(key, now, context);
 
-			if (evaluation.status === 'protected' && evaluation.keepsActive) {
-				this.#lastActivityByDevice.set(key, Math.max(lastActivityAt, now));
-				// In use after all: it waits out the idle timeout instead.
-				this.#clearRelease(key);
+			if (evaluation.status === 'protected') {
+				if (evaluation.keepsActive) {
+					this.#lastActivityByDevice.set(key, Math.max(lastActivityAt, now));
+					// In use after all: it waits out the idle timeout instead.
+					this.#releasedAt.delete(key);
+				}
 				continue;
 			}
-			if (!evaluation.eligible) continue;
-
-			const cooldownUntil = this.#failedShutdownCooldownUntil.get(key);
-			if (cooldownUntil !== undefined && now < cooldownUntil) continue;
+			if (evaluation.status === 'shutting-down') continue;
+			// One that just failed is neither announced nor tried again yet.
+			if (now < (this.#failedShutdownCooldownUntil.get(key) ?? 0)) continue;
+			if (!evaluation.eligible) {
+				if (evaluation.status === 'idle' && evaluation.warningDue) {
+					this.#warnedAt.set(key, now);
+					this.#onLog?.(
+						'info',
+						`${device.name} (${device.udid}) has had no use for ${this.#settings.timeoutMinutes} min and shuts down in ${IDLE_SHUTDOWN_WARNING_MS / 60_000} min unless something uses it.`
+					);
+					changed = true;
+				}
+				continue;
+			}
 
 			this.#queueIdleShutdown(device.udid, device.name, {
 				now,
 				idleMs: evaluation.idleMs,
-				timeoutMinutes,
-				retainedUnconfirmedHold: evaluation.retainedUnconfirmedHold,
 				released: evaluation.released,
+				heldVia: context.holds.get(key)?.via,
 			});
-			mutated = true;
+			changed = true;
 		}
+		this.#scheduleDeadlineSweep();
 
-		if (mutated) this.#touch();
+		if (changed) this.#touch();
 		else this.#emitIfChanged();
 	}
 
@@ -534,22 +547,20 @@ export class SimulatorIdleShutdownService {
 		details: {
 			now: number;
 			idleMs: number;
-			timeoutMinutes: number;
-			retainedUnconfirmedHold: boolean;
 			released: boolean;
+			heldVia: DeviceHold['via'] | undefined;
 		}
 	): void {
 		const key = udid.toUpperCase();
+		const { timeoutMinutes } = this.#settings;
 		const idleMinutes = Math.max(
-			details.timeoutMinutes,
+			timeoutMinutes,
 			Math.floor(details.idleMs / 60_000)
 		);
-		const holdNote = details.retainedUnconfirmedHold
-			? ' (unconfirmed agent hold retained)'
-			: '';
 		const why = details.released
 			? 'its lane or claim was released'
-			: `${idleMinutes} min of inactivity`;
+			: `${idleMinutes} min without use`;
+		const kept = keptHoldNote(details.heldVia);
 		const actionId = `${IDLE_SHUTDOWN_ACTION_PREFIX}${key}-${randomUUID()}`;
 		const receipt = this.#simulator.runAction(
 			{
@@ -563,7 +574,7 @@ export class SimulatorIdleShutdownService {
 				jobMessages: {
 					queued: `Queued automatic shutdown after ${why}…`,
 					running: `Shutting down automatically after ${why}…`,
-					complete: `Shut down automatically after ${why}${holdNote}.`,
+					complete: `Shut down automatically after ${why}.${kept}`,
 					cancelled: 'Automatic idle shutdown cancelled.',
 				},
 			}
@@ -575,15 +586,13 @@ export class SimulatorIdleShutdownService {
 			deviceName,
 			triggeredAt: details.now,
 			idleMs: details.idleMs,
-			timeoutMinutes: details.timeoutMinutes,
+			timeoutMinutes,
 			...(receipt.jobId ? { jobId: receipt.jobId } : {}),
 			status: receipt.accepted ? 'queued' : 'failed',
 			message: receipt.accepted
-				? `Shutting down after ${why}${holdNote}…`
+				? `Shutting down after ${why}…${kept}`
 				: (receipt.error ?? 'Idle shutdown action was rejected.'),
-			...(details.retainedUnconfirmedHold
-				? { retainedUnconfirmedHold: true }
-				: {}),
+			...(details.heldVia ? { heldVia: details.heldVia } : {}),
 			trigger: details.released ? 'released' : 'idle',
 			...(!receipt.accepted ? { completedAt: details.now } : {}),
 		};
@@ -594,7 +603,7 @@ export class SimulatorIdleShutdownService {
 			this.#eventsByJobId.set(receipt.jobId, event);
 			this.#onLog?.(
 				'info',
-				`Queued idle shutdown for ${deviceName} (${udid}) after ${why}${holdNote}.`
+				`Queued idle shutdown for ${deviceName} (${udid}) after ${why}.${kept}`
 			);
 			// Handle synchronous mock providers that may already have settled the job.
 			const currentJob = this.#simulator
@@ -604,10 +613,7 @@ export class SimulatorIdleShutdownService {
 				this.#syncTrackedJob(currentJob);
 			}
 		} else {
-			this.#failedShutdownCooldownUntil.set(
-				key,
-				details.now + this.#failureCooldownMs
-			);
+			this.#noteFailedShutdown(key, details.now);
 			this.#onLog?.(
 				'warn',
 				`Could not queue idle shutdown for ${deviceName} (${udid}): ${event.message}`
@@ -618,7 +624,7 @@ export class SimulatorIdleShutdownService {
 	/**
 	 * Final guard executed by SimulatorService after acquiring the exclusive
 	 * per-device mutation lock and refreshing inventory. Aborts the shutdown if
-	 * activity arrived, a hold/lane/session appeared, or the setting was turned off.
+	 * something used or took the Simulator, or the setting was turned off.
 	 */
 	#assertStillEligibleForShutdown(udid: string, ownActionId: string): void {
 		if (this.#stopped || !this.#settings.enabled) {
@@ -627,18 +633,12 @@ export class SimulatorIdleShutdownService {
 				{ kind: 'aborted' }
 			);
 		}
-		const key = udid.toUpperCase();
-		const now = this.#now();
-		const timeoutMs = this.#settings.timeoutMinutes * 60_000;
-		const lastActivityAt = this.#ensureBootedActivity(key, now);
-		const context = this.#snapshotEvaluationContext(ownActionId);
-		const evaluation = this.#evaluateDevice(key, {
-			now,
-			timeoutMs,
-			lastActivityAt,
-			context,
-			ignoreShutdownPending: true,
-		});
+		const evaluation = this.#evaluateDevice(
+			udid.toUpperCase(),
+			this.#now(),
+			this.#snapshotEvaluationContext(ownActionId),
+			{ ignoreShutdownPending: true }
+		);
 		if (!evaluation.eligible) {
 			throw new SimulatorCommandError(
 				'Automatic idle shutdown cancelled because the Simulator became active.',
@@ -649,97 +649,68 @@ export class SimulatorIdleShutdownService {
 
 	#snapshotEvaluationContext(ignoreActionId?: string): EvaluationContext {
 		const simulatorState = this.#simulator.getState();
-		const brokerState = this.#broker.getState();
-		const holdingLanes = this.#lanes.holdingLanes();
-		const agentState = this.#agents.getState();
-		const holds = this.#agents.holds();
-		const slimmingUdids = activeSlimmingUdids(this.#slimming?.getState());
-		const recipeUdids = activeRecipeUdids(this.#recipes?.getState());
-		const onlineSessions = onlineSessionsByUdid(brokerState);
-
-		const laneByUdid = new Map<
-			string,
-			{
-				starting?: boolean | undefined;
-				metro: 'starting' | 'ready' | 'stopped';
-			}
-		>();
-		for (const lane of holdingLanes) {
-			const key = lane.simulatorUdid.toUpperCase();
-			const existing = laneByUdid.get(key);
-			if (!existing || lane.starting || lane.metro !== 'stopped') {
-				laneByUdid.set(key, {
-					starting: lane.starting,
-					metro: lane.metro,
-				});
-			}
-		}
-
-		const activeSimulatorJobUdids = new Set<string>();
-		for (const job of simulatorState.jobs) {
-			if (!job.deviceUdid || !isActiveSimulatorJob(job)) continue;
-			if (ignoreActionId !== undefined && job.actionId === ignoreActionId) {
-				continue;
-			}
-			activeSimulatorJobUdids.add(job.deviceUdid.toUpperCase());
-		}
-
 		return {
 			simulatorState,
-			laneByUdid,
-			holds,
-			discovery: agentState.discovery,
-			onlineSessions,
-			activeSimulatorJobUdids,
-			slimmingUdids,
-			recipeUdids,
+			startingLaneUdids: new Set(
+				this.#lanes
+					.holdingLanes()
+					.filter((lane) => lane.starting)
+					.map((lane) => lane.simulatorUdid.toUpperCase())
+			),
+			holds: this.#agents.holds(),
+			activeSimulatorJobUdids: activeSimulatorJobUdids(
+				{ jobs: simulatorState.jobs.filter((job) => !isPassiveCapture(job)) },
+				ignoreActionId
+			),
+			slimmingUdids: activeSlimmingUdids(this.#slimming?.getState()),
+			recipeUdids: activeRecipeUdids(this.#recipes?.getState()),
 		};
 	}
 
 	#evaluateDevice(
 		key: string,
-		{
-			now,
-			timeoutMs,
-			lastActivityAt,
-			context,
-			ignoreShutdownPending = false,
-			releasedAt = this.#releasedAt.get(key),
-		}: {
-			now: number;
-			timeoutMs: number;
-			lastActivityAt: number;
-			context: EvaluationContext;
-			ignoreShutdownPending?: boolean;
-			releasedAt?: number | undefined;
-		}
-	) {
+		now: number,
+		context: EvaluationContext,
+		{ ignoreShutdownPending = false }: { ignoreShutdownPending?: boolean } = {}
+	): IdleSimulatorEvaluation {
 		return evaluateBootedSimulatorIdle({
-			udid: key,
 			now,
-			timeoutMs,
-			lastActivityAt,
-			...(context.laneByUdid.has(key)
-				? { lane: context.laneByUdid.get(key) }
-				: {}),
-			...(context.holds.has(key) ? { hold: context.holds.get(key) } : {}),
-			discovery: context.discovery,
-			// The app a stopped lane left running is no sign of use: only a
-			// session that connected after the lane went keeps the device. A
-			// claim did not start the app, so any session keeps a device whose
-			// claim ended.
-			hasOnlineSession:
-				releasedAt !== undefined && this.#releasedFromLane.has(key)
-					? (context.onlineSessions.get(key) ?? Number.NEGATIVE_INFINITY) >
-						releasedAt
-					: context.onlineSessions.has(key),
+			timeoutMs: this.#settings.timeoutMinutes * 60_000,
+			lastActivityAt: this.#ensureBootedActivity(key, now),
 			hasActiveSimulatorJob: context.activeSimulatorJobUdids.has(key),
 			hasActiveSlimmingJob: context.slimmingUdids.has(key),
 			hasActiveRecipeRun: context.recipeUdids.has(key),
+			laneStarting: context.startingLaneUdids.has(key),
+			keptAwake: this.#keepAwake.has(key),
 			shutdownPending:
 				!ignoreShutdownPending && this.#pendingShutdownByUdid.has(key),
-			releasedAt,
+			warnedAt: this.#warnedAt.get(key),
+			// Held again since: whoever holds it now has not released it.
+			releasedAt: context.holds.has(key)
+				? undefined
+				: this.#releasedAt.get(key),
 		});
+	}
+
+	/**
+	 * Something used a booted Simulator at `at`. It waits out a whole idle
+	 * timeout from then, whatever was announced or released before.
+	 */
+	#noteUse(key: string, at: number): void {
+		if (!this.#bootedDevices.has(key)) return;
+		if (at <= (this.#lastActivityByDevice.get(key) ?? 0)) return;
+		this.#lastActivityByDevice.set(key, at);
+		this.#failedShutdownCooldownUntil.delete(key);
+		const releasedAt = this.#releasedAt.get(key);
+		if (releasedAt !== undefined && at > releasedAt) {
+			this.#releasedAt.delete(key);
+		}
+	}
+
+	/** What was announced did not happen: it waits, then is announced anew. */
+	#noteFailedShutdown(key: string, at: number): void {
+		this.#failedShutdownCooldownUntil.set(key, at + this.#failureCooldownMs);
+		this.#warnedAt.delete(key);
 	}
 
 	/**
@@ -758,33 +729,49 @@ export class SimulatorIdleShutdownService {
 		const now = this.#now();
 		let released = false;
 		for (const [previous, via] of this.#heldVia ?? []) {
-			if (!current.has(previous) && this.#bootedDevices.has(previous)) {
-				this.#releasedAt.set(previous, now);
-				if (via === 'lane') this.#releasedFromLane.add(previous);
-				else this.#releasedFromLane.delete(previous);
-				released = true;
+			if (current.has(previous) || !this.#bootedDevices.has(previous)) continue;
+			// A stopped lane started the app it leaves running, so that app is no
+			// sign of use. A claim did not, so an app connected as it ends may be
+			// someone else's: the Simulator waits out the idle timeout instead.
+			if (via === 'claim' && this.#onlineSessionUdids.has(previous)) {
+				this.#noteUse(previous, now);
+				continue;
 			}
+			if (!this.#settings.enabled) continue;
+			this.#releasedAt.set(previous, now);
+			released = true;
 		}
-		for (const udid of current.keys()) this.#clearRelease(udid);
+		for (const udid of current.keys()) this.#releasedAt.delete(udid);
 		this.#heldVia = current;
-		if (released) this.#scheduleReleaseSweep();
+		if (released) this.#scheduleDeadlineSweep();
 	}
 
-	/** Something used or holds the Simulator: it waits out the idle timeout. */
-	#clearRelease(key: string): void {
-		this.#releasedAt.delete(key);
-		this.#releasedFromLane.delete(key);
-	}
-
-	/** Sweeps once the release delay is over, instead of at the next interval. */
-	#scheduleReleaseSweep(): void {
+	/**
+	 * Sweeps as soon as the nearest announced or released shutdown is due,
+	 * instead of at the next interval after it.
+	 */
+	#scheduleDeadlineSweep(): void {
+		if (this.#deadlineTimer) clearTimeout(this.#deadlineTimer);
+		this.#deadlineTimer = undefined;
 		if (this.#stopped || !this.#started || !this.#settings.enabled) return;
-		if (this.#releaseSweepTimer) clearTimeout(this.#releaseSweepTimer);
-		this.#releaseSweepTimer = setTimeout(() => {
-			this.#releaseSweepTimer = undefined;
-			void this.sweep().catch(() => undefined);
-		}, RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS + 1_000);
-		this.#releaseSweepTimer.unref?.();
+		const now = this.#now();
+		const pending = [
+			...[...this.#releasedAt.values()].map(
+				(at) => at + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS
+			),
+			...[...this.#warnedAt.values()].map(
+				(at) => at + IDLE_SHUTDOWN_WARNING_MS
+			),
+		].filter((at) => at > now);
+		if (pending.length === 0) return;
+		this.#deadlineTimer = setTimeout(
+			() => {
+				this.#deadlineTimer = undefined;
+				void this.sweep().catch(() => undefined);
+			},
+			Math.min(...pending) - now + DEADLINE_SWEEP_MARGIN_MS
+		);
+		this.#deadlineTimer.unref?.();
 	}
 
 	#ensureBootedActivity(key: string, now: number): number {
@@ -808,7 +795,8 @@ export class SimulatorIdleShutdownService {
 					Math.max(this.#lastActivityByDevice.get(key) ?? 0, now)
 				);
 				this.#failedShutdownCooldownUntil.delete(key);
-				this.#clearRelease(key);
+				this.#releasedAt.delete(key);
+				this.#warnedAt.delete(key);
 			}
 		}
 		for (const previous of [...this.#bootedDevices]) {
@@ -816,7 +804,8 @@ export class SimulatorIdleShutdownService {
 				this.#bootedDevices.delete(previous);
 				this.#lastActivityByDevice.delete(previous);
 				this.#failedShutdownCooldownUntil.delete(previous);
-				this.#clearRelease(previous);
+				this.#releasedAt.delete(previous);
+				this.#warnedAt.delete(previous);
 			}
 		}
 
@@ -831,6 +820,7 @@ export class SimulatorIdleShutdownService {
 			}
 			if (
 				!job.deviceUdid ||
+				isPassiveCapture(job) ||
 				job.actionId.startsWith(IDLE_SHUTDOWN_ACTION_PREFIX) ||
 				job.kind === 'device.shutdown'
 			) {
@@ -839,18 +829,7 @@ export class SimulatorIdleShutdownService {
 			const timestamp = job.finishedAt ?? job.startedAt ?? job.createdAt;
 			if (this.#seenJobTimestamps.get(job.id) === timestamp) continue;
 			this.#seenJobTimestamps.set(job.id, timestamp);
-			const key = job.deviceUdid.toUpperCase();
-			if (currentlyBooted.has(key)) {
-				this.#lastActivityByDevice.set(
-					key,
-					Math.max(this.#lastActivityByDevice.get(key) ?? 0, timestamp)
-				);
-				this.#failedShutdownCooldownUntil.delete(key);
-				const releasedAt = this.#releasedAt.get(key);
-				if (releasedAt !== undefined && timestamp > releasedAt) {
-					this.#clearRelease(key);
-				}
-			}
+			this.#noteUse(job.deviceUdid.toUpperCase(), timestamp);
 		}
 	}
 
@@ -868,10 +847,7 @@ export class SimulatorIdleShutdownService {
 			this.#pendingShutdownByUdid.delete(key);
 		}
 		if (event.status === 'failed') {
-			this.#failedShutdownCooldownUntil.set(
-				key,
-				this.#now() + this.#failureCooldownMs
-			);
+			this.#noteFailedShutdown(key, this.#now());
 			this.#onLog?.(
 				'warn',
 				`Idle shutdown failed for ${event.deviceName} (${event.udid}): ${event.message}`
@@ -882,6 +858,8 @@ export class SimulatorIdleShutdownService {
 				`Shut down ${event.deviceName} (${event.udid}): ${event.message}`
 			);
 		} else if (event.status === 'cancelled') {
+			// Whoever cancelled it wants the Simulator: do not try again next sweep.
+			this.#noteUse(key, this.#now());
 			this.#onLog?.(
 				'info',
 				`Idle shutdown cancelled for ${event.deviceName} (${event.udid}): ${event.message}`
@@ -890,150 +868,77 @@ export class SimulatorIdleShutdownService {
 	}
 
 	#observeBrokerState(state: DesktopState): void {
-		const now = this.#now();
-		const nextOnline = new Set<string>();
+		const online = new Set<string>();
+		const markers = new Map<string, string>();
 		for (const session of state.devices) {
-			if (!session.info.simulatorUdid) continue;
+			if (session.status !== 'online' || !session.info.simulatorUdid) continue;
 			const key = session.info.simulatorUdid.toUpperCase();
-			if (session.status === 'online') {
-				nextOnline.add(key);
-				// A session that connected after a release is someone using it.
-				const releasedAt = this.#releasedAt.get(key);
-				if (releasedAt !== undefined && session.connectedAt > releasedAt) {
-					this.#clearRelease(key);
-				}
-				if (this.#bootedDevices.has(key)) {
-					this.#lastActivityByDevice.set(
-						key,
-						Math.max(
-							this.#lastActivityByDevice.get(key) ?? 0,
-							session.lastSeenAt,
-							now
-						)
-					);
-				}
-			} else if (
-				session.status === 'offline' &&
-				this.#onlineSessionUdids.has(key) &&
-				this.#bootedDevices.has(key)
-			) {
-				this.#lastActivityByDevice.set(
-					key,
-					Math.max(
-						this.#lastActivityByDevice.get(key) ?? 0,
-						session.lastSeenAt,
-						now
-					)
-				);
+			online.add(key);
+			// Opening or reloading the app is use. Staying connected is not: an
+			// app nobody looks at stays connected for days.
+			this.#noteUse(key, session.connectedAt);
+			// Neither are its snapshots, which come every second, but navigating
+			// is, and it shows taps made outside RN Devtools too.
+			const marker = navigationMarker(session.tools);
+			markers.set(session.info.id, marker);
+			const previous = this.#navigationMarkers.get(session.info.id);
+			if (previous !== undefined && previous !== marker) {
+				this.#noteUse(key, this.#now());
 			}
 		}
-		this.#onlineSessionUdids = nextOnline;
+		this.#onlineSessionUdids = online;
+		this.#navigationMarkers = markers;
 	}
 
 	#observeLaneState(state: LaneState): void {
-		const now = this.#now();
-		const nextActiveMetro = new Set<string>();
 		for (const lane of state.lanes) {
-			const key = lane.simulatorUdid.toUpperCase();
-			const metroActive = lane.metro === 'starting' || lane.metro === 'ready';
-			if (metroActive) nextActiveMetro.add(key);
-			if (!this.#bootedDevices.has(key)) continue;
-			const laneActivity = Math.max(
-				lane.startedAt,
-				lane.lastLaunchedAt ?? 0,
-				lane.agent?.lastSeenAt ?? 0,
-				metroActive ? now : 0
-			);
-			this.#lastActivityByDevice.set(
-				key,
-				Math.max(this.#lastActivityByDevice.get(key) ?? 0, laneActivity)
+			// Its Metro is no sign of use: it runs for as long as the lane does.
+			this.#noteUse(
+				lane.simulatorUdid.toUpperCase(),
+				Math.max(
+					lane.startedAt,
+					lane.lastLaunchedAt ?? 0,
+					lane.agent?.lastSeenAt ?? 0
+				)
 			);
 		}
-		for (const previous of this.#activeMetroUdids) {
-			if (!nextActiveMetro.has(previous) && this.#bootedDevices.has(previous)) {
-				this.#lastActivityByDevice.set(
-					previous,
-					Math.max(this.#lastActivityByDevice.get(previous) ?? 0, now)
-				);
-			}
-		}
-		this.#activeMetroUdids = nextActiveMetro;
 		this.#observeHolds();
 	}
 
 	#observeAgentState(state: AgentState): void {
 		for (const claim of state.claims) {
-			const key = claim.simulatorUdid.toUpperCase();
-			if (!this.#bootedDevices.has(key)) continue;
-			this.#lastActivityByDevice.set(
-				key,
-				Math.max(this.#lastActivityByDevice.get(key) ?? 0, claim.claimedAt)
-			);
+			this.#noteUse(claim.simulatorUdid.toUpperCase(), claim.claimedAt);
 		}
 		for (const [udid, attached] of Object.entries(state.byDevice)) {
-			const key = udid.toUpperCase();
-			if (!this.#bootedDevices.has(key)) continue;
 			for (const agent of attached) {
 				if (agent.via !== 'touch') continue;
-				this.#lastActivityByDevice.set(
-					key,
-					Math.max(this.#lastActivityByDevice.get(key) ?? 0, agent.lastSeenAt)
-				);
-				const releasedAt = this.#releasedAt.get(key);
-				if (releasedAt !== undefined && agent.lastSeenAt > releasedAt) {
-					this.#clearRelease(key);
-				}
+				this.#noteUse(udid.toUpperCase(), agent.lastSeenAt);
 			}
 		}
 		this.#observeHolds();
 	}
 
 	#observeSlimmingState(state: SlimmingState): void {
-		const now = this.#now();
-		const nextActive = activeSlimmingUdids(state);
-		for (const key of nextActive) {
-			if (this.#bootedDevices.has(key)) {
-				this.#lastActivityByDevice.set(
-					key,
-					Math.max(this.#lastActivityByDevice.get(key) ?? 0, now)
-				);
-			}
-		}
-		for (const previous of this.#activeSlimmingUdids) {
-			if (!nextActive.has(previous) && this.#bootedDevices.has(previous)) {
-				this.#lastActivityByDevice.set(
-					previous,
-					Math.max(this.#lastActivityByDevice.get(previous) ?? 0, now)
-				);
-			}
-		}
-		this.#activeSlimmingUdids = nextActive;
+		const active = activeSlimmingUdids(state);
+		this.#noteWork(this.#activeSlimmingUdids, active);
+		this.#activeSlimmingUdids = active;
 	}
 
 	#observeRecipeState(state: RecipeState): void {
+		const active = activeRecipeUdids(state);
+		this.#noteWork(this.#activeRecipeUdids, active);
+		this.#activeRecipeUdids = active;
+	}
+
+	/** Work counts as use while it runs and at the moment it ends. */
+	#noteWork(previous: ReadonlySet<string>, active: ReadonlySet<string>): void {
 		const now = this.#now();
-		const nextActive = activeRecipeUdids(state);
-		for (const key of nextActive) {
-			if (this.#bootedDevices.has(key)) {
-				this.#lastActivityByDevice.set(
-					key,
-					Math.max(this.#lastActivityByDevice.get(key) ?? 0, now)
-				);
-			}
+		for (const key of new Set([...previous, ...active])) {
+			this.#noteUse(key, now);
 		}
-		for (const previous of this.#activeRecipeUdids) {
-			if (!nextActive.has(previous) && this.#bootedDevices.has(previous)) {
-				this.#lastActivityByDevice.set(
-					previous,
-					Math.max(this.#lastActivityByDevice.get(previous) ?? 0, now)
-				);
-			}
-		}
-		this.#activeRecipeUdids = nextActive;
 	}
 
 	#projectDevices(now: number): Record<string, IdleSimulatorDeviceStatus> {
-		const timeoutMs = this.#settings.timeoutMinutes * 60_000;
 		const context = this.#snapshotEvaluationContext();
 		const byDevice: Record<string, IdleSimulatorDeviceStatus> =
 			Object.create(null);
@@ -1041,12 +946,8 @@ export class SimulatorIdleShutdownService {
 			if (device.state !== 'booted') continue;
 			const key = device.udid.toUpperCase();
 			const lastActivityAt = this.#ensureBootedActivity(key, now);
-			const evaluation = this.#evaluateDevice(key, {
-				now,
-				timeoutMs,
-				lastActivityAt,
-				context,
-			});
+			const evaluation = this.#evaluateDevice(key, now, context);
+			const heldVia = context.holds.get(key)?.via;
 			byDevice[device.udid] = {
 				udid: device.udid,
 				lastActivityAt,
@@ -1054,10 +955,13 @@ export class SimulatorIdleShutdownService {
 				...(evaluation.status === 'protected'
 					? { protectionReason: evaluation.protectionReason }
 					: {}),
-				...(evaluation.status === 'idle'
+				...('idleUntilAt' in evaluation && evaluation.idleUntilAt !== undefined
 					? { idleUntilAt: evaluation.idleUntilAt }
 					: {}),
-				...(evaluation.deadHoldPresent ? { deadHoldPresent: true } : {}),
+				...('shutdownAt' in evaluation && evaluation.shutdownAt !== undefined
+					? { shutdownAt: evaluation.shutdownAt }
+					: {}),
+				...(heldVia ? { heldVia } : {}),
 			};
 		}
 		return byDevice;
@@ -1071,15 +975,13 @@ export class SimulatorIdleShutdownService {
 	}
 
 	/**
-	 * Broadcasts only when settings, events, booted device statuses, or an idle
-	 * device's activity timestamp shifted meaningfully — avoiding IPC chatter on
-	 * high-frequency broker updates.
+	 * What a broadcast has to follow at once. An idle Simulator's activity is
+	 * left out: it only moves the countdown; see `#emitIfChanged`.
 	 */
-	#emitIfChanged(): void {
-		const now = this.#now();
-		const byDevice = this.#projectDevices(now);
-		const structuralKey = JSON.stringify({
+	#structuralKey(byDevice: Record<string, IdleSimulatorDeviceStatus>): string {
+		return JSON.stringify({
 			settings: this.#settings,
+			keepAwake: [...this.#keepAwake],
 			events: this.#recentEvents,
 			devices: Object.values(byDevice)
 				.sort((a, b) => a.udid.localeCompare(b.udid))
@@ -1087,25 +989,31 @@ export class SimulatorIdleShutdownService {
 					udid: entry.udid,
 					status: entry.status,
 					protectionReason: entry.protectionReason,
-					deadHoldPresent: entry.deadHoldPresent,
+					shutdownAt: entry.shutdownAt,
+					heldVia: entry.heldVia,
 				})),
 		});
-		let idleActivityShifted = false;
-		const nextIdleActivity = new Map<string, number>();
-		for (const entry of Object.values(byDevice)) {
-			if (entry.status !== 'idle') continue;
-			nextIdleActivity.set(entry.udid, entry.lastActivityAt);
+	}
+
+	/**
+	 * Broadcasts only when settings, events, booted device statuses, or an idle
+	 * device's activity timestamp shifted meaningfully — avoiding IPC chatter on
+	 * high-frequency broker updates.
+	 */
+	#emitIfChanged(): void {
+		const byDevice = this.#projectDevices(this.#now());
+		const idleActivityShifted = Object.values(byDevice).some((entry) => {
+			if (entry.status !== 'idle') return false;
 			const previous = this.#lastBroadcastIdleActivity.get(entry.udid);
-			if (
+			return (
 				previous === undefined ||
 				Math.abs(entry.lastActivityAt - previous) >= IDLE_ACTIVITY_EMIT_DELTA_MS
-			) {
-				idleActivityShifted = true;
-			}
-		}
-		if (structuralKey !== this.#lastBroadcastKey || idleActivityShifted) {
-			this.#lastBroadcastKey = structuralKey;
-			this.#lastBroadcastIdleActivity = nextIdleActivity;
+			);
+		});
+		if (
+			idleActivityShifted ||
+			this.#structuralKey(byDevice) !== this.#lastBroadcastKey
+		) {
 			this.#touch(byDevice);
 		}
 	}
@@ -1114,33 +1022,14 @@ export class SimulatorIdleShutdownService {
 		this.#revision += 1;
 		this.#updatedAt = this.#now();
 		const projected = byDevice ?? this.#projectDevices(this.#updatedAt);
-		this.#lastBroadcastKey = JSON.stringify({
-			settings: this.#settings,
-			events: this.#recentEvents,
-			devices: Object.values(projected)
-				.sort((a, b) => a.udid.localeCompare(b.udid))
-				.map((entry) => ({
-					udid: entry.udid,
-					status: entry.status,
-					protectionReason: entry.protectionReason,
-					deadHoldPresent: entry.deadHoldPresent,
-				})),
-		});
-		const nextIdleActivity = new Map<string, number>();
-		for (const entry of Object.values(projected)) {
-			if (entry.status === 'idle') {
-				nextIdleActivity.set(entry.udid, entry.lastActivityAt);
-			}
-		}
-		this.#lastBroadcastIdleActivity = nextIdleActivity;
+		this.#lastBroadcastKey = this.#structuralKey(projected);
+		this.#lastBroadcastIdleActivity = new Map(
+			Object.values(projected)
+				.filter((entry) => entry.status === 'idle')
+				.map((entry) => [entry.udid, entry.lastActivityAt])
+		);
 		if (this.#stopped) return;
-		const state = idleSimulatorShutdownStateSchema.parse({
-			revision: this.#revision,
-			updatedAt: this.#updatedAt,
-			settings: this.#settings,
-			byDevice: projected,
-			recentEvents: this.#recentEvents.map((event) => ({ ...event })),
-		});
+		const state = this.#stateOf(projected);
 		for (const listener of this.#listeners) {
 			try {
 				listener(state);

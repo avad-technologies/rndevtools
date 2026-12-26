@@ -28,6 +28,7 @@ import {
 } from 'react';
 import { PanelErrorBoundary } from '@/components/error-boundary';
 import { GetStartedCard, useGetStarted } from '@/components/get-started';
+import { IdleShutdownNotice } from '@/components/idle-shutdown-notice';
 import { SetupFlow } from '@/components/setup-flow';
 import { ActionNotice, StatusPill } from '@/components/status-ui';
 import { UpdateButton } from '@/components/update-button';
@@ -471,6 +472,7 @@ export function App() {
 				) : null}
 				<main className="desktop-main">
 					<div className="desktop-content">
+						<IdleShutdownNotice />
 						{route.workspace === 'simulator' ? (
 							<SimulatorContent
 								activeTool={route.simulatorTool}

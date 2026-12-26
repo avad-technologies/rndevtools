@@ -94,6 +94,8 @@ import {
 	idleSimulatorShutdownSettingsSchema,
 	idleSimulatorShutdownStateSchema,
 	type SimulatorIdleShutdownBridge,
+	type SimulatorKeepAwakeRequest,
+	simulatorKeepAwakeRequestSchema,
 } from '../shared/simulator-idle-shutdown-protocol';
 import {
 	type SimulatorInput,
@@ -126,6 +128,7 @@ import {
 	simulatorOnboardingOperationSchema,
 	simulatorOnboardingReceiptSchema,
 	simulatorStateSchema,
+	udidSchema,
 } from '../shared/simulator-protocol';
 import {
 	SIMULATOR_STREAM_MAX_FRAME_BYTES,
@@ -393,6 +396,18 @@ const bridge: DesktopBridge &
 				IPC_CHANNELS.setIdleSimulatorShutdownSettings,
 				validated
 			)
+		) as IdleSimulatorShutdownState;
+	},
+	setSimulatorKeepAwake: async (request: SimulatorKeepAwakeRequest) => {
+		const validated = simulatorKeepAwakeRequestSchema.parse(request);
+		return idleSimulatorShutdownStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.setSimulatorKeepAwake, validated)
+		) as IdleSimulatorShutdownState;
+	},
+	markSimulatorInUse: async (udid: string) => {
+		const validated = udidSchema.parse(udid);
+		return idleSimulatorShutdownStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.markSimulatorInUse, validated)
 		) as IdleSimulatorShutdownState;
 	},
 	getSimulatorCleanup: async () =>

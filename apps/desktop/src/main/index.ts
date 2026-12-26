@@ -9,6 +9,7 @@ import {
 	dialog,
 	type IpcMainInvokeEvent,
 	ipcMain,
+	Notification,
 	nativeImage,
 	nativeTheme,
 	net,
@@ -54,6 +55,7 @@ import {
 	simulatorJobIdSchema,
 } from '../shared/simulator-protocol';
 import { simulatorStreamSubscriptionsSchema } from '../shared/simulator-stream-protocol';
+import { simulatorDisplayNames } from '../shared/simulator-work';
 import {
 	type SlimmingAcknowledgementReceipt,
 	type SlimmingActionReceipt,
@@ -94,6 +96,7 @@ import { DesktopUpdater } from './desktop-updater';
 import { FailureHandoff, handoffOpens } from './failure-handoff';
 import { createFailureIpcHandlers } from './failure-ipc';
 import { FailureService } from './failure-service';
+import { IdleShutdownNotifier } from './idle-shutdown-notifier';
 import { createLaneIpcHandlers } from './lane-ipc';
 import { createMetroSupervisor } from './lane-metro';
 import { LaneService } from './lane-service';
@@ -204,6 +207,7 @@ let shutdownStarted = false;
 let simulatorService: SimulatorService | undefined;
 let simulatorIdleShutdownService: SimulatorIdleShutdownService | undefined;
 let simulatorCleanupService: SimulatorCleanupService | undefined;
+let idleShutdownNotifier: IdleShutdownNotifier | undefined;
 let slimmingService: SlimmingService | undefined;
 let recipeService: RecipeService | undefined;
 let agentCliService: AgentCliService | undefined;
@@ -1016,6 +1020,8 @@ function registerIpc(
 		assertTrustedRenderer,
 		getState: () => idleShutdown.getState(),
 		setSettings: (next) => idleShutdown.setSettings(next),
+		setKeepAwake: (request) => idleShutdown.setKeepAwake(request),
+		recordActivity: (udid) => idleShutdown.recordActivity(udid),
 	});
 	ipcMain.handle(IPC_CHANNELS.getAppearance, appearanceHandlers.getAppearance);
 	ipcMain.handle(IPC_CHANNELS.setAppearance, appearanceHandlers.setAppearance);
@@ -1047,6 +1053,14 @@ function registerIpc(
 	ipcMain.handle(
 		IPC_CHANNELS.setIdleSimulatorShutdownSettings,
 		idleShutdownHandlers.setSettings
+	);
+	ipcMain.handle(
+		IPC_CHANNELS.setSimulatorKeepAwake,
+		idleShutdownHandlers.setKeepAwake
+	);
+	ipcMain.handle(
+		IPC_CHANNELS.markSimulatorInUse,
+		idleShutdownHandlers.markInUse
 	);
 	ipcMain.handle(IPC_CHANNELS.getBootstrap, (event): DesktopBootstrap => {
 		assertTrustedRenderer(event);
@@ -1659,15 +1673,20 @@ function createWindow(): BrowserWindow {
 	return window;
 }
 
+/** Brings the open window to the front; false when there is none. */
+function focusOpenWindow(): boolean {
+	const window = BrowserWindow.getAllWindows()[0];
+	if (!window) return false;
+	if (window.isMinimized()) window.restore();
+	window.show();
+	window.focus();
+	return true;
+}
+
 if (!app.requestSingleInstanceLock()) {
 	app.quit();
 } else {
-	app.on('second-instance', () => {
-		const window = BrowserWindow.getAllWindows()[0];
-		if (!window) return;
-		if (window.isMinimized()) window.restore();
-		window.focus();
-	});
+	app.on('second-instance', () => focusOpenWindow());
 
 	void app
 		.whenReady()
@@ -1829,6 +1848,10 @@ if (!app.requestSingleInstanceLock()) {
 				// The agent service is constructed next; it knows which sessions are
 				// alive, which is what decides whether a lane's owner is gone.
 				holds: () => agentService?.holds() ?? new Map(),
+				pickOrder: {
+					read: () => settings.simulatorPickOrder,
+					write: (udids) => settings.setSimulatorPickOrder(udids),
+				},
 				// Resolved late for the same reason. A queued lane up asks it when its
 				// turn comes, so it resumes the app's lane only for a session that
 				// lane's holder lets in.
@@ -1920,6 +1943,8 @@ if (!app.requestSingleInstanceLock()) {
 				recipes: recipeService,
 				readSettings: () => settings.idleSimulatorShutdown,
 				saveSettings: (next) => settings.setIdleSimulatorShutdown(next),
+				readKeepAwake: () => settings.keepAwakeSimulators,
+				saveKeepAwake: (udids) => settings.setKeepAwakeSimulators(udids),
 				onLog: (level, message) =>
 					broker.recordDiagnostic(level, 'simulator-idle', message),
 			});
@@ -2016,9 +2041,10 @@ if (!app.requestSingleInstanceLock()) {
 				failureService?.observeSimulator(state);
 				broadcast(IPC_CHANNELS.simulatorStateChanged, state);
 			});
-			simulatorIdleShutdownService.subscribe((state) =>
-				broadcast(IPC_CHANNELS.idleSimulatorShutdownStateChanged, state)
-			);
+			simulatorIdleShutdownService.subscribe((state) => {
+				idleShutdownNotifier?.observe(state);
+				broadcast(IPC_CHANNELS.idleSimulatorShutdownStateChanged, state);
+			});
 			slimmingService.subscribe((state) =>
 				broadcast(IPC_CHANNELS.slimmingStateChanged, state)
 			);
@@ -2082,6 +2108,26 @@ if (!app.requestSingleInstanceLock()) {
 				);
 			};
 			openWindow();
+			idleShutdownNotifier = new IdleShutdownNotifier({
+				isSupported: () => Notification.isSupported(),
+				createNotification: (options) => new Notification(options),
+				deviceName: (udid) =>
+					simulatorDisplayNames(simulatorService?.getState().devices ?? []).get(
+						udid.toUpperCase()
+					),
+				recordActivity: (udid) =>
+					simulatorIdleShutdownService?.recordActivity(udid),
+				keepAwake: async (udid) =>
+					simulatorIdleShutdownService?.setKeepAwake({
+						udid,
+						keepAwake: true,
+					}),
+				showWindow: () => {
+					if (!focusOpenWindow() && !shutdownStarted) openWindow();
+				},
+				onLog: (level, message) =>
+					broker.recordDiagnostic(level, 'simulator-idle', message),
+			});
 			if (
 				app.isPackaged &&
 				process.platform === 'darwin' &&
@@ -2122,6 +2168,7 @@ app.on('before-quit', (event) => {
 	// slimming, and broker services, which stop once it has finished.
 	void stopForQuit(recipeService?.stop(), () => {
 		const idleShutdownStop = simulatorIdleShutdownService?.stop();
+		idleShutdownNotifier?.stop();
 		simulatorCleanupService?.stop();
 		const simulatorShutdown = simulatorService?.stop();
 		const certificateShutdown = simulatorShutdown

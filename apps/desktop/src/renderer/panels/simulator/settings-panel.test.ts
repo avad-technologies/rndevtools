@@ -7,7 +7,10 @@ import {
 	capabilityOnboardingAction,
 	capabilityReadiness,
 	IdleSimulatorShutdownSurface,
+	KeptAwakeRow,
 	localSupabaseReadiness,
+	movePick,
+	PickOrderSurface,
 	persistentCaptureProviderStatus,
 } from './settings-panel';
 
@@ -155,7 +158,7 @@ describe('global Local Supabase row', () => {
 describe('Idle simulator shutdown Settings surface', () => {
 	it('renders the auto-shutdown controls with the 30-minute default and presets', () => {
 		const html = renderToStaticMarkup(
-			createElement(IdleSimulatorShutdownSurface)
+			createElement(IdleSimulatorShutdownSurface, { devices: [] })
 		);
 		expect(html).toContain('Idle simulator shutdown');
 		expect(html).toContain('On · 30 min');
@@ -166,5 +169,109 @@ describe('Idle simulator shutdown Settings surface', () => {
 		expect(html).toContain('60m');
 		expect(html).toContain('120m');
 		expect(html).toContain('Custom inactivity timeout in minutes');
+		expect(html).not.toContain('Kept awake');
+	});
+
+	it('puts the auto-shutdown track inside the label that holds its input', () => {
+		const html = renderToStaticMarkup(
+			createElement(IdleSimulatorShutdownSurface, { devices: [] })
+		);
+		const [label] = html.match(/<label.*?<\/label>/s) ?? [];
+		expect(label).toContain('role="switch"');
+		expect(label).toContain('aria-label="Auto-shutdown inactive simulators"');
+		expect(label).toContain('switch__control');
+	});
+
+	it('names the Simulators that are kept awake, each with a way to stop it', () => {
+		const html = renderToStaticMarkup(
+			createElement(KeptAwakeRow, {
+				isDisabled: false,
+				simulators: [
+					{ udid: 'udid-1', name: 'Test Phone' },
+					{ udid: 'udid-2', name: 'Test Pad' },
+				],
+				onStop: () => undefined,
+			})
+		);
+		expect(html).toContain('Kept awake');
+		expect(html).toContain('aria-label="Stop keeping Test Phone awake"');
+		expect(html).toContain('aria-label="Stop keeping Test Pad awake"');
+	});
+});
+
+describe('the Simulator order for new lanes', () => {
+	const runtimeIdentifier = 'com.apple.CoreSimulator.SimRuntime.iOS-26-0';
+	const device = (udid: string, name: string, isAvailable = true) => ({
+		udid,
+		name,
+		state: 'shutdown' as const,
+		runtimeIdentifier,
+		isAvailable,
+	});
+	const A = 'AAAAAAAA-2222-3333-4444-555555555555';
+	const B = 'BBBBBBBB-2222-3333-4444-555555555555';
+	const C = 'CCCCCCCC-2222-3333-4444-555555555555';
+	const render = (
+		order: string[] | undefined,
+		devices = [
+			device(A, 'Example Phone A'),
+			device(B, 'Example Phone B'),
+			device(C, 'Example Phone C', false),
+		]
+	) =>
+		renderToStaticMarkup(
+			createElement(PickOrderSurface, {
+				devices,
+				isDisabled: false,
+				order,
+				runtimes: [
+					{
+						identifier: runtimeIdentifier,
+						name: 'iOS 26.0',
+						isAvailable: true,
+					},
+				],
+				onSave: async () => undefined,
+			})
+		);
+	const names = (markup: string) =>
+		[...markup.matchAll(/<strong[^>]*>([^<]*)<\/strong>/g)].map(
+			([, name]) => name
+		);
+
+	it('moves one Simulator a place, and stops at either end', () => {
+		expect(movePick([A, B, C], C, -1)).toEqual([A, C, B]);
+		expect(movePick([A, B, C], A, 1)).toEqual([B, A, C]);
+		expect(movePick([A, B, C], A, -1)).toEqual([A, B, C]);
+		expect(movePick([A, B, C], C, 1)).toEqual([A, B, C]);
+		expect(movePick([A, B], C, 1)).toEqual([A, B]);
+	});
+
+	it('lists what a lane can take, and offers the default order only over a saved one', () => {
+		const byDefault = render(undefined);
+		expect(names(byDefault)).toEqual(['Example Phone A', 'Example Phone B']);
+		expect(byDefault).not.toContain('Use default order');
+		expect(byDefault).toMatch(
+			/<button[^>]*(aria-label="Move Example Phone A up"[^>]*disabled=""|disabled=""[^>]*aria-label="Move Example Phone A up")/
+		);
+		const saved = render([B]);
+		expect(names(saved)).toEqual(['Example Phone B', 'Example Phone A']);
+		expect(saved).toContain('Use default order');
+	});
+
+	it('distinguishes duplicate names in both the list and move buttons', () => {
+		const html = render(undefined, [
+			device(A, 'Example Phone'),
+			device(B, 'Example Phone'),
+		]);
+		expect(names(html)).toEqual([
+			'Example Phone · AAAAAAAA',
+			'Example Phone · BBBBBBBB',
+		]);
+		expect(html).toContain('aria-label="Move Example Phone · BBBBBBBB up"');
+	});
+
+	it('stays away with nothing to order', () => {
+		expect(render(undefined, [device(A, 'Example Phone A')])).toBe('');
 	});
 });

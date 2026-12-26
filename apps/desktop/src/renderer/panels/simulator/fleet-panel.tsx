@@ -7,6 +7,7 @@ import {
 	Cpu,
 	DatabaseZap,
 	HardDrive,
+	Layers3,
 	LayoutGrid,
 	List,
 	MemoryStick,
@@ -54,6 +55,8 @@ import {
 } from '@/components/ui';
 import {
 	idleShutdownDeviceSummary,
+	isSimulatorKeptAwake,
+	setSimulatorKeepAwake,
 	useIdleSimulatorShutdown,
 } from '@/lib/idle-simulator-shutdown';
 import { useOnboarding } from '@/lib/onboarding';
@@ -74,8 +77,11 @@ import {
 	type FleetStateFilter,
 	fleetFilterCounts,
 	fleetRowMatches,
+	laneLaunchPendingMessage,
 	primaryAgent,
 	shortPath,
+	shownSlimSummary,
+	stopLaneDescription,
 } from '@/simulator/fleet-model';
 import { supabaseChipsVisible } from '@/simulator/supabase-cross-panel';
 import { targetConfig } from '@/simulator/target-config';
@@ -688,7 +694,10 @@ export function FleetPanel() {
 									void lanes.runOperation(
 										{ kind: 'lane.launch', laneId: lane.id },
 										{
-											pendingMessage: `Waiting for Metro on :${lane.port}…`,
+											pendingMessage: laneLaunchPendingMessage(
+												lane,
+												selectedDevice
+											),
 											successMessage: `${lane.branch} launched.`,
 										}
 									)
@@ -724,11 +733,21 @@ export function FleetPanel() {
 									agents.state.holds[selectedDevice.udid.toUpperCase()]?.via
 								}
 								idleShutdownSummary={idleShutdownDeviceSummary(
-									idleShutdown.state.settings,
-									idleShutdown.state.byDevice[selectedDevice.udid],
-									selectedDevice.state === 'booted',
+									idleShutdown.state,
+									selectedDevice.udid,
 									Math.max(idleShutdown.state.updatedAt, state.updatedAt)
 								)}
+								keepAwake={
+									idleShutdown.available && idleShutdown.state.settings.enabled
+										? {
+												isOn: isSimulatorKeptAwake(
+													idleShutdown.state,
+													selectedDevice.udid
+												),
+												error: idleShutdown.error,
+											}
+										: undefined
+								}
 								metrics={state.metrics.byDevice[selectedDevice.udid]}
 								onRunAction={(action, successMessage) =>
 									void runAction(action, { successMessage })
@@ -944,7 +963,7 @@ function FleetRowText({
 /** Branch, Metro and backend in one muted line; a dot carries Metro's state. */
 function FleetRowFacts({ row }: { row: FleetRow }) {
 	const { lane, backend } = row;
-	const slim = row.live && row.slim.level !== 'unknown' ? row.slim : undefined;
+	const slim = shownSlimSummary(row.slim, row.live);
 	if (!lane && !backend && !slim) return null;
 	return (
 		<span className="fleet-row-facts">
@@ -964,7 +983,11 @@ function FleetRowFacts({ row }: { row: FleetRow }) {
 					{backend.chip.label}
 				</span>
 			) : null}
-			{slim ? <span title={slim.detail}>{slim.label}</span> : null}
+			{slim ? (
+				<span className={`fleet-row-slim is-${slim.level}`} title={slim.detail}>
+					{slim.label}
+				</span>
+			) : null}
 		</span>
 	);
 }
@@ -1154,6 +1177,7 @@ function TargetDetail({
 	disk,
 	heldVia,
 	idleShutdownSummary,
+	keepAwake,
 	metrics,
 	connectedSessions,
 	isBridgeAvailable,
@@ -1176,6 +1200,8 @@ function TargetDetail({
 	disk: SimulatorDiskInventory | undefined;
 	heldVia: HeldVia;
 	idleShutdownSummary: string;
+	/** Absent while nothing shuts idle Simulators down. */
+	keepAwake: { isOn: boolean; error: string | null } | undefined;
 	metrics: SimulatorDeviceMetrics | undefined;
 	connectedSessions: DeviceSession[];
 	isBridgeAvailable: boolean;
@@ -1206,10 +1232,7 @@ function TargetDetail({
 		? apps.find((app) => app.bundleIdentifier === activeApp.bundleIdentifier)
 				?.displayName
 		: undefined;
-	const shownSlim =
-		slim && target.state === 'booted' && slim.level !== 'unknown'
-			? slim
-			: undefined;
+	const shownSlim = shownSlimSummary(slim, target.state === 'booted');
 	const health = lane ? laneHealth(lane) : undefined;
 	const [liveOpen, setLiveOpen] = useState(readStoredLiveScreenOpen);
 	const toggleLive = (open: boolean) => {
@@ -1283,6 +1306,32 @@ function TargetDetail({
 				>
 					<Power className="h-3.5 w-3.5" /> Shut down
 				</Button>
+				{slim?.level === 'lost' ? (
+					<Button
+						size="sm"
+						variant="ghost"
+						onPress={() => {
+							window.location.hash = 'simulator/slimming';
+						}}
+					>
+						<Layers3 className="h-3.5 w-3.5" /> Slim again
+					</Button>
+				) : null}
+				{keepAwake ? (
+					<SimulatorSwitch
+						controlFirst
+						className="sim-keep-awake"
+						isSelected={keepAwake.isOn}
+						onChange={(isOn) => void setSimulatorKeepAwake(target.udid, isOn)}
+					>
+						Keep awake
+					</SimulatorSwitch>
+				) : null}
+				{keepAwake?.error ? (
+					<p className="sim-field-error" role="alert">
+						{keepAwake.error}
+					</p>
+				) : null}
 			</div>
 			<section className="sim-detail-section">
 				<div className="sim-section-heading">
@@ -1381,7 +1430,11 @@ function TargetDetail({
 							) : null}
 							<ConfirmAction
 								confirmLabel="Stop lane"
-								description={`Metro on port ${lane.port} stops and ${target.name} is released for another worktree.`}
+								description={stopLaneDescription(
+									lane,
+									target,
+									keepAwake !== undefined && !keepAwake.isOn
+								)}
 								isDisabled={laneBusy}
 								title={`Stop lane ${lane.branch}?`}
 								triggerIcon={<Square className="h-3.5 w-3.5" />}

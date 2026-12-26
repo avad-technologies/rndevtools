@@ -18,8 +18,12 @@ import {
 	fleetFilterCounts,
 	fleetRowMatches,
 	fleetSlimSummary,
+	laneDeviceState,
+	laneLaunchPendingMessage,
 	primaryAgent,
 	shortPath,
+	shownSlimSummary,
+	stopLaneDescription,
 } from './fleet-model';
 
 const RUNTIME = 'com.apple.CoreSimulator.SimRuntime.iOS-26-5';
@@ -187,6 +191,30 @@ describe('fleetSlimSummary', () => {
 		);
 		expect(fleetSlimSummary(undefined, true).label).toBe('Not inspected');
 		expect(fleetSlimSummary(undefined, false).label).toBe('Stock');
+	});
+
+	it('says that slimming was lost even while the device is off', () => {
+		const shown = (
+			condition: SlimmingSimulatorStatus['condition'],
+			live: boolean,
+			lostProfileId?: string
+		) =>
+			shownSlimSummary(
+				fleetSlimSummary(
+					{
+						...slimStatus(condition, 0),
+						...(lostProfileId ? { lostProfileId } : {}),
+					},
+					live
+				),
+				live
+			)?.label;
+		expect(shown('unknown', false, 'development')).toBe('Slimming lost');
+		expect(shown('managed-clean', true, 'development')).toBe('Slimming lost');
+		expect(shown('managed-clean', true)).toBe('Stock');
+		expect(shown('managed-clean', false)).toBeUndefined();
+		expect(shown('unknown', true)).toBeUndefined();
+		expect(shownSlimSummary(undefined, true)).toBeUndefined();
 	});
 });
 
@@ -449,5 +477,37 @@ describe('lane backends on rows', () => {
 		});
 		expect(rows[0]?.backend).toBeUndefined();
 		expect(fleetFilterCounts(rows)['with-backend']).toBe(0);
+	});
+});
+
+describe('lanes whose Simulator is shut down', () => {
+	const booted = device(A, 'Test Phone', 'booted');
+	const asleep = device(A, 'Test Phone', 'shutdown');
+
+	it('calls the Simulator asleep and says a launch starts it', () => {
+		expect(laneDeviceState(asleep)).toBe('asleep');
+		expect(laneDeviceState(booted)).toBe('booted');
+		expect(laneLaunchPendingMessage({ port: 8100 }, asleep)).toBe(
+			'Starting Test Phone, then opening the app…'
+		);
+		expect(laneLaunchPendingMessage({ port: 8100 }, booted)).toBe(
+			'Waiting for Metro on :8100…'
+		);
+	});
+
+	it('says what becomes of the Simulator when its lane stops', () => {
+		const lanePort = { port: 8100 };
+		expect(stopLaneDescription(lanePort, booted, true)).toBe(
+			'Metro on port 8100 stops and Test Phone is released for another worktree. It shuts down soon after, unless something uses it.'
+		);
+		expect(stopLaneDescription(lanePort, booted, false)).toContain(
+			'The Simulator keeps running.'
+		);
+		expect(stopLaneDescription(lanePort, asleep, true)).toBe(
+			'Metro on port 8100 stops and Test Phone is released for another worktree.'
+		);
+		expect(stopLaneDescription(lanePort, undefined, true)).toContain(
+			'the Simulator is released'
+		);
 	});
 });

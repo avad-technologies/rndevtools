@@ -4,6 +4,7 @@ import {
 } from '@/simulator/supabase-cross-panel';
 import type { DeviceAgent } from '../../shared/agent-protocol';
 import type {
+	Lane,
 	LaneAgent,
 	LaneHealth,
 	LaneView,
@@ -44,7 +45,7 @@ export type FleetRow = {
 };
 
 export type FleetSlimSummary = {
-	level: 'slim' | 'partial' | 'stock' | 'unknown';
+	level: 'slim' | 'partial' | 'stock' | 'unknown' | 'lost';
 	label: string;
 	detail: string;
 };
@@ -67,6 +68,14 @@ export function fleetSlimSummary(
 	status: SlimmingSimulatorStatus | undefined,
 	live: boolean
 ): FleetSlimSummary {
+	if (status?.lostProfileId) {
+		return {
+			level: 'lost',
+			label: 'Slimming lost',
+			detail:
+				'macOS turned the services back on that the profile had turned off.',
+		};
+	}
 	if (!status || status.condition === 'unknown') {
 		return {
 			level: 'unknown',
@@ -100,6 +109,16 @@ export function fleetSlimSummary(
 				detail: 'Stock service set; slim it to save memory.',
 			};
 	}
+}
+
+/** What the Fleet says about slimming. While a device is off, only that it was lost. */
+export function shownSlimSummary(
+	slim: FleetSlimSummary | undefined,
+	live: boolean
+): FleetSlimSummary | undefined {
+	return slim?.level === 'lost' || (live && slim?.level !== 'unknown')
+		? slim
+		: undefined;
 }
 
 /** The agent to show first on a row: the lane's own, else the strongest attachment. */
@@ -286,6 +305,36 @@ export function connectedSessionsForSimulator(
 			const rankDifference = statusRank[left.status] - statusRank[right.status];
 			return rankDifference || right.lastSeenAt - left.lastSeenAt;
 		});
+}
+
+/** A lane outlasts its Simulator's shutdown, so its device never reads as gone. */
+export function laneDeviceState(
+	device: Pick<SimulatorDevice, 'state'>
+): string {
+	return device.state === 'shutdown' ? 'asleep' : device.state;
+}
+
+/** The launch's pending notice, since a sleeping Simulator boots first. */
+export function laneLaunchPendingMessage(
+	lane: Pick<Lane, 'port'>,
+	device: Pick<SimulatorDevice, 'name' | 'state'> | undefined
+): string {
+	return device?.state === 'shutdown'
+		? `Starting ${device.name}, then opening the app…`
+		: `Waiting for Metro on :${lane.port}…`;
+}
+
+/** What stopping a lane does, including to the Simulator it leaves behind. */
+export function stopLaneDescription(
+	lane: Pick<Lane, 'port'>,
+	device: Pick<SimulatorDevice, 'name' | 'state'> | undefined,
+	idleShutdownEnabled: boolean
+): string {
+	const released = `Metro on port ${lane.port} stops and ${device?.name ?? 'the Simulator'} is released for another worktree.`;
+	if (device?.state !== 'booted') return released;
+	return idleShutdownEnabled
+		? `${released} It shuts down soon after, unless something uses it.`
+		: `${released} The Simulator keeps running.`;
 }
 
 /** Abbreviates `/Users/me/code/app-feature` to `~/code/app-feature`. */

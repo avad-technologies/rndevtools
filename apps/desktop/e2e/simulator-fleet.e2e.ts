@@ -81,6 +81,22 @@ test('the cleanup view lists every Simulator and deletes nothing by itself', asy
 	).toBeVisible();
 });
 
+test('Keep awake answers a click on its track', async () => {
+	const { window } = harness;
+	await harness.openPanel('simulator/fleet');
+	const toggle = window.getByRole('switch', { name: 'Keep awake' });
+	if ((await toggle.count()) === 0) {
+		test.skip(true, 'No simulator targets discovered on this host.');
+		return;
+	}
+	await expect(toggle).not.toBeChecked();
+	const track = window.locator('.sim-keep-awake .switch__control');
+	await track.click();
+	await expect(toggle).toBeChecked();
+	await track.click();
+	await expect(toggle).not.toBeChecked();
+});
+
 test('the fleet keeps readable tile bodies and carries the selected device to lane setup', async () => {
 	const { window } = harness;
 	await harness.openPanel('simulator/fleet');

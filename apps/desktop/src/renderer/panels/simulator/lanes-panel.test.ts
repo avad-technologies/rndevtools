@@ -71,6 +71,19 @@ describe('defaultLaneWorktree', () => {
 });
 
 describe('laneDeviceOptions', () => {
+	it('uses the saved pick order within the idle choices, ahead of running devices', () => {
+		const options = laneDeviceOptions(
+			[
+				device(A, 'Alpha', 'shutdown'),
+				device(B, 'Bravo', 'booted'),
+				device(C, 'Charlie', 'shutdown'),
+			],
+			[],
+			[B, C.toLowerCase()]
+		);
+		expect(options.map(({ device }) => device.udid)).toEqual([C, A, B]);
+	});
+
 	it('offers an idle device before a running viewer or another lane’s device', () => {
 		const options = laneDeviceOptions(
 			[
