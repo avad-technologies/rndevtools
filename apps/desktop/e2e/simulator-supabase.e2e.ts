@@ -240,6 +240,21 @@ test('the gear opens Supabase settings and returns to the view', async () => {
 	const apply = window.getByRole('button', { name: 'Apply', exact: true });
 	await expect(limit).toHaveAccessibleDescription(/safe ceiling/);
 	await expect(apply).toBeDisabled();
+	const analytics = window.getByRole('switch', {
+		name: 'Analytics',
+		exact: true,
+	});
+	await expect(analytics).toHaveAccessibleDescription(/Analytics wakes/);
+	const initial = await analytics.isChecked();
+	await window
+		.locator('.switch', { has: analytics })
+		.locator('.switch__control')
+		.click();
+	await expect(analytics).toBeChecked({ checked: !initial });
+	await expect(apply).toBeEnabled();
+	await analytics.press('Space');
+	await expect(analytics).toBeChecked({ checked: initial });
+	await expect(apply).toBeDisabled();
 	await limit.fill('0');
 	await expect(limit).toHaveAttribute('aria-invalid', 'true');
 	await expect(apply).toBeDisabled();
@@ -330,7 +345,10 @@ test('turning off shows the off state, and turning on lists the stacks again', a
 	const toggle = window.getByRole('switch', { name: 'Local Supabase' });
 	await expect(toggle).toBeChecked();
 	// Demo state confirms without the native dialog.
-	await toggle.click({ force: true });
+	await window
+		.locator('.switch', { has: toggle })
+		.locator('.switch__control')
+		.click();
 	await expect(toggle).not.toBeChecked();
 	await gear.click();
 	await expect(

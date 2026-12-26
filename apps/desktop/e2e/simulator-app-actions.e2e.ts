@@ -196,6 +196,11 @@ test('app selection, refresh and validation use only the current target', async 
 	await expect(panel.getByRole('alert')).toContainText('language tags');
 	await panel.getByLabel('App language overrides').fill('fr-CA,en');
 	await expect(launch).toBeEnabled();
+	const slow = panel.getByRole('switch', { name: 'Slow app animations' });
+	await panel.locator('.switch__control').click();
+	await expect(slow).toBeChecked();
+	await slow.press('Space');
+	await expect(slow).not.toBeChecked();
 	await panel.getByText('Slow app animations').click();
 	await expect(panel.getByRole('switch')).toBeChecked();
 	await window

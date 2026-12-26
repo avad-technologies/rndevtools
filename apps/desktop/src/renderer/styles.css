@@ -2622,10 +2622,10 @@ button:disabled {
 	color: var(--text-secondary);
 }
 
-.sim-workbench .switch {
-	flex-direction: row;
-	justify-content: space-between;
+.switch__content:has(.sim-switch-copy) {
 	width: 100%;
+	min-width: 0;
+	gap: 10px;
 }
 
 .sim-workbench textarea {
@@ -4977,11 +4977,9 @@ button:disabled {
 .sim-activity-row > div > span { display: block; color: var(--text-2); font-size: 12px; }
 .sim-slimming-switch-label { text-transform: none; letter-spacing: normal; }
 .sim-section-heading > div:has(> .info-button) { display: flex; align-items: center; gap: 6px; }
-.sim-slimming-header-actions .switch { flex-direction: row; align-items: center; }
 .recipe-workspace:not(:has(.recipe-run-inspector)) { grid-template-columns: 190px minmax(0, 1fr); }
 .sim-settings-layout { grid-template-columns: minmax(0, 1fr); max-width: 960px; }
 .sim-settings-layout > .sim-surface > .panel-disclosure > summary { padding-left: 16px; }
-.sim-composition-editor > .switch { flex-direction: row; align-items: center; gap: 8px; }
 .sim-eyebrow { text-transform: none; letter-spacing: normal; }
 .sim-toolbar-field { text-transform: none; letter-spacing: normal; }
 .sim-profile-categories .info-button { display: inline-flex; vertical-align: middle; margin-left: 6px; }
@@ -8519,20 +8517,13 @@ button.supabase-prune-row:hover {
 	border-radius: 6px;
 }
 
-.supabase-switch-row .switch {
-	width: 100%;
-	flex-direction: row;
-	align-items: center;
-	justify-content: space-between;
-	gap: 16px;
-}
-
 .supabase-switch-warning {
+	display: block;
+	margin-top: 3px;
 	color: var(--warning-text);
 }
 
-.supabase-feature-switch,
-.supabase-feature-switch .switch {
+.supabase-feature-switch {
 	display: flex;
 	flex-direction: row;
 	align-items: center;

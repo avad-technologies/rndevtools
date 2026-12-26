@@ -1,6 +1,5 @@
 import { Button } from '@heroui/react/button';
 import { Input } from '@heroui/react/input';
-import { Switch } from '@heroui/react/switch';
 import { NativeSelect } from '@heroui-pro/react/native-select';
 import {
 	ChevronDown,
@@ -10,6 +9,7 @@ import {
 	Sparkles,
 } from 'lucide-react';
 import type { CSSProperties } from 'react';
+import { SimulatorFieldSwitch } from '@/components/simulator-switch';
 import { InfoPopover } from '@/components/ui';
 import type { SimulatorCapture } from '../../shared/simulator-protocol';
 import {
@@ -186,24 +186,13 @@ export function CaptureCompositionEditor({
 					keep your original screenshot.
 				</InfoPopover>
 			</header>
-			<Switch
+			<SimulatorFieldSwitch
+				icon={<Sparkles className="h-3.5 w-3.5" />}
+				label="Enable editing"
 				isDisabled={!canEdit}
 				isSelected={fields.enabled && canEdit}
-				size="sm"
 				onChange={(enabled) => update('enabled', enabled)}
-			>
-				<Switch.Content>
-					<span className="sim-setting-icon">
-						<Sparkles className="h-3.5 w-3.5" />
-					</span>
-					<span className="sim-switch-copy">
-						<strong>Enable editing</strong>
-					</span>
-				</Switch.Content>
-				<Switch.Control>
-					<Switch.Thumb />
-				</Switch.Control>
-			</Switch>
+			/>
 			{canEdit && fields.enabled ? (
 				<div className="sim-composition-fields">
 					<div className="sim-field">
@@ -314,19 +303,19 @@ export function CaptureCompositionEditor({
 						/>
 					</div>
 					<div className="sim-composition-switches">
-						<CompactSwitch
+						<SimulatorFieldSwitch
 							icon={<Frame className="h-3.5 w-3.5" />}
 							isSelected={fields.bezel}
 							label="Device frame"
 							onChange={(selected) => update('bezel', selected)}
 						/>
-						<CompactSwitch
+						<SimulatorFieldSwitch
 							icon={<Sparkles className="h-3.5 w-3.5" />}
 							isSelected={fields.shadow}
 							label="Shadow"
 							onChange={(selected) => update('shadow', selected)}
 						/>
-						<CompactSwitch
+						<SimulatorFieldSwitch
 							icon={<Layers3 className="h-3.5 w-3.5" />}
 							isSelected={fields.metadataEnabled}
 							label="Metadata"
@@ -462,31 +451,5 @@ function CompositionInput({
 				onChange={(event) => onChange(event.currentTarget.value)}
 			/>
 		</div>
-	);
-}
-
-function CompactSwitch({
-	icon,
-	label,
-	isSelected,
-	onChange,
-}: {
-	icon: React.ReactNode;
-	label: string;
-	isSelected: boolean;
-	onChange: (selected: boolean) => void;
-}) {
-	return (
-		<Switch isSelected={isSelected} size="sm" onChange={onChange}>
-			<Switch.Content>
-				<span className="sim-setting-icon">{icon}</span>
-				<span className="sim-switch-copy">
-					<strong>{label}</strong>
-				</span>
-			</Switch.Content>
-			<Switch.Control>
-				<Switch.Thumb />
-			</Switch.Control>
-		</Switch>
 	);
 }
