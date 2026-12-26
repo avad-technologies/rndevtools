@@ -1207,11 +1207,11 @@ function AppTrafficBanner() {
 	return (
 		<section
 			aria-label="App traffic"
-			className={`offline-banner app-traffic-banner is-${banner.tone}`}
+			className={`offline-banner action-banner is-${banner.tone}`}
 		>
 			<DatabaseZap aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-			<strong className="app-traffic-banner-text">{banner.text}</strong>
-			<span className="app-traffic-banner-actions">
+			<strong className="action-banner-text">{banner.text}</strong>
+			<span className="action-banner-actions">
 				<Button
 					size="sm"
 					variant="ghost"

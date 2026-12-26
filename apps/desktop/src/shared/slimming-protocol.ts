@@ -137,6 +137,12 @@ const slimmingSimulatorStatusSchema = z.strictObject({
 	matchingProfileIds: z.array(identifierSchema).max(100),
 	checkedAt: timestampSchema,
 	checkpointAvailable: z.boolean(),
+	/**
+	 * The profile applied last, when every service it turned off is on again
+	 * although nobody restored them here. macOS clears the overrides, for
+	 * example in an update; applying the profile again brings them back.
+	 */
+	lostProfileId: identifierSchema.optional(),
 	compatibility: slimmingCompatibilitySchema.optional(),
 	message: shortTextSchema.optional(),
 });

@@ -1,7 +1,6 @@
 import { AlertDialog } from '@heroui/react/alert-dialog';
 import { Button } from '@heroui/react/button';
 import { Input } from '@heroui/react/input';
-import { Switch } from '@heroui/react/switch';
 import { NativeSelect } from '@heroui-pro/react/native-select';
 import {
 	Activity,
@@ -24,9 +23,11 @@ import {
 	Undo2,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { SimulatorSwitch } from '@/components/simulator-switch';
 import {
 	DenseVirtualList,
 	formatBytes,
+	limitSelection,
 	SimulatorMetric,
 } from '@/components/simulator-ui';
 import {
@@ -43,7 +44,7 @@ import {
 import {
 	allSelectedCheckpointsAvailable,
 	allSelectedNeedAttention,
-	limitSlimmingSelection,
+	lostSlimming,
 	MAX_BATCH_SIZE,
 	managedOverrideUdids,
 	restoreAndDisableInput,
@@ -275,7 +276,7 @@ export function SlimmingPanel() {
 			<PanelHeader
 				actions={
 					<div className="sim-slimming-header-actions">
-						<Switch
+						<SimulatorSwitch
 							aria-label="Enable SimSlim"
 							isDisabled={
 								!isBridgeAvailable ||
@@ -287,7 +288,6 @@ export function SlimmingPanel() {
 										)))
 							}
 							isSelected={state.setting.experimentalMutationsEnabled}
-							size="sm"
 							onChange={(selected) => {
 								if (selected) {
 									void setEnabled({ enabled: true });
@@ -303,15 +303,8 @@ export function SlimmingPanel() {
 								setDisableDialogOpen(true);
 							}}
 						>
-							<Switch.Content>
-								<span className="sim-slimming-switch-label">
-									Enable SimSlim
-								</span>
-							</Switch.Content>
-							<Switch.Control>
-								<Switch.Thumb />
-							</Switch.Control>
-						</Switch>
+							<span className="sim-slimming-switch-label">Enable SimSlim</span>
+						</SimulatorSwitch>
 						<Button
 							aria-label="Refresh Simulator Slimming state"
 							isDisabled={!isBridgeAvailable || isLoading}
@@ -353,6 +346,35 @@ export function SlimmingPanel() {
 					{state.setting.warning}
 				</PanelNotice>
 			) : null}
+			{lostSlimming(state).map(({ profile, simulators }) => (
+				<div
+					className="offline-banner action-banner"
+					key={profile.id}
+					role="status"
+				>
+					<CircleAlert aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+					<span className="action-banner-text">
+						<strong>
+							No longer slimmed: {simulators.map(({ name }) => name).join(', ')}
+							.
+						</strong>{' '}
+						macOS turned the services back on, which an update can do. Preview
+						and apply {profile.name} to turn them off again.
+					</span>
+					<span className="action-banner-actions">
+						<Button
+							size="sm"
+							variant="ghost"
+							onPress={() => {
+								setSelectedProfileId(profile.id);
+								setSelectedUdids(simulators.map(({ udid }) => udid));
+							}}
+						>
+							Select {simulators.length === 1 ? 'it' : 'them'}
+						</Button>
+					</span>
+				</div>
+			))}
 			<Toolbar>
 				<div className="sim-toolbar-field">
 					<span>Profile</span>
@@ -508,7 +530,7 @@ export function SlimmingPanel() {
 							selectedIds={selectedUdids}
 							onSelectedIdsChange={(ids) =>
 								setSelectedUdids((current) =>
-									limitSlimmingSelection(current, ids)
+									limitSelection(current, ids, MAX_BATCH_SIZE)
 								)
 							}
 							renderItem={(simulator) => {
@@ -531,10 +553,11 @@ export function SlimmingPanel() {
 											</span>
 										</div>
 										{status &&
-										['needs-attention', 'drifted', 'partial'].includes(
-											status.condition
-										) ? (
-											<ConditionPill condition={status.condition} />
+										(status.lostProfileId ||
+											['needs-attention', 'drifted', 'partial'].includes(
+												status.condition
+											)) ? (
+											<ConditionPill status={status} />
 										) : null}
 									</>
 								);
@@ -914,7 +937,7 @@ function ProfileWorkspace({
 											<strong>{simulator.name}</strong>
 											<code>{simulator.udid}</code>
 										</span>
-										<ConditionPill condition={status?.condition} />
+										<ConditionPill status={status} />
 									</summary>
 									{(plan?.blockedReason || status?.message) && (
 										<p className="sim-inline-note is-warning">
@@ -1312,10 +1335,14 @@ function HelperStatus({
 }
 
 function ConditionPill({
-	condition,
+	status,
 }: {
-	condition: SlimmingCondition | undefined;
+	status: SlimmingSimulatorStatus | undefined;
 }) {
+	if (status?.lostProfileId) {
+		return <StatusPill tone="warning">Slimming lost</StatusPill>;
+	}
+	const condition = status?.condition;
 	const tone =
 		condition === 'managed-clean' || condition === 'profile-match'
 			? 'success'

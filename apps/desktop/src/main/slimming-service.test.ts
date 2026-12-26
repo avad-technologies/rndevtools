@@ -442,7 +442,10 @@ async function createService(
 	helper = new FakeHelper(),
 	persistenceDirectory?: string,
 	mutationCoordinator?: SimulatorMutationCoordinatorPort,
-	deviceAccess?: DeviceAccessPort
+	deviceAccess?: DeviceAccessPort,
+	readDisabledServices: (
+		udid: string
+	) => Promise<ReadonlySet<string> | undefined> = async () => undefined
 ) {
 	const directory =
 		persistenceDirectory ??
@@ -455,6 +458,7 @@ async function createService(
 		helper,
 		...(mutationCoordinator ? { mutationCoordinator } : {}),
 		...(deviceAccess ? { deviceAccess } : {}),
+		readDisabledServices,
 		pollIntervalMs: 60_000,
 	});
 	await service.start();
@@ -1636,6 +1640,183 @@ describe('slimming service', () => {
 			helper.prepareMutation.mock.calls.map(([, operation]) => operation)
 		).toEqual(['apply_profile']);
 		await service.stop();
+	});
+
+	describe('a profile macOS cleared', () => {
+		const lost = (service: SlimmingService) =>
+			service.getState().statusBySimulator[UDID]?.lostProfileId;
+
+		it('is reported across a restart until it is applied again', async () => {
+			const helper = new FakeHelper();
+			const first = await createService(helper);
+			await enableAndAcknowledge(first.service, 'cleared');
+			await runApply(first.service, 'cleared-apply');
+			await first.service.refresh();
+			expect(lost(first.service)).toBeUndefined();
+			await first.service.stop();
+
+			helper.managedByDevice.set(UDID, []);
+			const { service } = await createService(helper, first.directory);
+			expect(lost(service)).toBe(PROFILE);
+			expect(
+				service.getState().statusBySimulator[SECOND_UDID]?.lostProfileId
+			).toBeUndefined();
+
+			const preview = service.runAction(
+				action({
+					actionId: 'cleared-preview',
+					kind: 'profile.preview',
+					simulatorUdids: [UDID],
+					profileId: PROFILE,
+				})
+			);
+			await waitForJob(service, preview.jobId ?? '');
+			expect(lost(service)).toBe(PROFILE);
+
+			await runApply(service, 'cleared-again');
+			expect(lost(service)).toBeUndefined();
+			await service.refresh();
+			expect(lost(service)).toBeUndefined();
+			await service.stop();
+		});
+
+		it('is found on a shut-down Simulator from its overrides, without a boot', async () => {
+			const helper = new FakeHelper();
+			let disabled: ReadonlySet<string> | undefined;
+			const { service } = await createService(
+				helper,
+				undefined,
+				undefined,
+				undefined,
+				async () => disabled
+			);
+			await enableAndAcknowledge(service, 'asleep');
+			await runApply(service, 'asleep-apply');
+			helper.deviceState = 'Shutdown';
+			helper.simulatorStatus.mockClear();
+
+			for (const [overrides, expected] of [
+				[new Set(['com.apple.feedbackd', 'com.example.other']), undefined],
+				[new Set(['com.example.other']), PROFILE],
+				[new Set<string>(), PROFILE],
+				[undefined, undefined],
+			] as const) {
+				disabled = overrides;
+				await service.refresh();
+				expect(lost(service)).toBe(expected);
+			}
+			expect(helper.simulatorStatus).not.toHaveBeenCalled();
+			await service.stop();
+		});
+
+		it('does not infer loss from the disk when inspection of a running Simulator fails', async () => {
+			const helper = new FakeHelper();
+			const readOverrides = vi.fn(async () => new Set<string>());
+			const { service } = await createService(
+				helper,
+				undefined,
+				undefined,
+				undefined,
+				readOverrides
+			);
+			await enableAndAcknowledge(service, 'unavailable');
+			await runApply(service, 'unavailable-apply');
+			helper.simulatorStatus.mockRejectedValueOnce(new Error('Unavailable'));
+			await service.refresh();
+			expect(service.getState().statusBySimulator[UDID]?.condition).toBe(
+				'unknown'
+			);
+			expect(lost(service)).toBeUndefined();
+			expect(readOverrides).not.toHaveBeenCalled();
+			await service.stop();
+		});
+
+		it('prioritizes emergency recovery over reapplying a lost profile', async () => {
+			const { helper, service } = await createService();
+			await enableAndAcknowledge(service, 'recovery');
+			await runApply(service, 'recovery-apply');
+			helper.managedByDevice.set(UDID, []);
+			await service.refresh();
+			expect(lost(service)).toBe(PROFILE);
+			helper.applyError = new Error('Interrupted after prepare');
+			expect((await runApply(service, 'recovery-interrupted')).status).toBe(
+				'needs-attention'
+			);
+			expect(service.getState().statusBySimulator[UDID]?.condition).toBe(
+				'needs-attention'
+			);
+			expect(lost(service)).toBeUndefined();
+			await service.stop();
+		});
+
+		it('is not a profile somebody restored', async () => {
+			const { service } = await createService();
+			await enableAndAcknowledge(service, 'restored');
+			await runApply(service, 'restored-apply');
+			const restore = service.runAction(
+				action({
+					actionId: 'restored-restore',
+					kind: 'profile.restore',
+					simulatorUdids: [UDID],
+					confirmation: SLIMMING_CONFIRMATIONS.restore,
+				})
+			);
+			expect((await waitForJob(service, restore.jobId ?? '')).status).toBe(
+				'complete'
+			);
+			await service.refresh();
+			expect(lost(service)).toBeUndefined();
+			await service.stop();
+		});
+
+		it('is not reported while SimSlim is off', async () => {
+			const helper = new FakeHelper();
+			const { service } = await createService(helper);
+			await enableAndAcknowledge(service, 'off');
+			await runApply(service, 'off-apply');
+			helper.managedByDevice.set(UDID, []);
+			await service.refresh();
+			expect(lost(service)).toBe(PROFILE);
+			await service.setEnabled({
+				actionId: 'off-disable',
+				enabled: false,
+				disposition: 'leave-overrides-in-place',
+			});
+			expect(lost(service)).toBeUndefined();
+			await service.refresh();
+			expect(lost(service)).toBeUndefined();
+			await service.stop();
+		});
+
+		it('is not one applied again while the Simulator was being inspected', async () => {
+			const helper = new FakeHelper();
+			const { service } = await createService(helper);
+			await enableAndAcknowledge(service, 'overtaken');
+			await runApply(service, 'overtaken-first');
+			helper.managedByDevice.set(UDID, []);
+			const inspected = deferred();
+			const releaseRefresh = deferred();
+			const status = helper.simulatorStatus.getMockImplementation();
+			if (!status) throw new Error('Fake status implementation is missing.');
+			helper.simulatorStatus.mockImplementationOnce(async (...arguments_) => {
+				const before = await status(...arguments_);
+				inspected.resolve();
+				await releaseRefresh.promise;
+				return before;
+			});
+			const refreshing = service.refresh();
+			await inspected.promise;
+			await runApply(service, 'overtaken-apply');
+			releaseRefresh.resolve();
+			await refreshing;
+			expect(lost(service)).toBeUndefined();
+			expect(service.getState().statusBySimulator[UDID]).toMatchObject({
+				condition: 'profile-match',
+				managedDisabledCount: 1,
+				matchingProfileIds: [PROFILE],
+			});
+			await service.stop();
+		});
 	});
 
 	describe('a pending record that needs attention', () => {

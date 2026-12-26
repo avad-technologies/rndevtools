@@ -8860,7 +8860,8 @@ button.supabase-prune-row:hover {
 }
 
 .fleet-row-backend.is-warning,
-.fleet-row-backend.is-danger {
+.fleet-row-backend.is-danger,
+.fleet-row-slim.is-lost {
 	color: var(--warning-text);
 }
 
@@ -8996,26 +8997,26 @@ button.supabase-prune-row:hover {
 	flex: 1 1 auto;
 }
 
-/* The connected app's traffic banner sits in the offline-banner slot. */
-.app-traffic-banner {
+/* A banner with buttons: the connected app's traffic, an idle Simulator. */
+.action-banner {
 	flex-wrap: wrap;
 	justify-content: flex-start;
 	gap: 4px 10px;
 }
 
-.app-traffic-banner.is-danger {
+.action-banner.is-danger {
 	border-color: var(--danger-border);
 	background: var(--danger-soft);
 	color: var(--danger-text);
 }
 
-.app-traffic-banner-text {
+.action-banner-text {
 	min-width: 0;
 	flex: 1 1 360px;
 	font-weight: 500;
 }
 
-.app-traffic-banner-actions {
+.action-banner-actions {
 	display: inline-flex;
 	flex: 0 0 auto;
 	align-items: center;

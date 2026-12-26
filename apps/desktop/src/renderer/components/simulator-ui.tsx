@@ -111,7 +111,24 @@ export function SimulatorMetric({
 	);
 }
 
+/**
+ * A multiple selection of at most `limit` rows. The list returns keys in
+ * display order, not selection order, so a new row above a full selection must
+ * never silently replace a chosen one.
+ */
+export function limitSelection(
+	current: readonly string[],
+	requested: string[],
+	limit: number
+): string[] {
+	if (requested.length <= limit) return requested;
+	const retained = current.filter((id) => requested.includes(id));
+	const added = requested.filter((id) => !retained.includes(id));
+	return [...retained, ...added].slice(0, limit);
+}
+
 const NO_DEPENDENCIES: readonly unknown[] = [];
+const NO_IDS: readonly string[] = [];
 
 export function DenseVirtualList<T extends object>({
 	ariaLabel,
@@ -123,6 +140,7 @@ export function DenseVirtualList<T extends object>({
 	selectedId,
 	selectedIds,
 	onSelectedIdsChange,
+	disabledIds = NO_IDS,
 	onSelect,
 	emptyTitle = 'Nothing here yet',
 	emptyDescription = 'Refresh discovery or change the current filters.',
@@ -143,6 +161,8 @@ export function DenseVirtualList<T extends object>({
 	selectedId?: string | null | undefined;
 	selectedIds?: string[] | undefined;
 	onSelectedIdsChange?: ((ids: string[]) => void) | undefined;
+	/** Rows that can be read but not selected. */
+	disabledIds?: readonly string[];
 	onSelect?: (item: T) => void;
 	emptyTitle?: string;
 	emptyDescription?: string;
@@ -162,13 +182,17 @@ export function DenseVirtualList<T extends object>({
 			aria-label={ariaLabel}
 			className={`sim-virtual-list ${className}`}
 			dependencies={[selectionMode, selectionKey, ...dependencies]}
+			disabledBehavior="selection"
+			disabledKeys={disabledIds}
 			items={items}
 			selectionMode={selectionMode}
 			selectionBehavior={selectionMode === 'multiple' ? 'toggle' : 'replace'}
 			selectedKeys={selectedIds ?? (selectedId ? [selectedId] : [])}
 			onSelectionChange={(keys) => {
-				const selected = items.filter(
-					(item) => keys === 'all' || keys.has(getId(item))
+				const selected = items.filter((item) =>
+					keys === 'all'
+						? !disabledIds.includes(getId(item))
+						: keys.has(getId(item))
 				);
 				if (onSelectedIdsChange) onSelectedIdsChange(selected.map(getId));
 				else if (selected[0]) onSelect?.(selected[0]);
