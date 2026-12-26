@@ -64,8 +64,8 @@ var requiredFields = map[protocol.Command][]string{
 type meta struct {
 	title       string
 	description string
-	// readOnly means every operation of the tool only observes. It becomes
-	// the readOnlyHint, and setup lets Kiro run these tools without asking.
+	// Only tools that cannot change state or wake a Simulator qualify.
+	// Setup uses this hint for Kiro's automatic grants.
 	readOnly bool
 }
 
@@ -80,6 +80,8 @@ func ReadOnlyTools() []string {
 	}
 	return names
 }
+
+const wakeNote = " This can start a shut-down Simulator held by your session."
 
 // toolMeta is the agent-facing text for each tool. These descriptions do the
 // job a skill otherwise does: say when the tool applies, what to call first,
@@ -150,8 +152,7 @@ var toolMeta = map[protocol.Command]meta{
 	},
 	protocol.CommandCapture: {
 		title:       "Screenshot a Simulator",
-		description: "Take a screenshot of a booted Simulator and return it as an image you can look at, plus its file path. Use it to see the current screen before and after tapping or typing, or to verify a UI state. format png (default) or jpeg.",
-		readOnly:    true,
+		description: "Take a Simulator screenshot and return it as an image you can look at, plus its file path. Use it to see the current screen before and after tapping or typing, or to verify a UI state. format png (default) or jpeg." + wakeNote,
 	},
 	protocol.CommandInput: {
 		title: "Tap, swipe, type, or press a button on a Simulator",
@@ -166,8 +167,7 @@ var toolMeta = map[protocol.Command]meta{
 	},
 	protocol.CommandElements: {
 		title:       "Read the connected app's elements",
-		description: "List the semantic elements (buttons, inputs, text) of the React Native app connected to RN Devtools on a Simulator, with ids you can pass to act. Needs the app running with RN Devtools enabled; for other apps or system UI use capture and input. Target with udid or device-id; optional query filters by text; limit caps results.",
-		readOnly:    true,
+		description: "List the semantic elements (buttons, inputs, text) of the React Native app connected to RN Devtools on a Simulator, with ids you can pass to act. Needs the app running with RN Devtools enabled; for other apps or system UI use capture and input. Target with udid or device-id; optional query filters by text; limit caps results." + wakeNote,
 	},
 	protocol.CommandAct: {
 		title:       "Act in the connected app",
@@ -175,13 +175,11 @@ var toolMeta = map[protocol.Command]meta{
 	},
 	protocol.CommandWait: {
 		title:       "Wait for the connected app",
-		description: "Block until a condition holds in the connected app: condition element (element-id appears), screen-change (screen differs from screen-hash), job (job-id finishes), or network-idle (no requests for quiet-ms). timeout-ms caps the wait. Use it after act or lane (operation launch) instead of sleeping.",
-		readOnly:    true,
+		description: "Block until a condition holds in the connected app: condition element (element-id appears), screen-change (screen differs from screen-hash), job (job-id finishes), or network-idle (no requests for quiet-ms). timeout-ms caps the wait. Use it after act or lane (operation launch) instead of sleeping." + wakeNote,
 	},
 	protocol.CommandScreen: {
 		title:       "Describe the connected app's screen",
-		description: "Return the connected app's current route, a stable screen hash for wait screen-change, and a summary of what is on screen. Needs the app connected to RN Devtools; otherwise use capture.",
-		readOnly:    true,
+		description: "Return the connected app's current route, a stable screen hash for wait screen-change, and a summary of what is on screen. Needs the app connected to RN Devtools; otherwise use capture." + wakeNote,
 	},
 	protocol.CommandNative: {
 		title: "Plan or install the native app build",
@@ -214,8 +212,7 @@ var toolMeta = map[protocol.Command]meta{
 	},
 	protocol.CommandApps: {
 		title:       "List apps on a Simulator",
-		description: "List the apps installed on a Simulator (bundle ids, names, paths). Use it to check whether the dev client is installed.",
-		readOnly:    true,
+		description: "List the apps installed on a Simulator (bundle ids, names, paths). Use it to check whether the dev client is installed." + wakeNote,
 	},
 	protocol.CommandRecord: {
 		title:       "Record a Simulator video",
@@ -340,7 +337,7 @@ func (server *Server) jsonResource(ctx context.Context, request resourceRequest,
 }
 
 func (server *Server) screenResource(ctx context.Context, request resourceRequest, udid string) (any, *rpcError) {
-	result, rpcErr := server.run(ctx, request.Meta, protocol.CommandCapture, map[string]any{"udid": udid, "format": "jpeg"})
+	result, rpcErr := server.run(ctx, request.Meta, protocol.CommandCapture, map[string]any{"udid": udid, "format": "jpeg", "wake": false})
 	if rpcErr != nil {
 		return nil, rpcErr
 	}

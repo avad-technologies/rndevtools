@@ -388,6 +388,9 @@ func TestResources(t *testing.T) {
 	if lane := callWith(t, *calls, `"kind":"lane"`); !strings.Contains(string(lane.request.Command), `"operation":"ls"`) {
 		t.Fatalf("lanes resource must run lane ls: %s", lane.request.Command)
 	}
+	if err := responses[3]["error"]; err != nil {
+		t.Fatalf("screen resource read failed: %v", err)
+	}
 	screen := responses[3]["result"].(map[string]any)["contents"].([]any)[0].(map[string]any)
 	if screen["mimeType"] != "image/png" || screen["blob"] != base64.StdEncoding.EncodeToString(png) {
 		// The fixture capture reports PNG, so the resource echoes that mime type.
@@ -399,6 +402,9 @@ func TestResources(t *testing.T) {
 	}
 	if !strings.Contains(string(capture.request.Command), `"format":"jpeg"`) {
 		t.Fatal("screen resource must request JPEG to keep the frame small")
+	}
+	if !strings.Contains(string(capture.request.Command), `"wake":false`) {
+		t.Fatal("polling the screen resource must never start a Simulator")
 	}
 	if responses[4]["error"] == nil {
 		t.Fatal("non-UDID screen resource must be rejected")
@@ -511,9 +517,9 @@ func TestLaneToolTakesRestartAndTheInstructionsSayWhen(t *testing.T) {
 			t.Fatalf("lane description lacks %q", phrase)
 		}
 	}
-	// The desktop picks a free iPhone when udid is left out; nothing tells
+	// The desktop picks a free Simulator when udid is left out; nothing tells
 	// agents to always pass one.
-	if udid, _ := properties["udid"].(map[string]any)["description"].(string); !strings.Contains(udid, "Omit it to let RN Devtools pick a free iPhone") {
+	if udid, _ := properties["udid"].(map[string]any)["description"].(string); !strings.Contains(udid, "Omit it to let RN Devtools pick a free Simulator") {
 		t.Fatalf("udid description: %s", udid)
 	}
 	for _, phrase := range []string{"leave udid out and the desktop picks a free device", "exact simulatorUdid", "embedded viewer", "operation status", "Pass restart to lane (operation up or launch)", "started by another lane or by hand", "restarts its app on its first dev-client launch by itself", "launch, terminate, or io directly"} {
@@ -682,7 +688,7 @@ func TestALongCallHoldsUpNothingAndACancelStopsIt(t *testing.T) {
 	if id := session.receive()["id"]; id != float64(2) {
 		t.Fatalf("ping answered as %v", id)
 	}
-	// A read-only wait holds up nothing, not even a tap on the device it watches.
+	// A wait holds up nothing, not even a tap on the device it watches.
 	session.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"input","arguments":{"udid":"` + udid + `","kind":"button","button":"home"}}}`)
 	if response := session.receive(); response["id"] != float64(3) || response["result"].(map[string]any)["isError"] != false {
 		t.Fatalf("input while the wait runs: %v", response)
@@ -829,8 +835,8 @@ func TestOnlyToolsThatOnlyObserveAreReadOnly(t *testing.T) {
 	for _, tool := range Tools() {
 		readOnly[tool.Name] = tool.Annotations["readOnlyHint"] == true
 	}
-	// jobs can cancel another session's job; slimming applies profiles.
-	for _, name := range []string{"simulator", "android", "jobs", "slimming", "lane", "input", "act", "claim", "release", "record", "network", "recipe", "native", "supabase"} {
+	// Even an observation that can boot a Simulator must stay out of automatic grants.
+	for _, name := range []string{"simulator", "android", "jobs", "slimming", "lane", "input", "act", "claim", "release", "record", "network", "recipe", "native", "supabase", "capture", "elements", "screen", "wait", "apps"} {
 		if readOnly[name] {
 			t.Errorf("%s changes state but is marked read-only", name)
 		}

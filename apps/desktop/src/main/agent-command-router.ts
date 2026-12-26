@@ -14,6 +14,7 @@ import type {
 import type { AgentSetupReport } from '../shared/agent-setup-protocol';
 import {
 	type DeviceAccessDecision,
+	type DeviceHold,
 	isPathInside,
 	isSyntheticHolder,
 } from '../shared/device-hold';
@@ -36,6 +37,7 @@ import {
 	desktopActionCapability,
 	desktopActionSchema,
 } from '../shared/protocol';
+import type { IdleSimulatorShutdownState } from '../shared/simulator-idle-shutdown-protocol';
 import type {
 	SimulatorInput,
 	SimulatorInputResult,
@@ -47,6 +49,7 @@ import type {
 	SimulatorJob,
 	SimulatorState,
 } from '../shared/simulator-protocol';
+import { PASSIVE_CAPTURE_ACTION_PREFIX } from '../shared/simulator-work';
 import {
 	SLIMMING_CONFIRMATIONS,
 	type SlimmingAction,
@@ -130,7 +133,14 @@ const MAX_LISTING_FAILURE_LENGTH = 300;
 const BUILD_LANE_READY_WAIT_MS = 15_000;
 /** How often that wait reads the lane state again. */
 const BUILD_LANE_POLL_MS = 500;
-/** How that recommendation names a Simulator that is not booted. */
+/**
+ * How long a command waits for the Simulator it wakes: a boot and the
+ * launch of the lane's app, inside the 60 s the desktop gives an ordinary
+ * command. A wake that takes longer carries on, and the command's retry
+ * waits for that same one.
+ */
+const WAKE_WAIT_MS = 45_000;
+/** How texts name the state of a Simulator that is not booted. */
 const UNBOOTED_STATE_WORDS: Readonly<
 	Record<Exclude<SimulatorState['devices'][number]['state'], 'booted'>, string>
 > = {
@@ -244,6 +254,8 @@ type AgentRecipePort = {
 	run: (recipeId: string, udids: readonly string[]) => Promise<unknown>;
 	cancel: (runId: string) => Promise<unknown> | unknown;
 	status: (runId?: string) => Promise<unknown> | unknown;
+	/** Whether a run cannot start on a Simulator that is off. */
+	needsBootedSimulator: (recipeId: string) => boolean;
 };
 
 /**
@@ -276,6 +288,8 @@ export type AgentCommandRouterDependencies = {
 	supabase?: AgentSupabasePort;
 	/** Called whenever a device-targeted CLI/MCP command succeeds (excluding shutdown/down). */
 	onSimulatorActivity?: (udid: string) => void;
+	/** When idle Simulators shut down; absent in tests that skip it. */
+	idleShutdown?: () => IdleSimulatorShutdownState | undefined;
 };
 
 function unavailable(message: string, recovery?: string): never {
@@ -1030,14 +1044,16 @@ function slimmingActionFor(
 function assertDeviceAccess(
 	agents: AgentPort | undefined,
 	simulatorUdid: string,
-	requester: { kind: AgentKind; sessionId: string } | undefined
+	requester: { kind: AgentKind; sessionId: string } | undefined,
+	/** What the request needs of the device, when it is not plain to see. */
+	need = ''
 ): void {
 	if (!agents?.access || !requester) return;
 	const decision = agents.access(simulatorUdid, requester);
 	if (decision.allowed) return;
 	throw new AgentCliError({
 		code: 'device_held',
-		message: decision.reason,
+		message: `${need}${decision.reason}`,
 		retryable: true,
 		recovery:
 			'Run simulators and agents to find a free device, or ask the user to release this one in RN Devtools.',
@@ -1164,18 +1180,28 @@ function captureForJob(
 
 function compactSimulatorState(
 	state: SimulatorState,
-	includeUnavailable: boolean
+	includeUnavailable: boolean,
+	idle: IdleSimulatorShutdownState | undefined
 ) {
 	return {
 		capability: state.capability,
 		updatedAt: state.updatedAt,
+		// How long an unused Simulator stays booted before it is warned about.
+		...(idle ? { idleShutdown: idle.settings } : {}),
 		devices: state.devices
 			.filter((device) => includeUnavailable || device.isAvailable)
-			.map((device) => ({
-				...device,
-				metrics: state.metrics.byDevice[device.udid],
-				apps: state.appsByDevice[device.udid]?.length ?? 0,
-			})),
+			.map((device) => {
+				const shutdownAt = idle?.byDevice[device.udid]?.shutdownAt;
+				return {
+					...device,
+					metrics: state.metrics.byDevice[device.udid],
+					apps: state.appsByDevice[device.udid]?.length ?? 0,
+					...(idle?.keepAwake.includes(device.udid.toUpperCase())
+						? { keepAwake: true }
+						: {}),
+					...(shutdownAt === undefined ? {} : { shutdownAt }),
+				};
+			}),
 	};
 }
 
@@ -1308,9 +1334,11 @@ function laneStatus(
 			? { appConnection: 'connected', deviceId: match.info.id }
 			: { appConnection: matches.length > 1 ? 'ambiguous' : 'unconfirmed' }),
 		next:
-			device?.state !== 'booted'
-				? 'Check the device in RN Devtools. Only its owner should boot it.'
-				: 'Select this exact simulatorUdid in the embedded viewer. Keep Metro and lifecycle in RN Devtools. Use doctor to inspect app sessions or capture to verify the screen.',
+			device?.state === 'booted'
+				? 'Select this exact simulatorUdid in the embedded viewer. Keep Metro and lifecycle in RN Devtools. Use doctor to inspect app sessions or capture to verify the screen.'
+				: device?.state === 'shutdown'
+					? `The lane keeps this Simulator and its Metro port while the Simulator is shut down. Its holder starts it again with \`${laneUpCommand(lane)}${lane.scheme ? '' : ' --launch=false'}\`.`
+					: 'Check the device in RN Devtools. Only its owner should boot it.',
 	};
 }
 
@@ -1829,11 +1857,203 @@ function laneUpResult(
 	};
 }
 
+type RequestContext = Parameters<AgentCliHandler>[1];
+type SimulatorDevice = SimulatorState['devices'][number];
+/** A Simulator that had shut down and was started again for a command. */
+type Wake = { name: string; reopened: boolean };
+
+/**
+ * Starts a held Simulator again for the command that needs it. A lane and a
+ * claim outlast an idle Simulator's shutdown, so their holder's next command
+ * brings it back, with the lane's app open when the lane can open it. A
+ * Simulator nothing holds stays off: starting a lane is how one is taken.
+ */
+function simulatorWaker({
+	simulator,
+	lanes,
+	agents,
+}: {
+	simulator: SimulatorPort;
+	lanes: LanePort | undefined;
+	agents: AgentPort | undefined;
+}) {
+	const waking = new Map<string, { hold: DeviceHold; result: Promise<Wake> }>();
+
+	// A free device would pass the ordinary access check. A wake belongs to
+	// the particular claim or lane that requested it, even for the operator.
+	function assertWakeHold(
+		device: SimulatorDevice,
+		expected: DeviceHold,
+		context: RequestContext
+	): void {
+		const current = agents?.getState().holds[device.udid.toUpperCase()];
+		if (
+			current?.via !== expected.via ||
+			current.laneId !== expected.laneId ||
+			current.holder?.kind !== expected.holder?.kind ||
+			current.holder?.sessionId !== expected.holder?.sessionId
+		) {
+			throw new AgentCliError({
+				code: 'device_claim_required',
+				message: `The lane or claim on ${device.name} changed while it was starting.`,
+				retryable: true,
+				recovery:
+					'Check who holds this Simulator with `rndevtools agents` before retrying.',
+			});
+		}
+		assertDeviceAccess(agents, device.udid, context.agent);
+	}
+
+	async function start(
+		device: SimulatorDevice,
+		context: RequestContext,
+		hold: DeviceHold,
+		reopen: boolean
+	): Promise<Wake> {
+		// Never the request's own signal: a client that gives up on a slow boot
+		// comes back for the same Simulator.
+		const { signal } = new AbortController();
+		const lane = lanes
+			?.getState()
+			.lanes.find(
+				(candidate) =>
+					candidate.id === hold.laneId &&
+					candidate.simulatorUdid.toUpperCase() === device.udid.toUpperCase()
+			);
+		// A lane that never opened its app has none to bring back, and one with
+		// no scheme opened it by a URL that is never kept.
+		if (reopen && lanes && lane?.scheme && lane.lastLaunchedAt !== undefined) {
+			const receipt = await lanes.runOperation(
+				{
+					actionId: actionId(context.requestId),
+					kind: 'lane.launch',
+					laneId: lane.id,
+					...(context.agent ? { agent: context.agent } : {}),
+				},
+				signal
+			);
+			laneReceiptResult(receipt, { operation: 'launch' });
+			return { name: device.name, reopened: true };
+		}
+		ensureComplete(
+			(await runSimulatorAction(
+				simulator,
+				{
+					actionId: actionId(context.requestId),
+					kind: 'device.boot',
+					udid: device.udid,
+				},
+				signal,
+				true,
+				{
+					assertLifecycleOwnership: () => assertWakeHold(device, hold, context),
+				}
+			)) as SimulatorJob
+		);
+		return { name: device.name, reopened: false };
+	}
+
+	/**
+	 * Resolves once `device` runs: with what it took when it had shut down, or
+	 * undefined when it was running all along.
+	 */
+	return async (
+		device: SimulatorDevice,
+		context: RequestContext,
+		command: AgentCliCommand['kind'],
+		{
+			reopen = true,
+			waitMs = WAKE_WAIT_MS,
+		}: { reopen?: boolean; waitMs?: number } = {}
+	): Promise<Wake | undefined> => {
+		const key = device.udid.toUpperCase();
+		let wake = waking.get(key);
+		if (wake) {
+			assertWakeHold(device, wake.hold, context);
+		} else {
+			if (device.state === 'booted') return undefined;
+			const hold = agents?.getState().holds[key];
+			if (!hold) {
+				throw new AgentCliError({
+					code: 'simulator_not_booted',
+					message: `${device.name} is ${UNBOOTED_STATE_WORDS[device.state]}; ${command} needs a booted Simulator.`,
+					retryable: true,
+					// The CLI takes every operation as a flag, never positionally.
+					recovery: `Start a lane on it with \`rndevtools lane --operation up --worktree <app directory> --udid ${device.udid}\`, or claim it with \`rndevtools claim --udid ${device.udid}\` and boot it with \`rndevtools simulator --operation boot --udid ${device.udid}\`, then retry.`,
+				});
+			}
+			assertDeviceAccess(
+				agents,
+				device.udid,
+				context.agent,
+				`${device.name} is ${UNBOOTED_STATE_WORDS[device.state]}, and only its holder may start it. `
+			);
+			const result = start(device, context, hold, reopen).finally(() =>
+				waking.delete(key)
+			);
+			wake = { hold, result };
+			waking.set(key, wake);
+			// Every command waiting for it may have given up by the time it fails.
+			result.catch(() => undefined);
+		}
+		const answered = new AbortController();
+		try {
+			const result = await Promise.race([
+				wake.result,
+				delay(waitMs, AbortSignal.any([context.signal, answered.signal])).then(
+					(): never => {
+						throw new AgentCliError({
+							code: 'simulator_starting',
+							message: `${device.name} had shut down and is still starting again, so ${command} did not run.`,
+							retryable: true,
+							recovery:
+								'Retry in about 30 s. Its app starts over, so capture the screen before you send input.',
+						});
+					}
+				),
+			]);
+			assertWakeHold(device, wake.hold, context);
+			return result;
+		} finally {
+			answered.abort();
+		}
+	};
+}
+
+/** What a result says when its command had to start the Simulator first. */
+function wokenNote({ name, reopened }: Wake): string {
+	return `${name} had shut down, so RN Devtools started it again first${reopened ? " and reopened the lane's app, which starts over at its first screen" : '. No app is open on it yet'}.`;
+}
+
+/**
+ * Refuses a command that was meant for what an app showed before its
+ * Simulator shut down: the app starts over, so a tap would land on another
+ * screen and an element id names nothing any more.
+ */
+function simulatorRestarted(
+	{ name, reopened }: Wake,
+	command: AgentCliCommand['kind']
+): AgentCliError {
+	return new AgentCliError({
+		code: 'simulator_restarted',
+		message: `${name} had shut down, so RN Devtools started it again${reopened ? " and reopened the lane's app" : ''}. The ${command} was not run.`,
+		retryable: true,
+		recovery: reopened
+			? 'The app starts over at its first screen. Capture it before you send input; for screen, elements, act, wait, network and recipe, retry once `rndevtools doctor` lists its session.'
+			: 'No app is open on it yet. Open the app, then capture before you go on.',
+	});
+}
+
 export function createAgentCommandRouter(
 	dependencies: AgentCommandRouterDependencies
 ): AgentCliHandler {
 	const route = createRoutes(dependencies);
 	return async (command, context) => {
+		// A screen preview can poll without a person present. Leave the session,
+		// claim and device activity clocks alone even when the read succeeds.
+		if (command.kind === 'capture' && command.wake === false) {
+			return route(command, context);
+		}
 		// Even a read proves the caller is here. Record it before a command
 		// such as agents refreshes discovery and expires abandoned claims.
 		if (context.agent && command.kind !== 'release') {
@@ -1871,8 +2091,53 @@ function createRoutes({
 	nativePlan,
 	simulatorInput,
 	supabase,
+	idleShutdown,
 }: AgentCommandRouterDependencies): AgentCliHandler {
 	const recordings = recordingStarters(simulator);
+	const wake = simulatorWaker({ simulator, lanes, agents });
+
+	/**
+	 * The connected app session a command targets. An app is offline once its
+	 * Simulator shuts down, so that Simulator starts again and the command
+	 * reports it: the session it named is gone for good.
+	 */
+	const connectedDevice = async (
+		command: Extract<
+			AgentCliCommand,
+			{ kind: 'screen' | 'elements' | 'act' | 'wait' | 'network' }
+		>,
+		target: AgentCliTarget,
+		context: RequestContext
+	): Promise<DeviceSession> => {
+		const state = broker.getState();
+		try {
+			return connectedDeviceForTarget(state, target);
+		} catch (error) {
+			const udid =
+				'udid' in target
+					? target.udid
+					: state.devices.find((device) => device.info.id === target.deviceId)
+							?.info.simulatorUdid;
+			const offline =
+				error instanceof AgentCliError &&
+				(error.code === 'device_offline' || error.code === 'target_not_found');
+			if (!offline || udid === undefined) throw error;
+			const { devices } = await simulator.refresh();
+			const device = devices.find(
+				(candidate) => candidate.udid.toUpperCase() === udid.toUpperCase()
+			);
+			const woken =
+				device &&
+				(await wake(device, context, command.kind, {
+					// A wait gets no longer than it asked for.
+					...(command.kind === 'wait'
+						? { waitMs: Math.min(WAKE_WAIT_MS, command.timeoutMs) }
+						: {}),
+				}));
+			throw woken ? simulatorRestarted(woken, command.kind) : error;
+		}
+	};
+
 	return async (command, context) => {
 		switch (command.kind) {
 			case 'android':
@@ -1925,17 +2190,10 @@ function createRoutes({
 					await simulator.refresh(),
 					command.input.udid
 				);
-				if (target.state !== 'booted') {
-					throw new AgentCliError({
-						code: 'simulator_not_booted',
-						message: `${target.name} is ${target.state}; input needs a booted Simulator.`,
-						retryable: true,
-						// The CLI takes every operation as a flag, never positionally.
-						recovery: `Boot it with \`rndevtools simulator --operation boot --udid ${target.udid}\` when this session holds it (its lane's or its claim's), or start a lane on it with \`rndevtools lane --operation up --worktree <app directory> --udid ${target.udid}\`, then retry.`,
-					});
-				}
 				const assertAccess = () =>
 					assertDeviceAccess(agents, target.udid, context.agent);
+				const woken = await wake(target, context, 'input');
+				if (woken) throw simulatorRestarted(woken, 'input');
 				assertAccess();
 				try {
 					return await simulatorInput(
@@ -2248,6 +2506,8 @@ function createRoutes({
 								: `Run \`${step.command}\`, ${step.afterward}.`,
 					});
 				}
+				// The app it would reopen is the one this install replaces.
+				await wake(target, context, 'native', { reopen: false });
 				const job = ensureComplete(
 					(await runSimulatorAction(
 						simulator,
@@ -2314,7 +2574,8 @@ function createRoutes({
 			case 'simulators': {
 				return compactSimulatorState(
 					await simulator.refresh(),
-					command.includeUnavailable
+					command.includeUnavailable,
+					idleShutdown?.()
 				);
 			}
 			case 'simulator': {
@@ -2370,6 +2631,7 @@ function createRoutes({
 			case 'apps': {
 				const fresh = await simulator.refresh();
 				const target = simulatorByUdid(fresh, command.udid);
+				const woken = await wake(target, context, 'apps');
 				const job = ensureComplete(
 					(await runSimulatorAction(
 						simulator,
@@ -2384,18 +2646,16 @@ function createRoutes({
 				return {
 					job,
 					apps: simulator.getState().appsByDevice[target.udid] ?? [],
+					...(woken ? { next: wokenNote(woken) } : {}),
 				};
 			}
 			case 'screen': {
 				return compactScreen(
-					connectedDeviceForTarget(broker.getState(), command.target)
+					await connectedDevice(command, command.target, context)
 				);
 			}
 			case 'elements': {
-				const device = connectedDeviceForTarget(
-					broker.getState(),
-					command.target
-				);
+				const device = await connectedDevice(command, command.target, context);
 				const query = command.query?.trim().toLowerCase();
 				const elements = device.tools.components
 					.filter(
@@ -2423,10 +2683,7 @@ function createRoutes({
 				};
 			}
 			case 'act': {
-				const device = connectedDeviceForTarget(
-					broker.getState(),
-					command.target
-				);
+				const device = await connectedDevice(command, command.target, context);
 				return await dispatchConnectedAction(
 					broker,
 					device,
@@ -2482,10 +2739,7 @@ function createRoutes({
 				}
 				if (!command.target)
 					required('This wait condition requires an exact target.');
-				const device = connectedDeviceForTarget(
-					broker.getState(),
-					command.target
-				);
+				const device = await connectedDevice(command, command.target, context);
 				if (command.condition.kind === 'network-idle') {
 					return await waitForNetworkIdle(
 						broker,
@@ -2524,11 +2778,26 @@ function createRoutes({
 			case 'capture': {
 				const state = await simulator.refresh();
 				const target = simulatorByUdid(state, command.udid);
+				const passive = command.wake === false;
+				if (passive && target.state !== 'booted') {
+					throw new AgentCliError({
+						code: 'simulator_not_booted',
+						message: `${target.name} is ${UNBOOTED_STATE_WORDS[target.state]}. This preview requires a booted Simulator.`,
+						retryable: true,
+						recovery:
+							'Capture with wake enabled to start a Simulator your session holds.',
+					});
+				}
+				const woken = passive
+					? undefined
+					: await wake(target, context, 'capture');
 				const job = ensureComplete(
 					(await runSimulatorAction(
 						simulator,
 						{
-							actionId: actionId(context.requestId),
+							actionId: passive
+								? `${PASSIVE_CAPTURE_ACTION_PREFIX}${randomUUID()}`
+								: actionId(context.requestId),
 							kind: 'capture.screenshot',
 							udid: target.udid,
 							format: command.format,
@@ -2544,12 +2813,22 @@ function createRoutes({
 				const path = simulator.verifiedCapturePath
 					? await simulator.verifiedCapturePath(capture.id)
 					: undefined;
-				return { job, capture, ...(path ? { path } : {}) };
+				return {
+					job,
+					capture,
+					...(path ? { path } : {}),
+					...(woken
+						? {
+								next: `${wokenNote(woken)}${woken.reopened ? ' If it is still loading, capture again in a moment.' : ''}`,
+							}
+						: {}),
+				};
 			}
 			case 'record': {
 				if (command.operation === 'start') {
 					const state = await simulator.refresh();
 					const target = simulatorByUdid(state, command.udid);
+					const woken = await wake(target, context, 'record');
 					const receipt = (await runSimulatorAction(
 						simulator,
 						{
@@ -2566,7 +2845,7 @@ function createRoutes({
 					if (context.agent && receipt.jobId) {
 						recordings.add(receipt.jobId, context.agent);
 					}
-					return receipt;
+					return woken ? { ...receipt, next: wokenNote(woken) } : receipt;
 				}
 				const target = simulatorByUdid(await simulator.refresh(), command.udid);
 				const isActiveRecording = (candidate: SimulatorJob) =>
@@ -2606,10 +2885,7 @@ function createRoutes({
 				};
 			}
 			case 'network': {
-				const device = connectedDeviceForTarget(
-					broker.getState(),
-					command.target
-				);
+				const device = await connectedDevice(command, command.target, context);
 				if (command.operation === 'status') {
 					return (
 						device.tools.networkProfile ?? {
@@ -2753,15 +3029,25 @@ function createRoutes({
 						const recipeInventory = await simulator.refresh();
 						const recipeId =
 							command.recipeId ?? required('recipe run requires recipeId.');
-						const targetUdids = recipeUdids.map(
-							(udid) => simulatorByUdid(recipeInventory, udid).udid
+						const targets = recipeUdids.map((udid) =>
+							simulatorByUdid(recipeInventory, udid)
 						);
 						// A recipe can shut down, boot, relaunch, and reconfigure every
 						// target, so each must be free or the caller's.
-						for (const udid of targetUdids) {
+						for (const { udid } of targets) {
 							assertDeviceAccess(agents, udid, context.agent);
 						}
-						return await recipes.run(recipeId, targetUdids);
+						if (recipes.needsBootedSimulator(recipeId)) {
+							const wakes = await Promise.all(
+								targets.map((target) => wake(target, context, 'recipe'))
+							);
+							const woken = wakes.find((entry) => entry !== undefined);
+							if (woken) throw simulatorRestarted(woken, 'recipe');
+						}
+						return await recipes.run(
+							recipeId,
+							targets.map(({ udid }) => udid)
+						);
 					}
 					case 'cancel':
 						return await recipes.cancel(

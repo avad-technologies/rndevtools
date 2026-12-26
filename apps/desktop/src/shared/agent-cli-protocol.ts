@@ -188,6 +188,7 @@ const agentCliCommandSchema = z.discriminatedUnion('kind', [
 	z.strictObject({
 		kind: z.literal('capture'),
 		udid: udidSchema,
+		wake: z.boolean().optional(),
 		format: z.enum(['png', 'jpeg']).default('png'),
 		name: shortTextSchema.optional(),
 	}),
@@ -359,7 +360,7 @@ const agentCliCommandSchema = z.discriminatedUnion('kind', [
 				})
 				.optional(),
 			/**
-			 * The Simulator for `up`. Omit it to let the desktop pick a free iPhone
+			 * The Simulator for `up`. Omit it to let the desktop pick a free Simulator
 			 * that is shut down; when none is free, the result carries a
 			 * `deviceRequest` the user settles in RN Devtools.
 			 */

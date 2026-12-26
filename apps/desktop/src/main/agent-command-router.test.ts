@@ -1208,6 +1208,7 @@ describe('agent command router', () => {
 				},
 				cancel: () => false,
 				status: () => undefined,
+				needsBootedSimulator: () => true,
 			},
 		});
 
@@ -1709,6 +1710,7 @@ describe('agent command router', () => {
 				runId: runId ?? null,
 				status: 'complete',
 			}),
+			needsBootedSimulator: () => true,
 		};
 		const handler = createAgentCommandRouter({ ...dependencies, recipes });
 
@@ -1750,6 +1752,7 @@ describe('agent command router', () => {
 				},
 				cancel: () => false,
 				status: () => undefined,
+				needsBootedSimulator: () => true,
 			},
 		});
 		const run = {
@@ -2764,7 +2767,7 @@ describe('agent command router', () => {
 			}
 		);
 
-		it('installs without listing the apps first, and fails as app.install does on a Simulator that is not booted', async () => {
+		it('refuses to install on a Simulator that is not booted and that nothing holds', async () => {
 			const { dependencies } = fixture();
 			const { port, actions } = simulatorWithApps(['com.example.app'], {
 				deviceState: 'shutdown',
@@ -2786,10 +2789,10 @@ describe('agent command router', () => {
 					context
 				)
 			).rejects.toMatchObject({
-				code: 'action_failed',
-				message: 'Simulator must be booted for this action.',
+				code: 'simulator_not_booted',
+				message: 'Agent Lane is shut down; native needs a booted Simulator.',
 			});
-			expect(actions.map(({ action }) => action.kind)).toEqual(['app.install']);
+			expect(actions).toEqual([]);
 		});
 
 		it('installs the cached artifact through app.install with the artifact as the selected path', async () => {
@@ -3731,7 +3734,7 @@ describe('agent command router', () => {
 				expect.objectContaining<Partial<AgentCliError>>({
 					code: 'simulator_not_booted',
 					// The CLI takes lane operations as flags, never positionally.
-					recovery: `Boot it with \`rndevtools simulator --operation boot --udid ${UDID}\` when this session holds it (its lane's or its claim's), or start a lane on it with \`rndevtools lane --operation up --worktree <app directory> --udid ${UDID}\`, then retry.`,
+					recovery: `Start a lane on it with \`rndevtools lane --operation up --worktree <app directory> --udid ${UDID}\`, or claim it with \`rndevtools claim --udid ${UDID}\` and boot it with \`rndevtools simulator --operation boot --udid ${UDID}\`, then retry.`,
 				})
 			);
 		});
@@ -6351,5 +6354,525 @@ describe('agent command router', () => {
 			}
 		);
 		expect(activity).toEqual([UDID]);
+	});
+
+	describe('a held Simulator that has shut down', () => {
+		const owner: Holder = { kind: 'claude', sessionId: 'owner-session' };
+		const stranger: Holder = { kind: 'codex', sessionId: 'other-session' };
+		const asOwner = { ...context, agent: owner };
+		const captureId = 'capture-0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+		const launchedLane: Lane = {
+			id: 'lane-11111111-2222-4333-8444-555555555555',
+			worktreePath: '/Users/dev/app-feature',
+			branch: 'feature/a',
+			simulatorUdid: UDID,
+			environment: 'development',
+			scheme: 'exampleapp',
+			port: 8_100,
+			metroPid: 4_242,
+			metro: 'ready',
+			agent: { ...owner, lastSeenAt: now },
+			startedAt: now,
+			lastLaunchedAt: now,
+			logPath: '/tmp/lane.log',
+		};
+		const press: AgentCliCommand = {
+			kind: 'input',
+			input: { kind: 'button', udid: UDID, button: 'home' },
+		};
+		const capture: AgentCliCommand = {
+			kind: 'capture',
+			udid: UDID,
+			format: 'png',
+		};
+		const recipe: AgentCliCommand = {
+			kind: 'recipe',
+			operation: 'run',
+			recipeId: 'recipe-smoke',
+			udids: [UDID],
+		};
+
+		/**
+		 * A router whose one Simulator is shut down and held by the owner:
+		 * through `lane`, or through a claim without one. A boot runs it again,
+		 * and so does launching the lane, once `launch` settles.
+		 */
+		function asleep({
+			lane,
+			launch = Promise.resolve({}),
+			recipeBootsIt = false,
+			beforeBoot,
+		}: {
+			lane?: Lane;
+			launch?: Promise<Partial<LaneOperationReceipt>>;
+			recipeBootsIt?: boolean;
+			beforeBoot?: (state: AgentState) => void;
+		} = {}) {
+			const { dependencies, setDesktop } = fixture();
+			const [device] = desktopState().devices;
+			setDesktop({
+				...desktopState(),
+				devices: [{ ...(device as DeviceSession), status: 'offline' }],
+			});
+			let simulator = simulatorStateSchema.parse({
+				...simulatorState(),
+				devices: simulatorState().devices.map((entry) => ({
+					...entry,
+					state: 'shutdown',
+				})),
+			});
+			const run = () => {
+				simulator = {
+					...simulator,
+					devices: simulator.devices.map((entry) => ({
+						...entry,
+						state: 'booted' as const,
+					})),
+				};
+			};
+			const actions: string[] = [];
+			const operations: LaneOperation[] = [];
+			const inputs: unknown[] = [];
+			const recipeRuns: string[][] = [];
+			const laneState: LaneState = {
+				revision: 1,
+				updatedAt: now,
+				environments: [...DEFAULT_LANE_ENVIRONMENTS],
+				lanes: lane ? [lane] : [],
+				worktrees: [],
+				repositories: [],
+				deviceRequests: [],
+			};
+			const hold: DeviceHold = {
+				simulatorUdid: UDID,
+				via: lane ? 'lane' : 'claim',
+				...(lane ? { laneId: lane.id } : {}),
+				holder: owner,
+				holderLive: true,
+			};
+			const agentState: AgentState = {
+				revision: 1,
+				updatedAt: now,
+				sessions: [],
+				byDevice: {},
+				claims: [],
+				holds: { [UDID]: hold },
+				discovery: { claude: 'ok', codex: 'ok' },
+			};
+			const activity = vi.fn();
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				onSimulatorActivity: activity,
+				simulator: {
+					...dependencies.simulator,
+					getState: () => simulator,
+					refresh: async () => simulator,
+					runAction: (action, actionContext) => {
+						if (action.kind === 'device.boot') {
+							beforeBoot?.(agentState);
+							actionContext?.assertLifecycleOwnership?.();
+						}
+						actions.push(action.kind);
+						const jobId = `simulator-job-${actions.length}`;
+						if (action.kind === 'device.boot') run();
+						simulator = simulatorStateSchema.parse({
+							...simulator,
+							jobs: [
+								{
+									id: jobId,
+									actionId: action.actionId,
+									kind: action.kind,
+									deviceUdid: UDID,
+									status: 'complete',
+									progressSequence: 1,
+									phase: 'complete',
+									createdAt: now,
+									startedAt: now,
+									finishedAt: now + 1,
+									message: 'Done.',
+									captureId,
+								},
+							],
+							captures: [
+								{
+									id: captureId,
+									deviceUdid: UDID,
+									kind: 'screenshot',
+									status: 'complete',
+									createdAt: now,
+									name: 'shot',
+									mimeType: 'image/png',
+									bytes: 7,
+								},
+							],
+						});
+						return { actionId: action.actionId, accepted: true, jobId };
+					},
+				},
+				lanes: {
+					getState: () => laneState,
+					refresh: async () => laneState,
+					runOperation: async (operation: LaneOperation) => {
+						operations.push(operation);
+						const outcome = await launch;
+						if (outcome.completed !== false) run();
+						return {
+							actionId: operation.actionId,
+							kind: operation.kind,
+							completed: true,
+							...(lane ? { lane } : {}),
+							...outcome,
+						};
+					},
+				},
+				agents: {
+					getState: () => agentState,
+					refresh: async () => agentState,
+					runOperation: async () => agentState,
+					touch: activity,
+					noteSessionActivity: activity,
+					access: (_udid, requester) =>
+						decideDeviceAccess(agentState.holds[UDID], requester, now),
+				},
+				simulatorInput: async (input) => {
+					inputs.push(input);
+					return {
+						udid: input.udid,
+						kind: input.kind,
+						messages: 2,
+						elapsedMilliseconds: 10,
+					};
+				},
+				recipes: {
+					list: () => [],
+					get: () => undefined,
+					run: async (_recipeId, udids) => {
+						recipeRuns.push([...udids]);
+						return { accepted: true };
+					},
+					cancel: () => false,
+					status: () => undefined,
+					needsBootedSimulator: () => !recipeBootsIt,
+				},
+			});
+			return {
+				handler,
+				actions,
+				operations,
+				inputs,
+				recipeRuns,
+				agentState,
+				activity,
+			};
+		}
+
+		it('keeps a sleeping lane asleep for a passive screen resource', async () => {
+			const { handler, actions, operations, activity } = asleep({
+				lane: launchedLane,
+			});
+			await expect(
+				handler({ ...capture, wake: false }, asOwner)
+			).rejects.toMatchObject({
+				code: 'simulator_not_booted',
+			});
+			expect(operations).toEqual([]);
+			expect(actions).toEqual([]);
+			expect(activity).not.toHaveBeenCalled();
+			await handler(capture, asOwner);
+			expect(activity).toHaveBeenCalled();
+			activity.mockClear();
+			await expect(
+				handler({ ...capture, wake: false }, asOwner)
+			).resolves.toMatchObject({
+				capture: { id: captureId },
+			});
+			expect(activity).not.toHaveBeenCalled();
+			expect(operations).toHaveLength(1);
+			expect(actions).toEqual(['capture.screenshot', 'capture.screenshot']);
+		});
+
+		it("reopens the lane's app for a capture, and says the app started over", async () => {
+			const { handler, actions, operations } = asleep({ lane: launchedLane });
+			await expect(handler(capture, asOwner)).resolves.toMatchObject({
+				capture: { id: captureId },
+				next: "Agent Lane had shut down, so RN Devtools started it again first and reopened the lane's app, which starts over at its first screen. If it is still loading, capture again in a moment.",
+			});
+			expect(operations).toMatchObject([
+				{ kind: 'lane.launch', laneId: launchedLane.id, agent: owner },
+			]);
+			expect(operations[0]).not.toHaveProperty('restart');
+			expect(actions).toEqual(['capture.screenshot']);
+			// Once it runs, a capture is only a capture.
+			await expect(handler(capture, asOwner)).resolves.not.toHaveProperty(
+				'next'
+			);
+			expect(operations).toHaveLength(1);
+		});
+
+		it('never sends input meant for the screen from before the shutdown', async () => {
+			const { handler, operations, inputs } = asleep({ lane: launchedLane });
+			await expect(handler(press, asOwner)).rejects.toMatchObject({
+				code: 'simulator_restarted',
+				retryable: true,
+				message:
+					"Agent Lane had shut down, so RN Devtools started it again and reopened the lane's app. The input was not run.",
+				recovery: expect.stringContaining('Capture it before you send input'),
+			});
+			expect(operations).toHaveLength(1);
+			expect(inputs).toEqual([]);
+			await handler(press, asOwner);
+			expect(inputs).toHaveLength(1);
+		});
+
+		it.each([
+			['its Simulator', { udid: UDID }],
+			['its session', { deviceId: 'rndevtools-demo-ios' }],
+		])(
+			'starts it for a command on the app named by %s, which has to be asked again',
+			async (_name, target) => {
+				const { handler, operations } = asleep({ lane: launchedLane });
+				await expect(
+					handler({ kind: 'screen', target }, asOwner)
+				).rejects.toMatchObject({
+					code: 'simulator_restarted',
+					recovery: expect.stringContaining('rndevtools doctor'),
+				});
+				expect(operations).toHaveLength(1);
+				// It runs now, and the app has yet to connect.
+				await expect(
+					handler({ kind: 'screen', target }, asOwner)
+				).rejects.toMatchObject({ code: 'device_offline' });
+				expect(operations).toHaveLength(1);
+			}
+		);
+
+		it('starts it for a recipe, which has to be asked for again', async () => {
+			const { handler, operations, recipeRuns } = asleep({
+				lane: launchedLane,
+			});
+			await expect(handler(recipe, asOwner)).rejects.toMatchObject({
+				code: 'simulator_restarted',
+				message:
+					"Agent Lane had shut down, so RN Devtools started it again and reopened the lane's app. The recipe was not run.",
+				recovery: expect.stringContaining('rndevtools doctor'),
+			});
+			expect(operations).toHaveLength(1);
+			expect(recipeRuns).toEqual([]);
+			await handler(recipe, asOwner);
+			expect(operations).toHaveLength(1);
+			expect(recipeRuns).toEqual([[UDID]]);
+		});
+
+		it('leaves it off for a recipe that boots it itself', async () => {
+			const { handler, actions, operations, recipeRuns } = asleep({
+				lane: launchedLane,
+				recipeBootsIt: true,
+			});
+			await handler(recipe, asOwner);
+			expect([...actions, ...operations]).toEqual([]);
+			expect(recipeRuns).toEqual([[UDID]]);
+		});
+
+		it.each([
+			['a claim', undefined],
+			[
+				'a lane that never launched',
+				{ ...launchedLane, lastLaunchedAt: undefined },
+			],
+			['a lane without a scheme', { ...launchedLane, scheme: undefined }],
+		])(
+			'only boots it for %s, which has no app to reopen',
+			async (_name, lane) => {
+				const { handler, actions, operations } = asleep(
+					lane ? { lane: lane as Lane } : {}
+				);
+				await expect(handler(capture, asOwner)).resolves.toMatchObject({
+					next: 'Agent Lane had shut down, so RN Devtools started it again first. No app is open on it yet.',
+				});
+				expect(actions).toEqual(['device.boot', 'capture.screenshot']);
+				expect(operations).toEqual([]);
+			}
+		);
+
+		it('stays off for a session that does not hold it, and for the operator starts like its holder', async () => {
+			const { handler, actions, operations } = asleep({ lane: launchedLane });
+			for (const command of [capture, press]) {
+				await expect(
+					handler(command, { ...context, agent: stranger })
+				).rejects.toMatchObject({
+					code: 'device_held',
+					message: expect.stringMatching(
+						/^Agent Lane is shut down, and only its holder may start it\. Simulator .+ is held by claude session owner-session/
+					),
+				});
+			}
+			await expect(
+				handler(recipe, { ...context, agent: stranger })
+			).rejects.toMatchObject({ code: 'device_held' });
+			expect([...actions, ...operations]).toEqual([]);
+			await handler(capture, context);
+			expect(operations).toHaveLength(1);
+			expect(operations[0]).not.toHaveProperty('agent');
+		});
+
+		it("does not let another session join the holder's wake", async () => {
+			const { handler, actions, operations } = asleep({ lane: launchedLane });
+			const results = await Promise.allSettled([
+				handler(capture, asOwner),
+				handler(capture, { ...context, agent: stranger }),
+			]);
+			expect(results).toMatchObject([
+				{ status: 'fulfilled' },
+				{ status: 'rejected', reason: { code: 'device_held' } },
+			]);
+			expect(operations).toHaveLength(1);
+			expect(actions).toEqual(['capture.screenshot']);
+		});
+
+		it('leaves a Simulator off when its claim ends before the queued boot', async () => {
+			const { handler, actions } = asleep({
+				beforeBoot: (state) => {
+					state.holds = {};
+				},
+			});
+			await expect(handler(capture, asOwner)).rejects.toMatchObject({
+				code: 'device_claim_required',
+			});
+			expect(actions).toEqual([]);
+		});
+
+		it('never carries a queued operator wake over to a replacement lane', async () => {
+			const { handler, actions } = asleep({
+				lane: { ...launchedLane, scheme: undefined },
+				beforeBoot: (state) => {
+					const hold = state.holds[UDID];
+					if (hold) state.holds[UDID] = { ...hold, laneId: 'another-lane' };
+				},
+			});
+			await expect(handler(capture, context)).rejects.toMatchObject({
+				code: 'device_claim_required',
+			});
+			expect(actions).toEqual([]);
+		});
+
+		it('drops a waiting command if the lane ends during its wake', async () => {
+			let finishLaunch!: (outcome: Partial<LaneOperationReceipt>) => void;
+			const { handler, actions, operations, agentState } = asleep({
+				lane: launchedLane,
+				launch: new Promise((resolve) => {
+					finishLaunch = resolve;
+				}),
+			});
+			const pending = handler(capture, asOwner);
+			await vi.waitFor(() => expect(operations).toHaveLength(1));
+			agentState.holds = {};
+			finishLaunch({});
+			await expect(pending).rejects.toMatchObject({
+				code: 'device_claim_required',
+			});
+			expect(actions).toEqual([]);
+		});
+
+		it("passes on why the lane could not launch, with the lane's own recovery", async () => {
+			const stopped: Lane = { ...launchedLane, metro: 'stopped' };
+			const { handler, actions } = asleep({
+				lane: stopped,
+				launch: Promise.resolve({
+					completed: false,
+					error: 'Metro on port 8100 is not running.',
+				}),
+			});
+			await expect(handler(capture, asOwner)).rejects.toMatchObject({
+				code: 'lane_failed',
+				message: expect.stringContaining('Metro on port 8100 is not running.'),
+				recovery: expect.stringContaining(
+					'rndevtools lane --operation up --worktree /Users/dev/app-feature'
+				),
+			});
+			expect(actions).toEqual([]);
+		});
+
+		it('answers in time while it still starts, and a retry waits for the same start', async () => {
+			vi.useFakeTimers();
+			try {
+				let settle: (value: Partial<LaneOperationReceipt>) => void = () =>
+					undefined;
+				const { handler, operations, inputs } = asleep({
+					lane: launchedLane,
+					launch: new Promise((resolve) => {
+						settle = resolve;
+					}),
+				});
+				const first = handler(capture, asOwner);
+				const refused = expect(first).rejects.toMatchObject({
+					code: 'simulator_starting',
+					retryable: true,
+				});
+				await vi.advanceTimersByTimeAsync(45_000);
+				await refused;
+				// A client that hangs up does not stop the start either.
+				const gone = new AbortController();
+				const abandoned = handler(press, { ...asOwner, signal: gone.signal });
+				const cancelled = expect(abandoned).rejects.toMatchObject({
+					code: 'cancelled',
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				gone.abort();
+				await cancelled;
+				const retry = handler(capture, asOwner);
+				await vi.advanceTimersByTimeAsync(10_000);
+				settle({});
+				await expect(retry).resolves.toMatchObject({
+					next: expect.stringContaining('had shut down'),
+				});
+				expect(operations).toHaveLength(1);
+				expect(inputs).toEqual([]);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('names the lane up that starts it in lane status', async () => {
+			const { handler, operations } = asleep({ lane: launchedLane });
+			await expect(
+				handler(
+					{ kind: 'lane', operation: 'status', laneId: launchedLane.id },
+					asOwner
+				)
+			).resolves.toMatchObject({
+				simulatorState: 'shutdown',
+				next: 'The lane keeps this Simulator and its Metro port while the Simulator is shut down. Its holder starts it again with `rndevtools lane --operation up --worktree /Users/dev/app-feature`.',
+			});
+			expect(operations).toEqual([]);
+		});
+	});
+
+	it('lists when idle Simulators shut down and which ones the user keeps awake', async () => {
+		const { dependencies } = fixture();
+		const settings = { enabled: true, timeoutMinutes: 45 };
+		const handler = createAgentCommandRouter({
+			...dependencies,
+			idleShutdown: () => ({
+				revision: 1,
+				updatedAt: now,
+				settings,
+				keepAwake: [UDID],
+				byDevice: {
+					[UDID]: {
+						udid: UDID,
+						lastActivityAt: now,
+						status: 'warning',
+						shutdownAt: now + 300_000,
+					},
+				},
+				recentEvents: [],
+			}),
+		});
+		await expect(
+			handler({ kind: 'simulators', includeUnavailable: false }, context)
+		).resolves.toMatchObject({
+			idleShutdown: settings,
+			devices: [{ udid: UDID, keepAwake: true, shutdownAt: now + 300_000 }],
+		});
 	});
 });

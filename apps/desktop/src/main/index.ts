@@ -109,6 +109,7 @@ import { createRecipeIpcHandlers } from './recipe-ipc';
 import {
 	type RecipeApprovalCounts,
 	recipeApprovalCounts,
+	recipeNeedsBootedSimulator,
 } from './recipe-policy';
 import { RecipeService } from './recipe-service';
 import { RecipeStore } from './recipe-store';
@@ -1987,6 +1988,7 @@ if (!app.requestSingleInstanceLock()) {
 					nativePlan: runNativePlan,
 					onSimulatorActivity: (udid) =>
 						simulatorIdleShutdownService?.recordActivity(udid),
+					idleShutdown: () => simulatorIdleShutdownService?.getState(),
 					simulatorInput: (input, signal, assertAccess) =>
 						nativeHostClient.sendSimulatorInput(input, signal, assertAccess),
 					recipes: {
@@ -2008,6 +2010,10 @@ if (!app.requestSingleInstanceLock()) {
 							return runId
 								? (runs.find((run) => run.id === runId) ?? null)
 								: runs;
+						},
+						needsBootedSimulator: (recipeId) => {
+							const recipe = recipeService?.getRecipe(recipeId);
+							return recipe ? recipeNeedsBootedSimulator(recipe) : false;
 						},
 					},
 				}),
