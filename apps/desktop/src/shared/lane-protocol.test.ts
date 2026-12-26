@@ -3,6 +3,7 @@ import {
 	allocateLanePort,
 	DEFAULT_LANE_ENVIRONMENTS,
 	findLaneConflict,
+	inPickOrder,
 	type Lane,
 	laneDeepLink,
 	laneDevClientLaunchUrl,
@@ -566,5 +567,49 @@ describe('findLaneConflict', () => {
 				[{ appDirectory: '/Users/dev/app-feature-c' }]
 			)
 		).toBeUndefined();
+	});
+});
+
+describe('inPickOrder', () => {
+	const device = (udid: string, name: string, runtime: string) => ({
+		udid,
+		name,
+		runtimeIdentifier: `com.apple.CoreSimulator.SimRuntime.iOS-${runtime}`,
+	});
+	const tablet = device('A0', 'Example iPad', '26-1');
+	const older = device('B0', 'An iPhone', '26-0');
+	const phoneB = device('C0', 'Example iPhone B', '26-1');
+	const phoneA = device('D0', 'Example iPhone A', '26-1');
+	const devices = [tablet, older, phoneB, phoneA];
+
+	it('goes by iPhone, then runtime, then name when the user set nothing', () => {
+		expect(inPickOrder(devices)).toEqual([phoneA, phoneB, older, tablet]);
+		expect(devices[0]).toBe(tablet);
+	});
+
+	it('compares the entire iOS version, including numeric patch releases', () => {
+		const patch = device('E0', 'iPhone Z', '26-1-2');
+		const laterPatch = device('F0', 'iPhone Y', '26-1-10');
+		const newer = device('G0', 'iPhone X', '26-2');
+		const unknown = device('H0', 'iPhone A', 'unknown');
+		const pool = [unknown, phoneA, patch, newer, laterPatch, older];
+		expect(inPickOrder(pool)).toEqual([
+			newer,
+			laterPatch,
+			patch,
+			phoneA,
+			older,
+			unknown,
+		]);
+		expect(inPickOrder(pool, [older.udid])[0]).toBe(older);
+	});
+
+	it('puts what the user ordered first, and leaves the rest as it was', () => {
+		expect(inPickOrder(devices, ['a0', 'gone', 'B0'])).toEqual([
+			tablet,
+			older,
+			phoneA,
+			phoneB,
+		]);
 	});
 });
