@@ -94,9 +94,18 @@ stops.
 Ending a lane never shut its Simulator down, and a new lane only picks a
 Simulator that is shut down, so every released device stayed booted and lost to
 the pool. With auto-shutdown on, a Simulator whose last lane or claim is
-released shuts down 30 seconds later unless something uses or holds it first
-(the app a stopped lane leaves running, still connected, does not count, while
-any connected app keeps a device whose claim ended);
-any other unheld booted Simulator shuts down after the inactivity timeout. A
-Codex or other hold that has not yet gone a day without activity does not keep
-its device booted past that timeout.
+released shuts down 30 seconds later unless something uses or holds it first.
+An app still connected when a claim ends may be someone else's, so that
+Simulator waits out the inactivity timeout instead.
+
+A held Simulator used to stay booted as long as its hold lasted. After the
+inactivity timeout RN Devtools now warns for five minutes, then shuts down
+even a held Simulator. Input, explicit screenshots, launches, jobs and
+navigation in a connected app restart the timer. A running Metro, a connection
+alone and automatic screen previews leave the timer running. RN Devtools can
+miss taps in another viewer. Use **Keep awake** during those sessions.
+
+The hold, lane, Metro and port survive shutdown. A capture by the holder
+starts the Simulator again and reopens the lane's app at its first screen.
+If an input or action arrives during that restart, RN Devtools rejects it
+with `simulator_restarted` so it cannot land on the wrong screen.

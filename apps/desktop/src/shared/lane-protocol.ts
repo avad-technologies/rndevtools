@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { BUNDLE_IDENTIFIER_PATTERN, UDID_PATTERN } from './simulator-protocol';
+import {
+	BUNDLE_IDENTIFIER_PATTERN,
+	type SimulatorDevice,
+	UDID_PATTERN,
+} from './simulator-protocol';
 import {
 	laneBackendSummarySchema,
 	laneWorktreeSupabaseSchema,
@@ -28,6 +32,8 @@ const MAX_WORKTREES = 128;
 const MAX_ENVIRONMENTS = 16;
 /** How many device requests lane state lists; main never keeps more. */
 export const MAX_DEVICE_REQUESTS = 16;
+/** The most Simulators the user's pick order names. */
+export const MAX_PICK_ORDER = 64;
 const MAX_LOG_CHARACTERS = 64 * 1024;
 /** How many warnings one lane receipt carries; main never adds more. */
 export const MAX_RECEIPT_WARNINGS = 4;
@@ -63,6 +69,8 @@ export const laneIdSchema = z
 	.regex(/^lane-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
 
 const laneUdidSchema = z.string().regex(UDID_PATTERN);
+
+export const lanePickOrderSchema = z.array(laneUdidSchema).max(MAX_PICK_ORDER);
 
 const laneEnvironmentIdSchema = z
 	.string()
@@ -285,6 +293,8 @@ export const laneStateSchema = z.strictObject({
 		.array(laneDeviceRequestSchema)
 		.max(MAX_DEVICE_REQUESTS)
 		.default([]),
+	/** The order the user set for `inPickOrder`; absent for the default one. */
+	pickOrder: lanePickOrderSchema.optional(),
 	error: shortTextSchema.optional(),
 });
 export type LaneState = z.infer<typeof laneStateSchema>;
@@ -301,9 +311,9 @@ export const laneOperationSchema = z.discriminatedUnion('kind', [
 		 */
 		worktreePath: absolutePathSchema,
 		/**
-		 * The Simulator to run on. When omitted the desktop picks a free iPhone
-		 * that is shut down, with no lane or claim. When none is free
-		 * the start is parked as a device request for the user to settle.
+		 * The Simulator to run on. When omitted the desktop picks the first one
+		 * in `inPickOrder` that is shut down, with no lane or claim. When none is
+		 * free the start is parked as a device request for the user to settle.
 		 */
 		simulatorUdid: laneUdidSchema.optional(),
 		environment: laneEnvironmentIdSchema.default('development'),
@@ -382,6 +392,12 @@ export const laneOperationSchema = z.discriminatedUnion('kind', [
 		...operationBase,
 		kind: z.literal('lane.refresh'),
 	}),
+	/** Saves the user's pick order; an empty one brings the default back. */
+	z.strictObject({
+		...operationBase,
+		kind: z.literal('lane.set-pick-order'),
+		simulatorUdids: lanePickOrderSchema,
+	}),
 	/** Picks a repository through a native folder dialog owned by main. */
 	z.strictObject({
 		...operationBase,
@@ -404,6 +420,7 @@ export const laneOperationReceiptSchema = z.strictObject({
 		'lane.stop',
 		'lane.log',
 		'lane.refresh',
+		'lane.set-pick-order',
 		'lane.add-repository',
 		'lane.remove-repository',
 	]),
@@ -674,4 +691,49 @@ export function findLaneConflict(
 		}
 	}
 	return undefined;
+}
+
+type PickableDevice = Pick<
+	SimulatorDevice,
+	'udid' | 'name' | 'deviceTypeIdentifier' | 'runtimeIdentifier'
+>;
+
+function isPhone(device: PickableDevice): boolean {
+	return /iphone/i.test(device.deviceTypeIdentifier ?? device.name);
+}
+
+/** CoreSimulator can include the patch, as in iOS-26-2-1. Unknowns come last. */
+function runtimeVersion(device: PickableDevice): [number, number, number] {
+	const match = /\.iOS-(\d+)-(\d+)(?:-(\d+))?$/.exec(device.runtimeIdentifier);
+	return match
+		? [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)]
+		: [0, 0, 0];
+}
+
+function newestRuntimeFirst(left: PickableDevice, right: PickableDevice) {
+	const a = runtimeVersion(left);
+	const b = runtimeVersion(right);
+	return b[0] - a[0] || b[1] - a[1] || b[2] - a[2];
+}
+
+/**
+ * Simulators in the order a lane tries them when its start names none: as the
+ * user put them, then iPhones, the newest runtime and the name.
+ */
+export function inPickOrder<Device extends PickableDevice>(
+	devices: readonly Device[],
+	order: readonly string[] = []
+): Device[] {
+	const ranks = new Map(
+		order.map((udid, index) => [udid.toUpperCase(), index])
+	);
+	const rank = (device: Device) =>
+		ranks.get(device.udid.toUpperCase()) ?? order.length;
+	return devices.toSorted(
+		(left, right) =>
+			rank(left) - rank(right) ||
+			Number(isPhone(right)) - Number(isPhone(left)) ||
+			newestRuntimeFirst(left, right) ||
+			left.name.localeCompare(right.name)
+	);
 }

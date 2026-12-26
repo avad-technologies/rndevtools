@@ -2622,10 +2622,10 @@ button:disabled {
 	color: var(--text-secondary);
 }
 
-.sim-workbench .switch {
-	flex-direction: row;
-	justify-content: space-between;
+.switch__content:has(.sim-switch-copy) {
 	width: 100%;
+	min-width: 0;
+	gap: 10px;
 }
 
 .sim-workbench textarea {
@@ -4977,11 +4977,9 @@ button:disabled {
 .sim-activity-row > div > span { display: block; color: var(--text-2); font-size: 12px; }
 .sim-slimming-switch-label { text-transform: none; letter-spacing: normal; }
 .sim-section-heading > div:has(> .info-button) { display: flex; align-items: center; gap: 6px; }
-.sim-slimming-header-actions .switch { flex-direction: row; align-items: center; }
 .recipe-workspace:not(:has(.recipe-run-inspector)) { grid-template-columns: 190px minmax(0, 1fr); }
 .sim-settings-layout { grid-template-columns: minmax(0, 1fr); max-width: 960px; }
 .sim-settings-layout > .sim-surface > .panel-disclosure > summary { padding-left: 16px; }
-.sim-composition-editor > .switch { flex-direction: row; align-items: center; gap: 8px; }
 .sim-eyebrow { text-transform: none; letter-spacing: normal; }
 .sim-toolbar-field { text-transform: none; letter-spacing: normal; }
 .sim-profile-categories .info-button { display: inline-flex; vertical-align: middle; margin-left: 6px; }
@@ -8519,20 +8517,13 @@ button.supabase-prune-row:hover {
 	border-radius: 6px;
 }
 
-.supabase-switch-row .switch {
-	width: 100%;
-	flex-direction: row;
-	align-items: center;
-	justify-content: space-between;
-	gap: 16px;
-}
-
 .supabase-switch-warning {
+	display: block;
+	margin-top: 3px;
 	color: var(--warning-text);
 }
 
-.supabase-feature-switch,
-.supabase-feature-switch .switch {
+.supabase-feature-switch {
 	display: flex;
 	flex-direction: row;
 	align-items: center;
@@ -8869,7 +8860,8 @@ button.supabase-prune-row:hover {
 }
 
 .fleet-row-backend.is-warning,
-.fleet-row-backend.is-danger {
+.fleet-row-backend.is-danger,
+.fleet-row-slim.is-lost {
 	color: var(--warning-text);
 }
 
@@ -9005,26 +8997,26 @@ button.supabase-prune-row:hover {
 	flex: 1 1 auto;
 }
 
-/* The connected app's traffic banner sits in the offline-banner slot. */
-.app-traffic-banner {
+/* A banner with buttons: the connected app's traffic, an idle Simulator. */
+.action-banner {
 	flex-wrap: wrap;
 	justify-content: flex-start;
 	gap: 4px 10px;
 }
 
-.app-traffic-banner.is-danger {
+.action-banner.is-danger {
 	border-color: var(--danger-border);
 	background: var(--danger-soft);
 	color: var(--danger-text);
 }
 
-.app-traffic-banner-text {
+.action-banner-text {
 	min-width: 0;
 	flex: 1 1 360px;
 	font-weight: 500;
 }
 
-.app-traffic-banner-actions {
+.action-banner-actions {
 	display: inline-flex;
 	flex: 0 0 auto;
 	align-items: center;
@@ -9322,6 +9314,96 @@ button.supabase-prune-row:hover {
 .failure-agent label { display: grid; grid-template-columns: 42px minmax(0, 1fr); }
 .failure-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 @media (max-width: 900px) { .failure-layout { grid-template-columns: minmax(0, 1fr); } .failure-list { max-height: 260px; } .failure-detail { border-top: 1px solid var(--border); border-left: 0; } }
+
+.sim-cleanup-list {
+	min-height: 0;
+	flex: 1 1 auto;
+	overflow: hidden;
+	background: var(--bg-sunken);
+}
+
+.sim-list-copy .sim-cleanup-detail {
+	font-family: var(--font-sans);
+	font-size: 12px;
+	color: var(--muted);
+}
+
+.sim-cleanup-size {
+	width: 72px;
+	flex: 0 0 72px;
+	font-family: 'Geist Mono Variable', monospace;
+	font-size: var(--font-size-caption);
+	color: var(--text-3);
+	text-align: right;
+}
+
+.sim-virtual-list .sim-list-item[data-disabled] .sim-list-leading,
+.sim-virtual-list .sim-list-item[data-disabled] strong {
+	color: var(--text-4);
+}
+
+.sim-idle-warnings {
+	flex: 0 0 auto;
+	max-height: 25vh;
+	overflow-y: auto;
+	overflow-wrap: anywhere;
+}
+
+.sim-keep-awake {
+	margin-left: auto;
+}
+
+.sim-keep-awake .switch__content {
+	gap: 8px;
+	font-size: var(--font-size-control);
+}
+
+.sim-kept-awake-list {
+	display: grid;
+	justify-items: end;
+	gap: 6px;
+}
+
+.sim-kept-awake-list li {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: var(--font-size-control);
+}
+
+.sim-pick-order-help {
+	padding: 10px 12px 0;
+	font-size: var(--font-size-control);
+	line-height: 1.5;
+	color: var(--muted);
+}
+
+.sim-pick-order {
+	max-height: 340px;
+	overflow-y: auto;
+	padding: 4px 12px 8px;
+}
+
+.sim-pick-order li {
+	display: grid;
+	grid-template-columns: 20px minmax(0, 1fr) auto auto auto;
+	align-items: center;
+	gap: 6px;
+	min-height: 34px;
+	font-size: var(--font-size-control);
+}
+
+.sim-pick-order li strong {
+	overflow: hidden;
+	font-weight: 500;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.sim-pick-order li span {
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+}
 
 .sim-idle-timeout-controls {
 	display: flex;

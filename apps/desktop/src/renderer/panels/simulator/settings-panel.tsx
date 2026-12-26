@@ -1,8 +1,9 @@
 import { Button } from '@heroui/react/button';
 import { Input } from '@heroui/react/input';
-import { Switch } from '@heroui/react/switch';
 import {
 	Accessibility,
+	ArrowDown,
+	ArrowUp,
 	ArrowUpRight,
 	AudioLines,
 	Camera,
@@ -17,6 +18,7 @@ import {
 	MonitorUp,
 	Moon,
 	Network,
+	Pin,
 	Power,
 	Rocket,
 	ShieldCheck,
@@ -26,7 +28,14 @@ import {
 	TerminalSquare,
 	Video,
 } from 'lucide-react';
-import { type ComponentType, useEffect, useMemo, useState } from 'react';
+import {
+	type ComponentType,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from 'react';
+import { SimulatorSwitch } from '@/components/simulator-switch';
 import {
 	BridgeUnavailableNotice,
 	RefreshSimulatorsButton,
@@ -43,10 +52,12 @@ import { setAppearancePreference, useAppearance } from '@/lib/appearance';
 import { formatClock } from '@/lib/format';
 import {
 	idleShutdownStatusPill,
+	setSimulatorKeepAwake,
 	updateIdleSimulatorShutdownSettings,
 	useIdleSimulatorShutdown,
 } from '@/lib/idle-simulator-shutdown';
 import { openSetup, setChecklistHidden, useOnboarding } from '@/lib/onboarding';
+import { useLaneRuntime } from '@/state/lane-runtime';
 import {
 	type SimulatorOnboardingOperationInput,
 	useSimulatorRuntime,
@@ -56,6 +67,7 @@ import {
 	useSupabaseState,
 } from '@/state/supabase-runtime';
 import type { AppearancePreference } from '../../../shared/appearance-protocol';
+import { inPickOrder, MAX_PICK_ORDER } from '../../../shared/lane-protocol';
 import {
 	IDLE_SIMULATOR_SHUTDOWN_PRESET_MINUTES,
 	MAX_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
@@ -64,8 +76,11 @@ import {
 } from '../../../shared/simulator-idle-shutdown-protocol';
 import type {
 	SimulatorCapability,
+	SimulatorDevice,
 	SimulatorNativeState,
+	SimulatorRuntime,
 } from '../../../shared/simulator-protocol';
+import { simulatorDisplayNames } from '../../../shared/simulator-work';
 import {
 	SUPABASE_REASONS,
 	type SupabaseState,
@@ -256,6 +271,7 @@ const CAPABILITIES: CapabilityDefinition[] = [
 export function SettingsPanel() {
 	const { isBridgeAvailable, runOnboardingOperation, state } =
 		useSimulatorRuntime();
+	const lanes = useLaneRuntime();
 	const [agentSetup, setAgentSetup] = useState<{
 		busy: boolean;
 		lines: string[];
@@ -339,7 +355,20 @@ export function SettingsPanel() {
 						</Disclosure>
 					</section>
 
-					<IdleSimulatorShutdownSurface />
+					<IdleSimulatorShutdownSurface devices={state.devices} />
+
+					<PickOrderSurface
+						devices={state.devices}
+						isDisabled={!lanes.isBridgeAvailable}
+						order={lanes.state.pickOrder}
+						runtimes={state.runtimes}
+						onSave={(simulatorUdids) =>
+							lanes.runOperation({
+								kind: 'lane.set-pick-order',
+								simulatorUdids,
+							})
+						}
+					/>
 
 					<AppearanceSurface />
 
@@ -424,9 +453,56 @@ const APPEARANCE_OPTIONS: readonly {
 	{ value: 'dark', label: 'Dark', icon: Moon },
 ];
 
-export function IdleSimulatorShutdownSurface() {
+/** Names what never shuts down, so a Simulator kept awake is not forgotten. */
+export function KeptAwakeRow({
+	isDisabled,
+	simulators,
+	onStop,
+}: {
+	isDisabled: boolean;
+	simulators: readonly Pick<SimulatorDevice, 'udid' | 'name'>[];
+	onStop: (udid: string) => void;
+}) {
+	if (simulators.length === 0) return null;
+	return (
+		<div className="sim-capability-row">
+			<span className="sim-capability-icon">
+				<Pin className="h-4 w-4" />
+			</span>
+			<div className="sim-capability-copy">
+				<div>
+					<strong>Kept awake</strong>
+				</div>
+				<p>These Simulators never shut down on their own.</p>
+			</div>
+			<ul className="sim-kept-awake-list">
+				{simulators.map(({ udid, name }) => (
+					<li key={udid}>
+						<span>{name}</span>
+						<Button
+							aria-label={`Stop keeping ${name} awake`}
+							isDisabled={isDisabled}
+							size="sm"
+							variant="secondary"
+							onPress={() => onStop(udid)}
+						>
+							Stop
+						</Button>
+					</li>
+				))}
+			</ul>
+		</div>
+	);
+}
+
+export function IdleSimulatorShutdownSurface({
+	devices,
+}: {
+	devices: readonly SimulatorDevice[];
+}) {
 	const { state, available, saving, error } = useIdleSimulatorShutdown();
 	const { settings, recentEvents } = state;
+	const names = simulatorDisplayNames(devices);
 	const [minutesInput, setMinutesInput] = useState(
 		String(settings.timeoutMinutes)
 	);
@@ -438,8 +514,7 @@ export function IdleSimulatorShutdownSurface() {
 	const parsed = parseIdleShutdownMinutesInput(minutesInput);
 	const customChanged =
 		parsed.minutes !== undefined && parsed.minutes !== settings.timeoutMinutes;
-	const controlsDisabled = !available || saving;
-	const timeoutDisabled = controlsDisabled || !settings.enabled;
+	const timeoutDisabled = !available || saving || !settings.enabled;
 
 	const saveTimeout = async (timeoutMinutes: number) => {
 		await updateIdleSimulatorShutdownSettings({
@@ -466,29 +541,26 @@ export function IdleSimulatorShutdownSurface() {
 							<strong>Auto-shutdown inactive simulators</strong>
 						</div>
 						<p>
-							Shuts down booted Simulators after inactivity, and 30 seconds
-							after their last lane or claim is released, to free memory and
-							return them to the pool. Simulator data and installed apps are
-							preserved; devices are never erased.
+							Once a Simulator has had no use for the time below, warns you and
+							shuts it down five minutes later. Its lane, Metro and claim are
+							kept, and it starts again on its next use. A Simulator whose last
+							lane or claim is released shuts down after 30 seconds. Apps and
+							data are always kept.
 						</p>
 						{error ? <p className="sim-field-error">{error}</p> : null}
 					</div>
-					<Switch
+					<SimulatorSwitch
 						aria-label="Auto-shutdown inactive simulators"
-						isDisabled={controlsDisabled}
+						// Not while saving: that would drop its keyboard focus.
+						isDisabled={!available}
 						isSelected={settings.enabled}
-						size="sm"
 						onChange={(enabled) =>
 							void updateIdleSimulatorShutdownSettings({
 								enabled,
 								timeoutMinutes: settings.timeoutMinutes,
 							})
 						}
-					>
-						<Switch.Control>
-							<Switch.Thumb />
-						</Switch.Control>
-					</Switch>
+					/>
 				</div>
 				<div className="sim-capability-row">
 					<span className="sim-capability-icon">
@@ -499,9 +571,10 @@ export function IdleSimulatorShutdownSurface() {
 							<strong>Inactivity timeout</strong>
 						</div>
 						<p>
-							Active lane Metro, connected app sessions, live holds, and running
-							jobs always keep a Simulator awake. Stale unconfirmed holds still
-							allow shutdown while keeping claim ownership.
+							Input, captures, launches, running jobs, and apps that open or
+							change screens count as use. A running Metro or a connected app
+							does not, and RN Devtools cannot see taps made in Device Hub or
+							another viewer.
 						</p>
 						{parsed.error ? (
 							<p className="sim-field-error" role="alert">
@@ -554,6 +627,14 @@ export function IdleSimulatorShutdownSurface() {
 						</div>
 					</div>
 				</div>
+				<KeptAwakeRow
+					isDisabled={!available}
+					simulators={state.keepAwake.map((udid) => ({
+						udid,
+						name: names.get(udid.toUpperCase()) ?? udid,
+					}))}
+					onStop={(udid) => void setSimulatorKeepAwake(udid, false)}
+				/>
 			</div>
 			{recentEvents.length > 0 ? (
 				<Disclosure
@@ -585,6 +666,127 @@ export function IdleSimulatorShutdownSurface() {
 					</div>
 				</Disclosure>
 			) : null}
+		</section>
+	);
+}
+
+/** The order with one Simulator a place higher (-1) or lower (1). */
+export function movePick(
+	order: readonly string[],
+	udid: string,
+	step: -1 | 1
+): string[] {
+	const from = order.indexOf(udid);
+	return from < 0
+		? [...order]
+		: order.toSpliced(from, 1).toSpliced(Math.max(0, from + step), 0, udid);
+}
+
+/** Where the user says which free Simulator a new lane takes first. */
+export function PickOrderSurface({
+	devices,
+	isDisabled,
+	order,
+	runtimes,
+	onSave,
+}: {
+	devices: readonly SimulatorDevice[];
+	isDisabled: boolean;
+	/** The saved order; undefined for the default one. */
+	order: readonly string[] | undefined;
+	runtimes: readonly SimulatorRuntime[];
+	/** Saves an order, or brings the default back with an empty one. */
+	onSave: (udids: string[]) => Promise<unknown>;
+}) {
+	const [moved, setMoved] = useState<{ udid: string; step: -1 | 1 }>();
+	const listRef = useRef<HTMLOListElement>(null);
+	// Moving a row in the page drops its focus. Handing it back lets repeated
+	// presses carry one Simulator through the list.
+	useEffect(() => {
+		if (!moved) return;
+		const [up, down] =
+			listRef.current?.querySelectorAll<HTMLButtonElement>(
+				`[data-udid="${moved.udid}"] button`
+			) ?? [];
+		const [pressed, other] = moved.step < 0 ? [up, down] : [down, up];
+		(pressed?.disabled ? other : pressed)?.focus();
+	}, [moved]);
+
+	const ordered = inPickOrder(
+		devices.filter((device) => device.isAvailable),
+		order
+	);
+	if (ordered.length < 2) return null;
+	const names = simulatorDisplayNames(devices);
+	const label = (device: SimulatorDevice) =>
+		names.get(device.udid.toUpperCase()) ?? device.name;
+	const udids = ordered.map((device) => device.udid);
+	const move = async (udid: string, step: -1 | 1) => {
+		await onSave(movePick(udids, udid, step).slice(0, MAX_PICK_ORDER));
+		setMoved({ udid, step });
+	};
+	const movedDevice = ordered.find((device) => device.udid === moved?.udid);
+
+	return (
+		<section className="sim-surface">
+			<header className="sim-surface-header">
+				<div>
+					<h2>Simulator order for new lanes</h2>
+				</div>
+				{order ? (
+					<Button
+						isDisabled={isDisabled}
+						size="sm"
+						variant="ghost"
+						onPress={() => void onSave([])}
+					>
+						Use default order
+					</Button>
+				) : null}
+			</header>
+			<p className="sim-pick-order-help">
+				Choose Automatic when starting a lane to use the first Simulator here
+				that is shut down and has no lane or claim. Agents use this order unless
+				they request a specific Simulator.
+			</p>
+			<ol className="sim-pick-order" ref={listRef}>
+				{ordered.map((device, index) => (
+					<li data-udid={device.udid} key={device.udid}>
+						<span>{index + 1}</span>
+						<strong title={device.udid}>{label(device)}</strong>
+						<span>
+							{runtimes.find(
+								({ identifier }) => identifier === device.runtimeIdentifier
+							)?.name ?? ''}
+						</span>
+						<Button
+							aria-label={`Move ${label(device)} up`}
+							isDisabled={isDisabled || index === 0}
+							isIconOnly
+							size="sm"
+							variant="ghost"
+							onPress={() => void move(device.udid, -1)}
+						>
+							<ArrowUp className="h-3.5 w-3.5" />
+						</Button>
+						<Button
+							aria-label={`Move ${label(device)} down`}
+							isDisabled={isDisabled || index === ordered.length - 1}
+							isIconOnly
+							size="sm"
+							variant="ghost"
+							onPress={() => void move(device.udid, 1)}
+						>
+							<ArrowDown className="h-3.5 w-3.5" />
+						</Button>
+					</li>
+				))}
+			</ol>
+			<output className="sr-only">
+				{movedDevice
+					? `${label(movedDevice)} is number ${udids.indexOf(movedDevice.udid) + 1}.`
+					: ''}
+			</output>
 		</section>
 	);
 }

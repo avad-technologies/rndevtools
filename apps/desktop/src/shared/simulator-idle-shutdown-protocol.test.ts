@@ -3,27 +3,31 @@ import {
 	DEFAULT_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
 	DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
 	evaluateBootedSimulatorIdle,
+	IDLE_SHUTDOWN_OVERDUE_MS,
+	IDLE_SHUTDOWN_WARNING_MS,
 	idleProtectionLabel,
 	idleSimulatorShutdownSettingsSchema,
 	idleSimulatorShutdownStateSchema,
+	keepAwakeSimulatorsSchema,
 	MAX_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
+	MAX_KEEP_AWAKE_SIMULATORS,
 	MIN_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
 	parseIdleShutdownMinutesInput,
 	RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
+	simulatorKeepAwakeRequestSchema,
 } from './simulator-idle-shutdown-protocol';
 
 const UDID = '11111111-2222-3333-4444-555555555555';
 const MINUTE = 60_000;
 const BASE_INPUT = {
-	udid: UDID,
 	now: 60 * MINUTE,
 	timeoutMs: 30 * MINUTE,
 	lastActivityAt: 20 * MINUTE,
-	discovery: { claude: 'ok' as const, codex: 'ok' as const },
-	hasOnlineSession: false,
 	hasActiveSimulatorJob: false,
 	hasActiveSlimmingJob: false,
 	hasActiveRecipeRun: false,
+	laneStarting: false,
+	keptAwake: false,
 };
 
 describe('simulator idle shutdown protocol', () => {
@@ -59,289 +63,206 @@ describe('simulator idle shutdown protocol', () => {
 		}
 	});
 
-	it('marks an unheld booted simulator eligible once idle reaches the configured timeout', () => {
-		const notYet = evaluateBootedSimulatorIdle({
-			...BASE_INPUT,
-			now: 49 * MINUTE,
-			lastActivityAt: 20 * MINUTE,
-		});
-		expect(notYet).toEqual({
+	it('announces an idle simulator first and makes it eligible after the warning', () => {
+		expect(
+			evaluateBootedSimulatorIdle({ ...BASE_INPUT, now: 49 * MINUTE })
+		).toEqual({
 			eligible: false,
 			status: 'idle',
-			keepsActive: false,
 			idleMs: 29 * MINUTE,
 			idleUntilAt: 50 * MINUTE,
-			deadHoldPresent: false,
+			warningDue: false,
 		});
-
-		const exact = evaluateBootedSimulatorIdle({
-			...BASE_INPUT,
-			now: 50 * MINUTE,
-			lastActivityAt: 20 * MINUTE,
-		});
-		expect(exact).toEqual({
-			eligible: true,
+		expect(
+			evaluateBootedSimulatorIdle({ ...BASE_INPUT, now: 50 * MINUTE })
+		).toEqual({
+			eligible: false,
 			status: 'idle',
-			keepsActive: false,
 			idleMs: 30 * MINUTE,
 			idleUntilAt: 50 * MINUTE,
-			retainedUnconfirmedHold: false,
-			expiredConfirmedClaim: false,
-			released: false,
-			deadHoldPresent: false,
+			warningDue: true,
+		});
+
+		const warned = { ...BASE_INPUT, warnedAt: 50 * MINUTE };
+		const shutdownAt = 50 * MINUTE + IDLE_SHUTDOWN_WARNING_MS;
+		expect(
+			evaluateBootedSimulatorIdle({ ...warned, now: shutdownAt - 1 })
+		).toEqual({
+			eligible: false,
+			status: 'warning',
+			idleMs: shutdownAt - 1 - 20 * MINUTE,
+			shutdownAt,
+		});
+		expect(evaluateBootedSimulatorIdle({ ...warned, now: shutdownAt })).toEqual(
+			{
+				eligible: true,
+				status: 'warning',
+				idleMs: 35 * MINUTE,
+				shutdownAt,
+				released: false,
+			}
+		);
+	});
+
+	it('counts the warning time from the warning, so a late one still gives notice', () => {
+		// The Mac slept through the timeout and warned once it was awake again.
+		expect(
+			evaluateBootedSimulatorIdle({
+				...BASE_INPUT,
+				now: 500 * MINUTE,
+				warnedAt: 499 * MINUTE,
+			})
+		).toMatchObject({
+			eligible: false,
+			status: 'warning',
+			shutdownAt: 499 * MINUTE + IDLE_SHUTDOWN_WARNING_MS,
 		});
 	});
 
-	it('shuts a released simulator down after the release delay unless it is held again', () => {
-		const releasedAt = 55 * MINUTE;
-		const releaseInput = {
-			...BASE_INPUT,
-			now: releasedAt + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS - 1,
-			lastActivityAt: 54 * MINUTE,
-			releasedAt,
-		};
-		expect(evaluateBootedSimulatorIdle(releaseInput)).toEqual({
+	it('announces a long overdue shutdown anew, since the Mac slept through the warning', () => {
+		const warned = { ...BASE_INPUT, warnedAt: 50 * MINUTE };
+		const latest =
+			50 * MINUTE + IDLE_SHUTDOWN_WARNING_MS + IDLE_SHUTDOWN_OVERDUE_MS;
+		expect(
+			evaluateBootedSimulatorIdle({ ...warned, now: latest })
+		).toMatchObject({ eligible: true, status: 'warning' });
+		expect(
+			evaluateBootedSimulatorIdle({ ...warned, now: latest + 1 })
+		).toMatchObject({
 			eligible: false,
 			status: 'idle',
-			keepsActive: false,
-			idleMs: releaseInput.now - 54 * MINUTE,
-			idleUntilAt: releasedAt + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
-			deadHoldPresent: false,
-		});
-
-		const due = releasedAt + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS;
-		expect(
-			evaluateBootedSimulatorIdle({ ...releaseInput, now: due })
-		).toMatchObject({
-			eligible: true,
-			released: true,
-			idleUntilAt: due,
-			retainedUnconfirmedHold: false,
-		});
-
-		// Held again: the release no longer counts.
-		expect(
-			evaluateBootedSimulatorIdle({
-				...releaseInput,
-				now: due,
-				hold: {
-					simulatorUdid: UDID,
-					via: 'lane',
-					holder: { kind: 'claude', sessionId: 'sess-new' },
-					holderLive: true,
-				},
-			})
-		).toMatchObject({ eligible: false, protectionReason: 'live-hold' });
-
-		// Work on the device still protects it.
-		expect(
-			evaluateBootedSimulatorIdle({
-				...releaseInput,
-				now: due,
-				hasActiveSimulatorJob: true,
-			})
-		).toMatchObject({ eligible: false, protectionReason: 'active-job' });
-
-		// Past the idle timeout it is an ordinary idle shutdown.
-		expect(
-			evaluateBootedSimulatorIdle({
-				...releaseInput,
-				now: 90 * MINUTE,
-			})
-		).toMatchObject({ eligible: true, released: false });
-	});
-
-	it('protects simulators with active work and advances their activity window', () => {
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				hasActiveSimulatorJob: true,
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'active-job',
-			keepsActive: true,
-		});
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				hasActiveSlimmingJob: true,
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'active-slimming',
-			keepsActive: true,
-		});
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				hasActiveRecipeRun: true,
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'active-recipe',
-			keepsActive: true,
-		});
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				lane: { starting: true, metro: 'stopped' },
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'lane-starting',
-			keepsActive: true,
-		});
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				lane: { metro: 'ready' },
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'lane-metro',
-			keepsActive: true,
-		});
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				hasOnlineSession: true,
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'connected-session',
-			keepsActive: true,
+			idleUntilAt: 50 * MINUTE,
+			warningDue: true,
 		});
 	});
 
-	it('protects live holds, abandoned grace periods, and unavailable discovery', () => {
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				hold: {
-					simulatorUdid: UDID,
-					via: 'claim',
-					holder: { kind: 'claude', sessionId: 'sess-1' },
-					holderLive: true,
-				},
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'live-hold',
-			keepsActive: false,
-		});
-
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				now: 60 * MINUTE,
-				hold: {
-					simulatorUdid: UDID,
-					via: 'claim',
-					holder: { kind: 'claude', sessionId: 'sess-1' },
-					holderLive: false,
-					abandonedSince: 55 * MINUTE,
-					releaseAt: 65 * MINUTE,
-				},
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'abandoned-hold-grace',
-			keepsActive: false,
-			deadHoldPresent: true,
-		});
-
-		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				discovery: { claude: 'ok', codex: 'unavailable' },
-				hold: {
-					simulatorUdid: UDID,
-					via: 'claim',
-					holder: { kind: 'codex', sessionId: 'mcp-codex' },
-					holderLive: false,
-				},
-			})
-		).toMatchObject({
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'discovery-unavailable',
-			keepsActive: false,
-			deadHoldPresent: true,
-		});
-	});
-
-	it('never treats an idle Codex or other hold as a grace period, but waits out the idle timeout', () => {
-		const hold = {
-			simulatorUdid: UDID,
-			via: 'claim' as const,
-			holder: { kind: 'codex' as const, sessionId: 'mcp-codex' },
-			holderLive: false,
-			unconfirmed: true as const,
-			abandonedSince: 40 * MINUTE,
-			releaseAt: 40 * MINUTE + 24 * 60 * MINUTE,
+	it('takes a warning back once something uses the simulator or the timeout grows', () => {
+		const warned = {
+			...BASE_INPUT,
+			now: 60 * MINUTE,
+			warnedAt: 50 * MINUTE,
 		};
 		expect(
-			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				now: 49 * MINUTE,
-				hold,
-				releasedAt: 45 * MINUTE,
-			})
-		).toMatchObject({ eligible: false, status: 'idle' });
-		expect(evaluateBootedSimulatorIdle({ ...BASE_INPUT, hold })).toMatchObject({
-			eligible: true,
-			released: false,
-			retainedUnconfirmedHold: true,
-			expiredConfirmedClaim: false,
+			evaluateBootedSimulatorIdle({ ...warned, lastActivityAt: 52 * MINUTE })
+		).toMatchObject({
+			eligible: false,
+			status: 'idle',
+			idleUntilAt: 82 * MINUTE,
+			warningDue: false,
 		});
+		expect(
+			evaluateBootedSimulatorIdle({ ...warned, timeoutMs: 60 * MINUTE })
+		).toMatchObject({
+			eligible: false,
+			status: 'idle',
+			idleUntilAt: 80 * MINUTE,
+			warningDue: false,
+		});
+		// Idle all over again: the old warning does not count for the new one.
+		expect(
+			evaluateBootedSimulatorIdle({
+				...warned,
+				now: 82 * MINUTE,
+				lastActivityAt: 52 * MINUTE,
+			})
+		).toMatchObject({ eligible: false, status: 'idle', warningDue: true });
 	});
 
-	it('allows idle shutdown for stale unconfirmed Codex/MCP claims and expired confirmed claims', () => {
+	it('shuts a released simulator down after the release delay, without a warning', () => {
+		const releasedAt = 55 * MINUTE;
+		const due = releasedAt + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS;
+		const released = { ...BASE_INPUT, lastActivityAt: 54 * MINUTE, releasedAt };
+		expect(evaluateBootedSimulatorIdle({ ...released, now: due - 1 })).toEqual({
+			eligible: false,
+			status: 'idle',
+			idleMs: due - 1 - 54 * MINUTE,
+			shutdownAt: due,
+			warningDue: false,
+		});
+		expect(evaluateBootedSimulatorIdle({ ...released, now: due })).toEqual({
+			eligible: true,
+			status: 'idle',
+			idleMs: due - 54 * MINUTE,
+			shutdownAt: due,
+			released: true,
+		});
+		// It said it was done, so an older warning changes nothing.
 		expect(
 			evaluateBootedSimulatorIdle({
-				...BASE_INPUT,
-				hold: {
-					simulatorUdid: UDID,
-					via: 'claim',
-					holder: { kind: 'codex', sessionId: 'mcp-codex' },
-					holderLive: false,
-				},
+				...released,
+				now: due,
+				lastActivityAt: 10 * MINUTE,
+				warnedAt: 54 * MINUTE,
 			})
-		).toMatchObject({
-			eligible: true,
-			retainedUnconfirmedHold: true,
-			expiredConfirmedClaim: false,
-			deadHoldPresent: true,
-		});
+		).toMatchObject({ eligible: true, released: true });
+	});
 
+	it.each([
+		['hasActiveSimulatorJob', 'active-job'],
+		['hasActiveSlimmingJob', 'active-slimming'],
+		['hasActiveRecipeRun', 'active-recipe'],
+		['laneStarting', 'lane-starting'],
+	] as const)(
+		'protects a simulator while %s, and counts it as use',
+		(field, reason) => {
+			for (const state of [
+				{},
+				{ warnedAt: 50 * MINUTE },
+				{ releasedAt: 50 * MINUTE },
+			]) {
+				expect(
+					evaluateBootedSimulatorIdle({
+						...BASE_INPUT,
+						...state,
+						[field]: true,
+					})
+				).toEqual({
+					eligible: false,
+					status: 'protected',
+					protectionReason: reason,
+					keepsActive: true,
+				});
+			}
+		}
+	);
+
+	it('protects a simulator the operator keeps awake without calling it used', () => {
+		for (const state of [
+			{},
+			{ warnedAt: 50 * MINUTE },
+			{ releasedAt: 50 * MINUTE },
+		]) {
+			expect(
+				evaluateBootedSimulatorIdle({
+					...BASE_INPUT,
+					...state,
+					keptAwake: true,
+				})
+			).toEqual({
+				eligible: false,
+				status: 'protected',
+				protectionReason: 'kept-awake',
+				keepsActive: false,
+			});
+		}
+		// Work in progress is the better reason while there is some.
 		expect(
 			evaluateBootedSimulatorIdle({
 				...BASE_INPUT,
-				now: 70 * MINUTE,
-				hold: {
-					simulatorUdid: UDID,
-					via: 'claim',
-					holder: { kind: 'claude', sessionId: 'sess-dead' },
-					holderLive: false,
-					abandonedSince: 55 * MINUTE,
-					releaseAt: 65 * MINUTE,
-				},
+				keptAwake: true,
+				hasActiveSimulatorJob: true,
 			})
-		).toMatchObject({
-			eligible: true,
-			retainedUnconfirmedHold: false,
-			expiredConfirmedClaim: true,
-			deadHoldPresent: true,
-		});
+		).toMatchObject({ protectionReason: 'active-job', keepsActive: true });
+	});
+
+	it('reports a queued automatic shutdown before anything else', () => {
+		expect(
+			evaluateBootedSimulatorIdle({
+				...BASE_INPUT,
+				shutdownPending: true,
+				hasActiveSimulatorJob: true,
+			})
+		).toEqual({ eligible: false, status: 'shutting-down' });
 	});
 
 	it('validates custom minutes input and formats protection labels', () => {
@@ -352,10 +273,8 @@ describe('simulator idle shutdown protocol', () => {
 		expect(parseIdleShutdownMinutesInput('0').error).toBeDefined();
 		expect(parseIdleShutdownMinutesInput('1441').error).toBeDefined();
 		expect(parseIdleShutdownMinutesInput('abc').error).toBeDefined();
-		expect(idleProtectionLabel('lane-metro')).toBe('Active lane Metro');
-		expect(idleProtectionLabel('connected-session')).toBe(
-			'Connected app session'
-		);
+		expect(idleProtectionLabel('lane-starting')).toBe('Lane starting');
+		expect(idleProtectionLabel('kept-awake')).toBe('Kept awake');
 	});
 
 	it('validates wire state shape strictly', () => {
@@ -364,16 +283,29 @@ describe('simulator idle shutdown protocol', () => {
 				revision: 1,
 				updatedAt: 1_000,
 				settings: DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
+				keepAwake: [UDID],
 				byDevice: {
 					[UDID]: {
 						udid: UDID,
 						lastActivityAt: 500,
-						status: 'idle',
-						idleUntilAt: 500 + 30 * MINUTE,
+						status: 'warning',
+						shutdownAt: 500 + 35 * MINUTE,
+						heldVia: 'lane',
 					},
 				},
 				recentEvents: [],
 			})
-		).toMatchObject({ revision: 1 });
+		).toMatchObject({ revision: 1, keepAwake: [UDID] });
+		expect(
+			simulatorKeepAwakeRequestSchema.safeParse({
+				udid: 'not-a-udid',
+				keepAwake: true,
+			}).success
+		).toBe(false);
+		expect(
+			keepAwakeSimulatorsSchema.safeParse(
+				Array.from({ length: MAX_KEEP_AWAKE_SIMULATORS + 1 }, () => UDID)
+			).success
+		).toBe(false);
 	});
 });

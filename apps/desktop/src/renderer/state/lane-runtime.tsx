@@ -53,6 +53,7 @@ function laneOperationSubject(operation: LaneOperation): string {
 		case 'lane.remove-repository':
 			return `${operation.kind}:${operation.repositoryRoot}`;
 		case 'lane.refresh':
+		case 'lane.set-pick-order':
 		case 'lane.add-repository':
 			return operation.kind;
 	}

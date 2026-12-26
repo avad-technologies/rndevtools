@@ -3,6 +3,7 @@ import { errorText } from '@/lib/runtime-action';
 import { formatHoldDuration } from '../../shared/device-hold';
 import {
 	DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
+	IDLE_SHUTDOWN_WARNING_MS,
 	type IdleSimulatorDeviceStatus,
 	type IdleSimulatorShutdownSettings,
 	type IdleSimulatorShutdownState,
@@ -22,6 +23,7 @@ const EMPTY_STATE: IdleSimulatorShutdownState = {
 	revision: 0,
 	updatedAt: 0,
 	settings: DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
+	keepAwake: [],
 	byDevice: {},
 	recentEvents: [],
 };
@@ -34,7 +36,9 @@ function resolveBridge(): SimulatorIdleShutdownBridge | null {
 	if (
 		typeof candidate?.getIdleSimulatorShutdownState === 'function' &&
 		typeof candidate.subscribeIdleSimulatorShutdownState === 'function' &&
-		typeof candidate.setIdleSimulatorShutdownSettings === 'function'
+		typeof candidate.setIdleSimulatorShutdownSettings === 'function' &&
+		typeof candidate.setSimulatorKeepAwake === 'function' &&
+		typeof candidate.markSimulatorInUse === 'function'
 	) {
 		return candidate as SimulatorIdleShutdownBridge;
 	}
@@ -133,6 +137,41 @@ export async function updateIdleSimulatorShutdownSettings(
 	}
 }
 
+/** Applies a change main answers with its new state; false when it failed. */
+async function applyChange(
+	change: (
+		target: SimulatorIdleShutdownBridge
+	) => Promise<IdleSimulatorShutdownState>
+): Promise<boolean> {
+	if (!bridge) return false;
+	try {
+		const next = await change(bridge);
+		publish(
+			next.revision >= snapshot.state.revision
+				? { state: next, error: null }
+				: { error: null }
+		);
+		return true;
+	} catch (error) {
+		publish({ error: errorText(error) });
+		return false;
+	}
+}
+
+export function setSimulatorKeepAwake(
+	udid: string,
+	keepAwake: boolean
+): Promise<boolean> {
+	return applyChange((target) =>
+		target.setSimulatorKeepAwake({ udid, keepAwake })
+	);
+}
+
+/** Someone still uses this Simulator: its idle timeout starts over. */
+export function markSimulatorInUse(udid: string): Promise<boolean> {
+	return applyChange((target) => target.markSimulatorInUse(udid));
+}
+
 function subscribe(listener: () => void): () => void {
 	listeners.add(listener);
 	return () => {
@@ -145,36 +184,67 @@ export function useIdleSimulatorShutdown(): IdleSimulatorShutdownSnapshot {
 	return useSyncExternalStore(subscribe, read, read);
 }
 
+export function isSimulatorKeptAwake(
+	{ keepAwake }: Pick<IdleSimulatorShutdownState, 'keepAwake'>,
+	udid: string
+): boolean {
+	return keepAwake.includes(udid.toUpperCase());
+}
+
+/** The Simulators about to shut down for inactivity, the next one first. */
+export function warnedSimulators({
+	byDevice,
+}: Pick<IdleSimulatorShutdownState, 'byDevice'>): (IdleSimulatorDeviceStatus & {
+	shutdownAt: number;
+})[] {
+	return Object.values(byDevice)
+		.flatMap((device) =>
+			device.status === 'warning' && device.shutdownAt !== undefined
+				? [{ ...device, shutdownAt: device.shutdownAt }]
+				: []
+		)
+		.sort((left, right) => left.shutdownAt - right.shutdownAt);
+}
+
+/** `in 4 min`, or `now` once the time has come. */
+export function shutdownCountdown(shutdownAt: number, now: number): string {
+	return shutdownAt > now
+		? `in ${formatHoldDuration(shutdownAt - now)}`
+		: 'now';
+}
+
 /** Human-readable idle auto-shutdown status for one Simulator in Fleet TargetDetail. */
 export function idleShutdownDeviceSummary(
-	settings: IdleSimulatorShutdownSettings,
-	deviceStatus: IdleSimulatorDeviceStatus | undefined,
-	isBooted: boolean,
+	state: Pick<
+		IdleSimulatorShutdownState,
+		'settings' | 'keepAwake' | 'byDevice'
+	>,
+	udid: string,
 	now: number
 ): string {
+	const { settings, byDevice } = state;
 	if (!settings.enabled) return 'Off';
-	if (!isBooted) return `After ${settings.timeoutMinutes} min when booted`;
-	if (!deviceStatus) return `Monitoring (${settings.timeoutMinutes} min)`;
-	if (deviceStatus.status === 'shutting-down') {
-		return 'Shutting down for inactivity…';
+	const device = byDevice[udid];
+	if (!device) {
+		return isSimulatorKeptAwake(state, udid)
+			? 'Never · kept awake'
+			: `After ${settings.timeoutMinutes} min without use`;
 	}
-	if (deviceStatus.status === 'protected') {
-		const reason = deviceStatus.protectionReason
-			? idleProtectionLabel(deviceStatus.protectionReason)
-			: 'Active';
-		return `Protected · ${reason}`;
+	if (device.status === 'shutting-down') return 'Shutting down…';
+	if (device.status === 'protected') {
+		return device.protectionReason === 'kept-awake'
+			? 'Never · kept awake'
+			: `Not now · ${device.protectionReason ? idleProtectionLabel(device.protectionReason) : 'In use'}`;
 	}
-	const remainingMs =
-		deviceStatus.idleUntilAt === undefined
+	// The warning before a shutdown is still ahead, even once the timeout is over.
+	const shutdownAt =
+		device.shutdownAt ??
+		(device.idleUntilAt === undefined
 			? undefined
-			: Math.max(0, deviceStatus.idleUntilAt - now);
-	const base =
-		remainingMs === undefined
-			? `Idle (${settings.timeoutMinutes} min limit)`
-			: remainingMs === 0
-				? 'Eligible on next sweep'
-				: `Shuts down in ${formatHoldDuration(remainingMs)} if idle`;
-	return deviceStatus.deadHoldPresent ? `${base} · stale hold` : base;
+			: Math.max(device.idleUntilAt, now) + IDLE_SHUTDOWN_WARNING_MS);
+	return shutdownAt === undefined
+		? `After ${settings.timeoutMinutes} min without use`
+		: `Shuts down ${shutdownCountdown(shutdownAt, now)} unless used`;
 }
 
 /** Compact header pill text for the Settings surface. */

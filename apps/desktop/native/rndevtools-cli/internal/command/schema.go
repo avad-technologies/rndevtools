@@ -169,6 +169,7 @@ func Validate(encoded json.RawMessage, expectedKind protocol.Command) error {
 		var value struct {
 			Kind   string  `json:"kind"`
 			UDID   string  `json:"udid"`
+			Wake   *bool   `json:"wake,omitempty"`
 			Format *string `json:"format,omitempty"`
 			Name   *string `json:"name,omitempty"`
 		}

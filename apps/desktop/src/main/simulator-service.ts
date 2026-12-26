@@ -1446,18 +1446,17 @@ export class SimulatorService {
 			await this.#refreshInventory(signal);
 			return undefined;
 		}
-		if (action.kind === 'device.erase') {
+		if (action.kind === 'device.erase' || action.kind === 'device.delete') {
+			const erase = action.kind === 'device.erase';
 			if (device.state !== 'shutdown') {
-				throw new Error('Simulator must be shut down before it can be erased.');
+				throw new Error(
+					`Simulator must be shut down before it can be ${erase ? 'erased' : 'deleted'}.`
+				);
 			}
-			await this.#run(['erase', action.udid], signal, { timeoutMs: 120_000 });
-			this.#appsByDevice.delete(action.udid);
-			this.#diskByDevice.delete(action.udid);
-			await this.#refreshInventory(signal);
-			return undefined;
-		}
-		if (action.kind === 'device.delete') {
-			await this.#run(['delete', action.udid], signal, { timeoutMs: 120_000 });
+			context.assertLifecycleOwnership?.();
+			await this.#run([erase ? 'erase' : 'delete', action.udid], signal, {
+				timeoutMs: 120_000,
+			});
 			this.#appsByDevice.delete(action.udid);
 			this.#diskByDevice.delete(action.udid);
 			await this.#refreshInventory(signal);

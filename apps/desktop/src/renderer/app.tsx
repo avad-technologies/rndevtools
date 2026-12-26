@@ -28,6 +28,7 @@ import {
 } from 'react';
 import { PanelErrorBoundary } from '@/components/error-boundary';
 import { GetStartedCard, useGetStarted } from '@/components/get-started';
+import { IdleShutdownNotice } from '@/components/idle-shutdown-notice';
 import { SetupFlow } from '@/components/setup-flow';
 import { ActionNotice, StatusPill } from '@/components/status-ui';
 import { UpdateButton } from '@/components/update-button';
@@ -471,6 +472,7 @@ export function App() {
 				) : null}
 				<main className="desktop-main">
 					<div className="desktop-content">
+						<IdleShutdownNotice />
 						{route.workspace === 'simulator' ? (
 							<SimulatorContent
 								activeTool={route.simulatorTool}
@@ -1207,11 +1209,11 @@ function AppTrafficBanner() {
 	return (
 		<section
 			aria-label="App traffic"
-			className={`offline-banner app-traffic-banner is-${banner.tone}`}
+			className={`offline-banner action-banner is-${banner.tone}`}
 		>
 			<DatabaseZap aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-			<strong className="app-traffic-banner-text">{banner.text}</strong>
-			<span className="app-traffic-banner-actions">
+			<strong className="action-banner-text">{banner.text}</strong>
+			<span className="action-banner-actions">
 				<Button
 					size="sm"
 					variant="ghost"

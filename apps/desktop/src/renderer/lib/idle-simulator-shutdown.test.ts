@@ -1,11 +1,43 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
+	type IdleSimulatorDeviceStatus,
+	type IdleSimulatorShutdownState,
+	type SimulatorIdleShutdownBridge,
+} from '../../shared/simulator-idle-shutdown-protocol';
 import {
 	idleShutdownDeviceSummary,
 	idleShutdownStatusPill,
+	isSimulatorKeptAwake,
+	markSimulatorInUse,
+	setSimulatorKeepAwake,
+	shutdownCountdown,
+	startIdleSimulatorShutdown,
+	warnedSimulators,
 } from './idle-simulator-shutdown';
 
-const UDID = '11111111-2222-3333-4444-555555555555';
+const UDID = 'AAAAAAAA-2222-3333-4444-555555555555';
+const OTHER_UDID = 'BBBBBBBB-2222-3333-4444-555555555555';
 const MINUTE = 60_000;
+
+function makeState(
+	device?: Partial<IdleSimulatorDeviceStatus>,
+	overrides: Partial<IdleSimulatorShutdownState> = {}
+): IdleSimulatorShutdownState {
+	return {
+		revision: 1,
+		updatedAt: 0,
+		settings: DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
+		keepAwake: [],
+		byDevice: device
+			? {
+					[UDID]: { udid: UDID, lastActivityAt: 0, status: 'idle', ...device },
+				}
+			: {},
+		recentEvents: [],
+		...overrides,
+	};
+}
 
 describe('idle simulator shutdown presentation helpers', () => {
 	it('formats the Settings status pill for enabled and disabled states', () => {
@@ -17,70 +49,115 @@ describe('idle simulator shutdown presentation helpers', () => {
 		).toEqual({ label: 'Off', tone: 'default' });
 	});
 
-	it('describes per-device idle protection, countdown, and shutdown states clearly', () => {
-		const enabled = { enabled: true, timeoutMinutes: 30 };
+	it('describes when each Simulator shuts down, and why it does not', () => {
+		const summary = (state: IdleSimulatorShutdownState, minutes: number) =>
+			idleShutdownDeviceSummary(state, UDID, minutes * MINUTE);
 		expect(
-			idleShutdownDeviceSummary(
-				{ enabled: false, timeoutMinutes: 30 },
-				undefined,
-				true,
-				10 * MINUTE
+			summary(
+				makeState(undefined, {
+					settings: { enabled: false, timeoutMinutes: 30 },
+				}),
+				10
 			)
 		).toBe('Off');
+		expect(summary(makeState(), 10)).toBe('After 30 min without use');
+		expect(summary(makeState(undefined, { keepAwake: [UDID] }), 10)).toBe(
+			'Never · kept awake'
+		);
 		expect(
-			idleShutdownDeviceSummary(enabled, undefined, false, 10 * MINUTE)
-		).toBe('After 30 min when booted');
-		expect(
-			idleShutdownDeviceSummary(
-				enabled,
-				{
-					udid: UDID,
-					lastActivityAt: 0,
-					status: 'protected',
-					protectionReason: 'lane-metro',
-				},
-				true,
-				10 * MINUTE
+			summary(
+				makeState({ status: 'protected', protectionReason: 'kept-awake' }),
+				10
 			)
-		).toBe('Protected · Active lane Metro');
+		).toBe('Never · kept awake');
 		expect(
-			idleShutdownDeviceSummary(
-				enabled,
-				{
-					udid: UDID,
-					lastActivityAt: 0,
-					status: 'idle',
-					idleUntilAt: 30 * MINUTE,
-				},
-				true,
-				12 * MINUTE
+			summary(
+				makeState({ status: 'protected', protectionReason: 'active-job' }),
+				10
 			)
-		).toBe('Shuts down in 18 min if idle');
+		).toBe('Not now · Simulator job running');
+		// The warning comes at 30 min, the shutdown 5 min later.
+		expect(summary(makeState({ idleUntilAt: 30 * MINUTE }), 12)).toBe(
+			'Shuts down in 23 min unless used'
+		);
+		// Not announced yet, though its timeout is over.
+		expect(summary(makeState({ idleUntilAt: 30 * MINUTE }), 40)).toBe(
+			'Shuts down in 5 min unless used'
+		);
 		expect(
-			idleShutdownDeviceSummary(
-				enabled,
-				{
-					udid: UDID,
-					lastActivityAt: 0,
-					status: 'idle',
-					idleUntilAt: 30 * MINUTE,
-					deadHoldPresent: true,
-				},
-				true,
-				31 * MINUTE
-			)
-		).toBe('Eligible on next sweep · stale hold');
+			summary(makeState({ status: 'warning', shutdownAt: 35 * MINUTE }), 31)
+		).toBe('Shuts down in 4 min unless used');
 		expect(
-			idleShutdownDeviceSummary(
-				enabled,
-				{
-					udid: UDID,
-					lastActivityAt: 0,
-					status: 'shutting-down',
-				},
-				true,
-				31 * MINUTE
-			)
-		).toBe('Shutting down for inactivity…');
+			summary(makeState({ status: 'warning', shutdownAt: 35 * MINUTE }), 40)
+		).toBe('Shuts down now unless used');
+		expect(summary(makeState({ status: 'shutting-down' }), 31)).toBe(
+			'Shutting down…'
+		);
+	});
+
+	it('lists only announced shutdowns, the next one first', () => {
+		const state = makeState({ status: 'warning', shutdownAt: 9 * MINUTE }, {});
+		state.byDevice[OTHER_UDID] = {
+			udid: OTHER_UDID,
+			lastActivityAt: 0,
+			status: 'warning',
+			shutdownAt: 4 * MINUTE,
+			heldVia: 'lane',
+		};
+		expect(warnedSimulators(state).map(({ udid }) => udid)).toEqual([
+			OTHER_UDID,
+			UDID,
+		]);
+		expect(
+			warnedSimulators(makeState({ status: 'idle', shutdownAt: MINUTE }))
+		).toEqual([]);
+		expect(shutdownCountdown(MINUTE, 0)).toBe('in 1 min');
+		expect(shutdownCountdown(MINUTE, MINUTE)).toBe('now');
+	});
+
+	it('matches kept-awake Simulators whatever the case of their identifier', () => {
+		const state = makeState(undefined, { keepAwake: [UDID] });
+		expect(isSimulatorKeptAwake(state, UDID.toLowerCase())).toBe(true);
+		expect(isSimulatorKeptAwake(state, OTHER_UDID)).toBe(false);
+	});
+});
+
+describe('idle simulator shutdown requests', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	function connect() {
+		const bridge = {
+			getIdleSimulatorShutdownState: vi.fn(async () => makeState()),
+			subscribeIdleSimulatorShutdownState: vi.fn(() => () => undefined),
+			setIdleSimulatorShutdownSettings: vi.fn(async () => makeState()),
+			setSimulatorKeepAwake: vi.fn(async () =>
+				makeState(undefined, { keepAwake: [UDID] })
+			),
+			markSimulatorInUse: vi.fn(async () => makeState()),
+		} satisfies SimulatorIdleShutdownBridge;
+		vi.stubGlobal('window', { rnDevtools: bridge });
+		startIdleSimulatorShutdown();
+		return bridge;
+	}
+
+	it('sends keep-awake and in-use requests, and reports a refused one', async () => {
+		const bridge = connect();
+		await expect(setSimulatorKeepAwake(UDID, true)).resolves.toBe(true);
+		expect(bridge.setSimulatorKeepAwake).toHaveBeenCalledWith({
+			udid: UDID,
+			keepAwake: true,
+		});
+		await expect(markSimulatorInUse(UDID)).resolves.toBe(true);
+		expect(bridge.markSimulatorInUse).toHaveBeenCalledWith(UDID);
+
+		bridge.setSimulatorKeepAwake.mockRejectedValueOnce(new Error('Disk full'));
+		await expect(setSimulatorKeepAwake(UDID, false)).resolves.toBe(false);
+	});
+
+	it('sends nothing without the desktop bridge', async () => {
+		vi.stubGlobal('window', {});
+		startIdleSimulatorShutdown();
+		await expect(setSimulatorKeepAwake(UDID, true)).resolves.toBe(false);
+		await expect(markSimulatorInUse(UDID)).resolves.toBe(false);
 	});
 });

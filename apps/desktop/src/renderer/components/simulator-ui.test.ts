@@ -1,7 +1,7 @@
 import { createElement, Fragment, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { DenseVirtualList } from './simulator-ui';
+import { DenseVirtualList, limitSelection } from './simulator-ui';
 
 type ListViewProps = {
 	items: readonly object[];
@@ -54,5 +54,15 @@ describe('DenseVirtualList', () => {
 		expect(first).toContain(before);
 		expect(second).toContain(after);
 		expect(first).toHaveLength(second?.length ?? 0);
+	});
+});
+
+describe('limitSelection', () => {
+	it('keeps a full selection when a newly picked row sorts ahead of it', () => {
+		const full = Array.from({ length: 20 }, (_, i) => `device-${i + 1}`);
+		expect(limitSelection(full, ['device-0', ...full], 20)).toEqual(full);
+		expect(limitSelection(full, full.slice(1), 20)).toEqual(full.slice(1));
+		expect(limitSelection(full, [], 20)).toEqual([]);
+		expect(limitSelection([], [...full, 'device-21'], 20)).toEqual(full);
 	});
 });

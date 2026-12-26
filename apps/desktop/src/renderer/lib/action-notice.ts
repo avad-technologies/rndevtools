@@ -52,6 +52,8 @@ const SIMULATOR_TOOL_NOTICES: Partial<
 	lanes: ['lanes', 'supabase'],
 	// The fleet detail pane launches and stops lanes and their stacks, too.
 	fleet: ['simulator', 'lanes', 'supabase'],
+	// The order new lanes pick Simulators in is saved through the lane runtime.
+	settings: ['simulator', 'lanes'],
 };
 
 /** The runtimes whose notices the active workspace and tool show. */

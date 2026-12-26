@@ -18,7 +18,8 @@ The 0.3.0 desktop adds Android and in-app updates. If you have the original
 - **Android emulators.** Start a local virtual device, install a development APK, and control it from the desktop, CLI or MCP. Each worktree has its own emulator and Metro port.
 - **Desktop updates.** Click **Update available** at the bottom left to verify and install a new release.
 - **Parallel Simulator lanes.** Give each worktree its own Simulator and Metro port. Reuse native builds when fingerprints match.
-- **Simulators return to the pool.** A Simulator shuts down 30 seconds after its last lane or claim is released, idle unheld Simulators shut down after 30 minutes, and holds from sessions that have gone quiet for a day are released.
+- **Simulators return to the pool.** By default, releasing the last lane or claim shuts the Simulator down after 30 seconds. Holds from sessions that have gone quiet for a day are released.
+- **Simulator management in the next preview.** RN Devtools warns after 30 idle minutes and shuts the Simulator down five minutes later. The lane stays available. **Keep awake** exempts individual devices, and **Clean up** finds old Simulators for you to review and delete.
 - **Local Supabase per worktree.** Run Postgres, REST, Auth, Storage, Realtime, and Functions locally without Docker. Inspect services, logs, and migrations. This integration is alpha.
 - **Connected app diagnostics.** Inspect network requests, console output, storage, React Query, Zustand, navigation, performance, environment, and components.
 - **Simulator automation.** Control apps, deep links, and permissions; capture screenshots and recordings; run recipes through the desktop app, bundled CLI, or MCP.

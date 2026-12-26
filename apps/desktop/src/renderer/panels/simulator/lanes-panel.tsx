@@ -38,7 +38,16 @@ import {
 	PanelNotice,
 	StatusPill,
 } from '@/components/ui';
-import { shortPath } from '@/simulator/fleet-model';
+import {
+	isSimulatorKeptAwake,
+	useIdleSimulatorShutdown,
+} from '@/lib/idle-simulator-shutdown';
+import {
+	laneDeviceState,
+	laneLaunchPendingMessage,
+	shortPath,
+	stopLaneDescription,
+} from '@/simulator/fleet-model';
 import {
 	type LaneBackendChoice,
 	laneBackendSelect,
@@ -78,7 +87,10 @@ import type {
 	LaneView,
 	LaneWorktree,
 } from '../../../shared/lane-protocol';
-import { laneDevClientLaunchUrl } from '../../../shared/lane-protocol';
+import {
+	inPickOrder,
+	laneDevClientLaunchUrl,
+} from '../../../shared/lane-protocol';
 import type { SimulatorDevice } from '../../../shared/simulator-protocol';
 import type { SlimmingProfile } from '../../../shared/slimming-protocol';
 import {
@@ -113,13 +125,16 @@ export function defaultLaneWorktree(
  */
 export function laneDeviceOptions(
 	devices: readonly SimulatorDevice[],
-	lanes: readonly Lane[]
+	lanes: readonly Lane[],
+	pickOrder?: readonly string[]
 ): Array<{ device: SimulatorDevice; disabledReason?: string }> {
 	const laneByUdid = new Map(
 		lanes.map((lane) => [lane.simulatorUdid.toUpperCase(), lane])
 	);
-	return devices
-		.filter((device) => device.isAvailable)
+	return inPickOrder(
+		devices.filter((device) => device.isAvailable),
+		pickOrder
+	)
 		.map((device) => {
 			const lane = laneByUdid.get(device.udid.toUpperCase());
 			return lane
@@ -131,8 +146,7 @@ export function laneDeviceOptions(
 				Number(Boolean(left.disabledReason)) -
 					Number(Boolean(right.disabledReason)) ||
 				Number(right.device.state === 'shutdown') -
-					Number(left.device.state === 'shutdown') ||
-				left.device.name.localeCompare(right.device.name)
+					Number(left.device.state === 'shutdown')
 		);
 }
 
@@ -230,7 +244,10 @@ export function LanesPanel() {
 		void lanes.runOperation(
 			{ kind: 'lane.launch', laneId: lane.id },
 			{
-				pendingMessage: `Waiting for Metro on :${lane.port}…`,
+				pendingMessage: laneLaunchPendingMessage(
+					lane,
+					deviceByUdid.get(lane.simulatorUdid.toUpperCase())
+				),
 				successMessage: `${lane.branch} launched on ${deviceByUdid.get(lane.simulatorUdid.toUpperCase())?.name ?? 'its Simulator'}.`,
 			}
 		);
@@ -387,6 +404,7 @@ export function LanesPanel() {
 					environments={lanes.state.environments}
 					isBusy={lanes.pendingOperation === 'lane.start'}
 					lanes={lanes.state.lanes}
+					pickOrder={lanes.state.pickOrder}
 					slimProfiles={
 						slimming.state.helper.status === 'available'
 							? slimming.state.profiles
@@ -413,11 +431,17 @@ export function LanesPanel() {
 									slim: Boolean(input.slimProfileId),
 									backend: startsBackend,
 								}),
-								successMessage: 'Lane started.',
+								// An automatic start may return a device request if another
+								// lane took the last free Simulator while the form was open.
+								...(input.simulatorUdid
+									? { successMessage: 'Lane started.' }
+									: {}),
 							}
 						);
 						if (receipt?.completed && receipt.lane) {
 							setSelectedLaneId(receipt.lane.id);
+						}
+						if (receipt?.completed && (receipt.lane || receipt.deviceRequest)) {
 							setShowStart(false);
 						}
 					}}
@@ -449,6 +473,7 @@ export function LanesPanel() {
 									devices={simulator.state.devices}
 									isBusy={lanes.pendingOperation !== null}
 									lanes={lanes.state.lanes}
+									pickOrder={lanes.state.pickOrder}
 									request={request}
 									onDecide={async (decision, simulatorUdid) => {
 										const receipt = await lanes.runOperation(
@@ -525,7 +550,7 @@ export function LanesPanel() {
 													<div className="lane-row-meta">
 														<span className="lane-row-device">
 															{device?.name ?? lane.simulatorUdid}
-															{device ? ` · ${device.state}` : ''}
+															{device ? ` · ${laneDeviceState(device)}` : ''}
 														</span>
 														<span className="lane-row-badges">
 															{lane.agent ? (
@@ -596,6 +621,7 @@ function StartLaneForm({
 	devices,
 	environments,
 	lanes,
+	pickOrder,
 	slimProfiles,
 	slimUnavailableReason,
 	supabase,
@@ -608,6 +634,7 @@ function StartLaneForm({
 	devices: readonly SimulatorDevice[];
 	environments: readonly LaneEnvironment[];
 	lanes: readonly Lane[];
+	pickOrder: readonly string[] | undefined;
 	slimProfiles: readonly SlimmingProfile[];
 	/** Why the slim select is disabled, when it is. */
 	slimUnavailableReason: string | undefined;
@@ -617,7 +644,7 @@ function StartLaneForm({
 	onStart: (
 		input: {
 			worktreePath: string;
-			simulatorUdid: string;
+			simulatorUdid?: string;
 			environment: string;
 			launch: boolean;
 			slimProfileId?: string;
@@ -630,7 +657,10 @@ function StartLaneForm({
 	const [worktreePath, setWorktreePath] = useState(() =>
 		defaultLaneWorktree(worktrees)
 	);
+	// Keep an empty selection distinct from automatic. Losing an explicit
+	// choice during a refresh must never authorize a different Simulator.
 	const [udid, setUdid] = useState(initialUdid);
+	const automatic = udid === 'auto';
 	const [launch, setLaunch] = useState(true);
 	const { holdForSimulator } = useAgentRuntime();
 	const [environmentId, setEnvironmentId] = useState(
@@ -641,8 +671,8 @@ function StartLaneForm({
 		useState<LaneBackendChoice>('default');
 	const backendHintId = useId();
 	const options = useMemo(
-		() => laneDeviceOptions(devices, lanes),
-		[devices, lanes]
+		() => laneDeviceOptions(devices, lanes, pickOrder),
+		[devices, lanes, pickOrder]
 	);
 	const environment = environments.find(
 		(candidate) => candidate.id === environmentId
@@ -680,20 +710,29 @@ function StartLaneForm({
 	useEffect(() => {
 		if (
 			udid &&
+			!automatic &&
 			!options.some(
 				(option) => option.device.udid === udid && !option.disabledReason
 			)
 		) {
 			setUdid('');
 		}
-	}, [options, udid]);
+	}, [options, udid, automatic]);
 
 	const chosen = options.find((option) => option.device.udid === udid);
-	const held = Boolean(udid && holdForSimulator(udid));
+	const held = Boolean(chosen && holdForSimulator(udid));
+	const hasFreeDevice = options.some(
+		({ device, disabledReason }) =>
+			device.state === 'shutdown' &&
+			!disabledReason &&
+			!holdForSimulator(device.udid)
+	);
 	const canStart =
 		!isBusy &&
 		Boolean(worktree && !worktree.laneId) &&
-		Boolean(chosen && !chosen.disabledReason && !held) &&
+		(automatic
+			? hasFreeDevice
+			: Boolean(chosen && !chosen.disabledReason && !held)) &&
 		Boolean(environment);
 
 	return (
@@ -705,7 +744,7 @@ function StartLaneForm({
 				void onStart(
 					{
 						worktreePath,
-						simulatorUdid: udid,
+						...(automatic ? {} : { simulatorUdid: udid }),
 						environment: environmentId,
 						launch,
 						...(slimProfileId && !slimUnavailableReason
@@ -763,6 +802,10 @@ function StartLaneForm({
 						>
 							<NativeSelect.Option value="">
 								Choose a Simulator
+							</NativeSelect.Option>
+							<NativeSelect.Option value="auto" disabled={!hasFreeDevice}>
+								Automatic ·{' '}
+								{hasFreeDevice ? 'first free Simulator' : 'no free Simulator'}
 							</NativeSelect.Option>
 							{options.map(({ device, disabledReason }) => (
 								<NativeSelect.Option
@@ -874,6 +917,13 @@ function StartLaneForm({
 					<FolderPlus className="h-3.5 w-3.5" /> Track repository
 				</Button>
 			</div>
+			{automatic ? (
+				<p className="sim-inline-note" role="status">
+					{hasFreeDevice
+						? 'Uses the first free, shut-down Simulator in the order set in Settings.'
+						: 'No free, shut-down Simulator is available. Choose a specific device or wait for one to become free.'}
+				</p>
+			) : null}
 			{held ? (
 				<p className="sim-inline-note is-warning" role="status">
 					Another session holds this Simulator. Choose a different device.
@@ -913,7 +963,7 @@ function StartLaneForm({
 				<InfoPopover label="Starting a lane">
 					RN Devtools starts the Simulator and reserves a port for Metro. Clear
 					Launch app to install a cached client first. A lane never builds your
-					app. Applying a SimSlim profile requires confirmation.
+					app. Choosing a SimSlim profile applies it before Metro starts.
 				</InfoPopover>
 			</p>
 		</form>
@@ -921,7 +971,7 @@ function StartLaneForm({
 }
 
 /**
- * An agent ran `lane up` without a Simulator and none was free. Agents cannot
+ * A lane start named no Simulator and none was free. Agents cannot
  * create Simulators, so the user settles it here: start the lane on an
  * existing device (another session's hold is respected), on a fresh
  * clone of one, or drop the request. A failed attempt leaves the card up with
@@ -931,12 +981,14 @@ function DeviceRequestCard({
 	request,
 	devices,
 	lanes,
+	pickOrder,
 	isBusy,
 	onDecide,
 }: {
 	request: LaneDeviceRequest;
 	devices: readonly SimulatorDevice[];
 	lanes: readonly Lane[];
+	pickOrder: readonly string[] | undefined;
 	isBusy: boolean;
 	onDecide: (
 		decision: 'use' | 'clone' | 'dismiss',
@@ -945,8 +997,8 @@ function DeviceRequestCard({
 }) {
 	const { holdForSimulator } = useAgentRuntime();
 	const options = useMemo(
-		() => laneDeviceOptions(devices, lanes),
-		[devices, lanes]
+		() => laneDeviceOptions(devices, lanes, pickOrder),
+		[devices, lanes, pickOrder]
 	);
 	const [udid, setUdid] = useState('');
 	useEffect(() => {
@@ -958,10 +1010,6 @@ function DeviceRequestCard({
 	const starting = request.status === 'starting';
 	const hold = udid ? holdForSimulator(udid) : undefined;
 	const blocked = !decideDeviceAccess(hold, request.agent, Date.now()).allowed;
-	const who =
-		request.agent === undefined
-			? 'An agent'
-			: `A ${request.agent.kind} session (${request.agent.sessionId})`;
 	return (
 		<PanelNotice
 			title={
@@ -971,7 +1019,10 @@ function DeviceRequestCard({
 			}
 			tone={starting ? 'info' : 'warning'}
 		>
-			{who} asked to run <code>{request.branch}</code>
+			{request.agent
+				? `A ${request.agent.kind} session (${request.agent.sessionId}) asked to run`
+				: 'RN Devtools tried to start'}{' '}
+			<code>{request.branch}</code>
 			{request.slimProfileId ? (
 				<>
 					{' '}
@@ -1310,6 +1361,7 @@ function LaneDetail({
 	const launchUrl = lane.scheme
 		? laneDevClientLaunchUrl(lane.scheme, lane.port)
 		: undefined;
+	const { state: idleShutdown } = useIdleSimulatorShutdown();
 	const headingRef = useRef<HTMLHeadingElement>(null);
 	useEffect(() => {
 		if (!focusHeading) return;
@@ -1359,7 +1411,12 @@ function LaneDetail({
 				</Button>
 				<ConfirmAction
 					confirmLabel="Stop lane"
-					description={`Metro on port ${lane.port} stops and ${device?.name ?? 'the Simulator'} is released for another worktree. The Simulator keeps running.`}
+					description={stopLaneDescription(
+						lane,
+						device,
+						idleShutdown.settings.enabled &&
+							!isSimulatorKeptAwake(idleShutdown, lane.simulatorUdid)
+					)}
 					isDisabled={isBusy}
 					title={`Stop lane ${lane.branch}?`}
 					triggerIcon={<Square className="h-3.5 w-3.5" />}
@@ -1372,6 +1429,11 @@ function LaneDetail({
 					Check the Metro log. The owning agent can resume this lane with{' '}
 					<code>rndevtools lane --operation up</code> from the app directory
 					using the same backend policy.
+				</PanelNotice>
+			) : device?.state === 'shutdown' ? (
+				<PanelNotice title="The Simulator is asleep." tone="info">
+					The lane keeps its Simulator, port and Metro. Launch app starts the
+					Simulator again and opens the app at its first screen.
 				</PanelNotice>
 			) : null}
 			<LaneCarryOverNotice lane={lane} />
@@ -1469,7 +1531,7 @@ function LaneDetail({
 						label="Simulator"
 						value={
 							device
-								? `${device.name} · ${device.state} · ${device.udid}`
+								? `${device.name} · ${laneDeviceState(device)} · ${device.udid}`
 								: lane.simulatorUdid
 						}
 					/>

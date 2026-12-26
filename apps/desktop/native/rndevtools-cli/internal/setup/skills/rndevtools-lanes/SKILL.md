@@ -124,7 +124,8 @@ a private local socket.
   Simulators running, `simctl` picks one at random. The UDID you get back from
   `lane --operation up` is the one to pass to every later `rndevtools` call.
 - **Stop only the lanes you started.** `lane --operation down` stops the lane's
-  Metro and frees the Simulator. It does not shut the Simulator down.
+  Metro and frees the Simulator, which shuts down 30 s later unless something
+  uses or holds it first.
 - **Attribution is automatic.** The CLI forwards `CLAUDE_CODE_SESSION_ID` or
   `CODEX_THREAD_ID` on every request, so each Simulator you touch is shown with
   your session in the desktop's Agents view for 30 minutes. Other agents can
@@ -160,6 +161,23 @@ a private local socket.
   started from the desktop ends an hour after its Metro stops.
   Supported session-end hooks release at once. Run `release --all` when the
   task is finished unless the user wants the lanes left running.
+- **An unused Simulator shuts down and stays yours.** By default RN Devtools
+  warns after 30 idle minutes and shuts it down five minutes later. Your lane or
+  claim and its Metro stay. `rndevtools simulators` gives the time the user
+  set (`idleShutdown`) and when a device is due (`shutdownAt`). The idle
+  timer still runs during background previews and while Metro, a connected
+  app or a hold sits idle. For a passive preview use `capture --udid <UDID> --wake=false`.
+  RN Devtools can miss taps from another tool. During a long run with one,
+  repeat `rndevtools claim --udid <UDID>` every 20 minutes. Only the user can
+  keep a Simulator awake.
+
+  A command that needs the Simulator starts it again and reopens the lane's app at
+  its **first screen**. `capture`, `apps` and `record` then run, and their
+  `next` says so. `input`, `screen`, `elements`, `act`, `wait`, `network` and
+  `recipe` fail with `simulator_restarted` instead, because the screen they
+  were meant for is gone: capture, find your place again, then go on. A recipe
+  that can start while the Simulator is off, such as one that boots it, runs.
+  `simulator_starting` means it is still booting: retry in about 30 s.
 - **Use a single controller for each task.** Codex, Claude Code, T3 Code
   and other embedded viewers can share a lane if they can attach by UDID.
   Use `rndevtools lane --operation status --worktree "$PWD"` to find the
@@ -210,7 +228,8 @@ rndevtools lane --operation up --worktree "$PWD"      # 3. RN Devtools picks a f
 ```
 
 Leave `--udid` out unless the user named a device or wants to share one
-with an embedded viewer. A new lane selects a free shut-down device because
+with an embedded viewer. A new lane selects a free shut-down device, the
+first in the order the user set in RN Devtools › Settings, because
 a booted Simulator nobody holds can still be one a person is using. For
 an intended device, check `rndevtools agents` for holds, then pass the
 exact `--udid <UDID>`. A first dev-client launch can restart the app.
@@ -275,7 +294,9 @@ SimSlim `jobId`), `skipped` with the reason (SimSlim is off, the build is
 unsigned, the device is held by another session, the combination needs the
 user's one-time approval), or `failed`. An unknown profile id fails the whole
 `lane --operation up` before anything boots. Slimming persists across reboots
-on iOS 26, so a device slimmed once stays slim for every later lane.
+on iOS 26, so a device slimmed once stays slim for later lanes until a macOS
+update clears it: a device's `lostProfileId` in the slimming status names the
+profile to apply again.
 
 `--backend auto|off|required` decides this worktree's local Supabase.
 `auto`, the default for the `development` environment, starts the worktree's

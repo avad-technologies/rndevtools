@@ -1,7 +1,9 @@
 import {
 	SLIMMING_CONFIRMATIONS,
 	SLIMMING_EXPERIMENTAL_ACKNOWLEDGEMENT,
+	type SlimmingProfile,
 	type SlimmingSettingRequest,
+	type SlimmingSimulator,
 	type SlimmingSimulatorStatus,
 	type SlimmingState,
 } from '../../shared/slimming-protocol';
@@ -12,18 +14,6 @@ export type UnknownTupleAcknowledgement = {
 };
 
 export const MAX_BATCH_SIZE = 20;
-
-// The virtual list returns keys in display order, not selection order.
-// A new row above a full batch must never silently replace a chosen device.
-export function limitSlimmingSelection(
-	current: string[],
-	requested: string[]
-): string[] {
-	if (requested.length <= MAX_BATCH_SIZE) return requested;
-	const retained = current.filter((id) => requested.includes(id));
-	const added = requested.filter((id) => !retained.includes(id));
-	return [...retained, ...added].slice(0, MAX_BATCH_SIZE);
-}
 
 type RestoreAndDisableInput = Omit<
 	Extract<
@@ -53,6 +43,28 @@ export function managedOverrideUdids(
 		)
 		.map((status) => status.simulatorUdid)
 		.sort((left, right) => left.localeCompare(right));
+}
+
+/** The Simulators whose profile macOS cleared, by the profile to apply again. */
+export function lostSlimming({
+	profiles,
+	simulators,
+	statusBySimulator,
+}: Pick<SlimmingState, 'profiles' | 'simulators' | 'statusBySimulator'>): {
+	profile: SlimmingProfile;
+	simulators: SlimmingSimulator[];
+}[] {
+	return profiles
+		.map((profile) => ({
+			profile,
+			simulators: simulators
+				.filter(
+					({ isAvailable, udid }) =>
+						isAvailable && statusBySimulator[udid]?.lostProfileId === profile.id
+				)
+				.slice(0, MAX_BATCH_SIZE),
+		}))
+		.filter((lost) => lost.simulators.length > 0);
 }
 
 export function allSelectedCheckpointsAvailable(

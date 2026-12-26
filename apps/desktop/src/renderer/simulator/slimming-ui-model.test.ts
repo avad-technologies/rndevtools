@@ -8,7 +8,7 @@ import {
 	allSelectedCheckpointsAvailable,
 	allSelectedNeedAttention,
 	isExactExperimentalAcknowledgement,
-	limitSlimmingSelection,
+	lostSlimming,
 	managedOverrideUdids,
 	restoreAndDisableInput,
 	slimmingActionBlocks,
@@ -59,16 +59,49 @@ function unknownStatus(udid: string, key: string): SlimmingSimulatorStatus {
 	});
 }
 
-describe('Slimming renderer safety model', () => {
-	it('preserves a full batch when a newly selected row sorts ahead of it', () => {
-		const batch = Array.from({ length: 20 }, (_, i) => `device-${i + 1}`);
-		expect(limitSlimmingSelection(batch, ['device-0', ...batch])).toEqual(
-			batch
-		);
-		expect(limitSlimmingSelection(batch, [])).toEqual([]);
-		expect(limitSlimmingSelection([], [...batch, 'device-21'])).toEqual(batch);
+describe('lostSlimming', () => {
+	const profile = (id: string) => ({
+		id,
+		name: id,
+		description: '',
+		categoryIds: [],
+		experimental: true,
+	});
+	const simulator = (udid: string, isAvailable = true) => ({
+		udid,
+		name: `Example ${udid.slice(0, 4)}`,
+		state: 'shutdown' as const,
+		runtimeIdentifier: 'com.apple.CoreSimulator.SimRuntime.iOS-18-0',
+		deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16',
+		isAvailable,
 	});
 
+	it('groups what a person can apply again by profile', () => {
+		const third = 'CCCCCCCC-2222-4333-8444-555555555555';
+		const state = {
+			profiles: [profile('development'), profile('minimal')],
+			simulators: [
+				simulator(FIRST_UDID),
+				simulator(SECOND_UDID),
+				simulator(third, false),
+			],
+			statusBySimulator: {
+				[FIRST_UDID]: status(FIRST_UDID, { lostProfileId: 'minimal' }),
+				[SECOND_UDID]: status(SECOND_UDID),
+				[third]: status(third, { lostProfileId: 'development' }),
+			},
+		};
+		expect(
+			lostSlimming(state).map(({ profile: { id }, simulators }) => [
+				id,
+				simulators.map(({ udid }) => udid),
+			])
+		).toEqual([['minimal', [FIRST_UDID]]]);
+		expect(lostSlimming({ ...state, statusBySimulator: {} })).toEqual([]);
+	});
+});
+
+describe('Slimming renderer safety model', () => {
 	const { compatibility } = unknownStatus(FIRST_UDID, 'tuple-a');
 	if (!compatibility) throw new Error('Missing compatibility fixture');
 	const verified: SlimmingCompatibility = {

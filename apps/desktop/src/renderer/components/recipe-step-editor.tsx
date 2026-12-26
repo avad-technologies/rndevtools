@@ -1,5 +1,4 @@
 import { Input } from '@heroui/react/input';
-import { Switch } from '@heroui/react/switch';
 import { TextArea } from '@heroui/react/textarea';
 import { NativeSelect } from '@heroui-pro/react/native-select';
 import {
@@ -10,6 +9,7 @@ import {
 	Upload,
 } from 'lucide-react';
 import { useId, useState } from 'react';
+import { SimulatorFieldSwitch } from '@/components/simulator-switch';
 import {
 	assertFixtureSize,
 	IMAGE_MIME_TYPES,
@@ -320,7 +320,7 @@ function AppLaunchFields({
 }) {
 	return (
 		<>
-			<BooleanSwitch
+			<SimulatorFieldSwitch
 				description="Terminate an existing process before launching."
 				isSelected={action.terminateRunning}
 				label="Terminate running app"
@@ -1207,7 +1207,7 @@ function AssertFields({
 			) : null}
 			{assertion.condition === 'connected' ||
 			assertion.condition === 'camera.active' ? (
-				<BooleanSwitch
+				<SimulatorFieldSwitch
 					description="The run fails when the observed value differs."
 					isSelected={assertion.expected}
 					label="Expected active"
@@ -1225,7 +1225,7 @@ function AssertFields({
 							onChange({ ...step, assertion: { ...assertion, componentId } })
 						}
 					/>
-					<BooleanSwitch
+					<SimulatorFieldSwitch
 						description="Turn off to assert that the component is absent."
 						isSelected={assertion.expected}
 						label="Must exist"
@@ -1492,32 +1492,6 @@ function commonStepFields(step: RecipeStep): {
 		...(step.label === undefined ? {} : { label: step.label }),
 		...(step.timeoutMs === undefined ? {} : { timeoutMs: step.timeoutMs }),
 	};
-}
-
-function BooleanSwitch({
-	label,
-	description,
-	isSelected,
-	onChange,
-}: {
-	label: string;
-	description: string;
-	isSelected: boolean;
-	onChange: (selected: boolean) => void;
-}) {
-	return (
-		<Switch isSelected={isSelected} size="sm" onChange={onChange}>
-			<Switch.Content>
-				<span className="sim-switch-copy">
-					<strong>{label}</strong>
-					<small>{description}</small>
-				</span>
-			</Switch.Content>
-			<Switch.Control>
-				<Switch.Thumb />
-			</Switch.Control>
-		</Switch>
-	);
 }
 
 async function prepareFixtureFile(

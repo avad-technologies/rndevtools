@@ -41,7 +41,10 @@ import {
 	slimmingActionSchema,
 } from '../shared/slimming-protocol';
 import { waitForJob } from './job-wait';
-import { recipeRequiresRunApproval } from './recipe-policy';
+import {
+	recipeNeedsConnectedApp,
+	recipeRequiresRunApproval,
+} from './recipe-policy';
 import type { RecipeRunRecord, RecipeStore } from './recipe-store';
 import { safeErrorText } from './security';
 import {
@@ -117,21 +120,6 @@ type TargetContext = {
 
 function actionId(): string {
 	return `recipe-action-${randomUUID()}`;
-}
-
-function needsConnectedDevice(step: RecipeStep): boolean {
-	if (
-		['semantic', 'network', 'camera', 'wait-for', 'restore-point'].includes(
-			step.kind
-		)
-	) {
-		return true;
-	}
-	return (
-		step.kind === 'assert' &&
-		step.assertion.condition !== 'simulator.state' &&
-		!(step.assertion.condition === 'connected' && !step.assertion.expected)
-	);
 }
 
 function exactConnectedDevice(
@@ -701,9 +689,7 @@ export class RecipeService {
 		mutationLease: SimulatorMutationLease
 	): Promise<void> {
 		const target = runTarget(record, index);
-		const connectedRequired = [...recipe.steps, ...recipe.teardown].some(
-			needsConnectedDevice
-		);
+		const connectedRequired = recipeNeedsConnectedApp(recipe);
 		let connected: DeviceSession | undefined;
 		const context: TargetContext = {
 			index,

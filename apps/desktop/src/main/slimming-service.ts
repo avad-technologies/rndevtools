@@ -41,6 +41,7 @@ import {
 	type SimulatorMutationCoordinatorPort,
 	type SimulatorMutationLease,
 } from './simulator-mutation-coordinator';
+import { readDisabledServices } from './slimming-overrides';
 import {
 	type PendingSlimmingMutation,
 	type PersistedSlimmingSetting,
@@ -314,6 +315,7 @@ export class SlimmingService {
 	readonly #pollIntervalMs: number;
 	readonly #mutationCoordinator: SimulatorMutationCoordinatorPort;
 	readonly #deviceAccess: DeviceAccessPort | undefined;
+	readonly #readDisabledServices: typeof readDisabledServices;
 	readonly #listeners = new Set<SlimmingListener>();
 	readonly #jobs: InternalJob[] = [];
 	readonly #tasks = new Set<Promise<void>>();
@@ -343,6 +345,7 @@ export class SlimmingService {
 		helper = new SimHelperClient({ resourceDirectory, appVersion }),
 		mutationCoordinator = new SimulatorMutationCoordinator(),
 		deviceAccess,
+		readDisabledServices: readOverrides = readDisabledServices,
 		pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
 		now = Date.now,
 	}: {
@@ -357,12 +360,15 @@ export class SlimmingService {
 		 * session holds is refused for every caller, agent or GUI alike.
 		 */
 		deviceAccess?: DeviceAccessPort;
+		/** What is off on a Simulator the helper cannot ask, since it is off too. */
+		readDisabledServices?: typeof readDisabledServices;
 		pollIntervalMs?: number;
 		now?: () => number;
 	}) {
 		this.#helper = helper;
 		this.#mutationCoordinator = mutationCoordinator;
 		this.#deviceAccess = deviceAccess;
+		this.#readDisabledServices = readOverrides;
 		this.#persistence = new SlimmingPersistence(persistenceDirectory);
 		this.#appVersion = appVersion;
 		this.#mutationUnavailableReason = mutationUnavailableReason;
@@ -389,10 +395,22 @@ export class SlimmingService {
 	}
 
 	getState(): SlimmingState {
-		return slimmingStateSchema.parse({
+		const state = slimmingStateSchema.parse({
 			...this.#state,
 			jobs: this.#jobs.map((job) => job.public),
 		});
+		// A setting change or interrupted apply takes effect immediately, even
+		// when a poll that saw a missing profile has not finished yet.
+		for (const status of Object.values(state.statusBySimulator)) {
+			if (
+				status.lostProfileId &&
+				(!state.setting.experimentalMutationsEnabled ||
+					status.condition === 'needs-attention')
+			) {
+				status.lostProfileId = undefined;
+			}
+		}
+		return state;
 	}
 
 	subscribe(listener: SlimmingListener): () => void {
@@ -1641,6 +1659,9 @@ export class SlimmingService {
 			...(previous?.compatibility
 				? { compatibility: previous.compatibility }
 				: {}),
+			...(previous?.lostProfileId && managedDisabledServiceIds.length === 0
+				? { lostProfileId: previous.lostProfileId }
+				: {}),
 		};
 		return { ...partial, condition: conditionForStatus(partial) };
 	}
@@ -2177,6 +2198,7 @@ export class SlimmingService {
 	async #refreshStatuses(devices: SimHelperDevice[]): Promise<void> {
 		const next: Record<string, SlimmingSimulatorStatus> = {};
 		const probeProfileId = this.#state.profiles[0]?.id;
+		const before = { ...this.#state.statusBySimulator };
 		for (let index = 0; index < devices.length; index += 4) {
 			const group = devices.slice(index, index + 4);
 			const results = await Promise.allSettled(
@@ -2233,8 +2255,63 @@ export class SlimmingService {
 					};
 				}
 			}
+			await Promise.all(
+				group.map(async (device) => {
+					const status = next[device.id];
+					// Only a shut-down device can be assessed from the file alone.
+					// A failed live inspection or a boot in progress stays unknown.
+					if (
+						!status ||
+						(status.condition === 'unknown' &&
+							mapDeviceState(device.state) !== 'shutdown')
+					)
+						return;
+					const lost = await this.#lostProfileId(
+						status,
+						this.#state.operationsBySimulator[device.id]
+					);
+					if (lost) status.lostProfileId = lost;
+				})
+			);
+		}
+		// A job can finish during any of the reads above. It replaces the
+		// whole status, so keep its newer verification, counts and checkpoint.
+		for (const udid of Object.keys(next)) {
+			const current = this.#state.statusBySimulator[udid];
+			if (current && current !== before[udid]) next[udid] = current;
 		}
 		this.#state.statusBySimulator = next;
+	}
+
+	/**
+	 * See `lostProfileId` on the status. A profile that is only partly gone is
+	 * not lost, and nobody expects one while SimSlim is off.
+	 */
+	async #lostProfileId(
+		{ condition, managedDisabledCount, simulatorUdid }: SlimmingSimulatorStatus,
+		operations: readonly SlimmingOperationMetadata[] = []
+	): Promise<string | undefined> {
+		const latest = operations.find(
+			({ kind, status }) => status === 'complete' && MUTATION_KINDS.has(kind)
+		);
+		if (
+			!this.#state.setting.experimentalMutationsEnabled ||
+			latest?.kind !== 'profile.apply' ||
+			latest.condition === 'managed-clean' ||
+			this.#persistence.pendingMutation(simulatorUdid)
+		) {
+			return undefined;
+		}
+		if (condition !== 'unknown') {
+			return managedDisabledCount === 0 ? latest.profileId : undefined;
+		}
+		const disabled = await this.#readDisabledServices(simulatorUdid);
+		return disabled &&
+			!this.#state.categories.some(({ serviceIds }) =>
+				serviceIds.some((serviceId) => disabled.has(serviceId))
+			)
+			? latest.profileId
+			: undefined;
 	}
 
 	#statusFromHelper(status: SimHelperStatus): SlimmingSimulatorStatus {

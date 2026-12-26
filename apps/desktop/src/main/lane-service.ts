@@ -11,6 +11,7 @@ import {
 	allocateLanePort,
 	DEFAULT_LANE_ENVIRONMENTS,
 	findLaneConflict,
+	inPickOrder,
 	LANE_METRO_HEALTH_TIMEOUT_MS,
 	type Lane,
 	type LaneAgent,
@@ -214,6 +215,12 @@ export type LaneDeviceAccessPort = (
 	requester: Pick<LaneAgent, 'kind' | 'sessionId'> | undefined
 ) => DeviceAccessDecision;
 
+/** Where the user's Simulator order is kept; see `inPickOrder`. */
+type LanePickOrderPort = {
+	read: () => readonly string[];
+	write: (udids: readonly string[]) => Promise<void>;
+};
+
 type LaneListener = (state: LaneState) => void;
 
 type LaneStartInput = Extract<LaneOperation, { kind: 'lane.start' }>;
@@ -405,16 +412,6 @@ function firstLaunchUnnamed(lane: Pick<Lane, 'simulatorUdid'>): string {
 	return `The lane's first launch did not restart the app: neither the worktree's .rndevtools.json lane.ios nor its app.json named a bundle identifier when the lane started, so nothing names the app to terminate. If a copy was already running, it stays registered as a debug target on the Metro it came from. To start it fresh, run ${quitBySimulatorRestart(lane)}, and launch the lane again; or set lane.ios in .rndevtools.json, or ios.bundleIdentifier in app.json, and replace the lane; or ask the user to quit the app.`;
 }
 
-/**
- * Whether a Metro restart opens the lane's dev client again: it was open
- * against the lane's Metro, and the lane has a scheme to open it with. A
- * lane without one was opened through its dev client's full URL, which is
- * never kept.
- */
-function reopensDevClient(lane: Lane): boolean {
-	return lane.lastLaunchedAt !== undefined && lane.scheme !== undefined;
-}
-
 /** Adds `warning` to what a receipt says, within the receipt's bounds. */
 function warn(warnings: string[] | undefined, warning: string): void {
 	if (warnings && warnings.length < MAX_RECEIPT_WARNINGS) {
@@ -481,16 +478,6 @@ function metroHasBackendEnv(
 /** A request the user settled, which the agent that made it may still read. */
 function isSettledRequest(request: LaneDeviceRequest): boolean {
 	return request.status === 'fulfilled' || request.status === 'dismissed';
-}
-
-function isPhone(device: SimulatorDevice): boolean {
-	return /iphone/i.test(device.deviceTypeIdentifier ?? device.name);
-}
-
-/** `com.apple.CoreSimulator.SimRuntime.iOS-26-0` reads as 26.00; unknown is 0. */
-function runtimeVersion(device: SimulatorDevice): number {
-	const match = /-(\d+)-(\d+)$/.exec(device.runtimeIdentifier);
-	return match ? Number(match[1]) + Number(match[2]) / 100 : 0;
 }
 
 /** Whether `url` uses `scheme`, compared as URL schemes are: case-insensitively. */
@@ -593,6 +580,7 @@ export class LaneService {
 	readonly #slimming: LaneSlimmingPort | undefined;
 	readonly #mutationCoordinator: SimulatorMutationCoordinatorPort | undefined;
 	readonly #holds: (() => ReadonlyMap<string, DeviceHold>) | undefined;
+	readonly #pickOrder: LanePickOrderPort | undefined;
 	readonly #deviceAccess: LaneDeviceAccessPort | undefined;
 	readonly #metro: MetroSupervisorPort;
 	readonly #worktrees: WorktreeInspectorPort;
@@ -673,6 +661,7 @@ export class LaneService {
 		metroMaxWorkers = 2,
 		backends,
 		holds,
+		pickOrder,
 		deviceAccess,
 		onMetroStop,
 		now = Date.now,
@@ -698,6 +687,8 @@ export class LaneService {
 		 * period, so devices return to the pool without anyone's cooperation.
 		 */
 		holds?: () => ReadonlyMap<string, DeviceHold>;
+		/** Without it a lane picks in the default order and none can be saved. */
+		pickOrder?: LanePickOrderPort;
 		/**
 		 * Who may drive a Simulator, from the agent service. When set, a lane
 		 * up resumes the app's existing lane only for a requester its holder
@@ -719,6 +710,7 @@ export class LaneService {
 		this.#maxWorkers = metroMaxWorkers;
 		this.#backends = backends;
 		this.#holds = holds;
+		this.#pickOrder = pickOrder;
 		this.#deviceAccess = deviceAccess;
 		this.#onMetroStop = onMetroStop;
 		this.#now = now;
@@ -829,6 +821,7 @@ export class LaneService {
 			.filter(Boolean)
 			.join('\n')
 			.slice(0, 4_096);
+		const pickOrder = this.#pickOrder?.read() ?? [];
 		return laneStateSchema.parse({
 			revision: this.#revision,
 			updatedAt: this.#updatedAt,
@@ -846,6 +839,7 @@ export class LaneService {
 			}),
 			repositories: this.#store.repositories(),
 			deviceRequests: [...this.#deviceRequests.values()],
+			...(pickOrder.length > 0 ? { pickOrder: [...pickOrder] } : {}),
 			...(error ? { error } : {}),
 		});
 	};
@@ -1106,7 +1100,7 @@ export class LaneService {
 						operation.url,
 						operation.agent,
 						signal,
-						{ restart: operation.restart === true, warnings }
+						{ restart: operation.restart === true, wake: true, warnings }
 					);
 					return laneOperationReceiptSchema.parse({
 						...base,
@@ -1148,6 +1142,18 @@ export class LaneService {
 					}
 					await this.#refreshTopology(true);
 					await this.#refreshDirty(true);
+					return laneOperationReceiptSchema.parse({
+						...base,
+						completed: true,
+						state: this.getState(),
+					});
+				}
+				case 'lane.set-pick-order': {
+					if (!this.#pickOrder) {
+						throw new Error('This session cannot save a Simulator order.');
+					}
+					await this.#pickOrder.write(operation.simulatorUdids);
+					this.#touch();
 					return laneOperationReceiptSchema.parse({
 						...base,
 						completed: true,
@@ -1718,7 +1724,7 @@ export class LaneService {
 	 * no other start's reservation, nobody's live claim, available in the
 	 * inventory. Another app's embedded viewer can own a booted or booting
 	 * device without an RN Devtools hold. Only an explicit UDID or an existing
-	 * lane can select one. Prefer iPhones, then the newest runtime and name.
+	 * lane can select one. The first in the user's pick order wins.
 	 */
 	#pickFreeDevice(
 		devices: readonly SimulatorDevice[],
@@ -1739,14 +1745,10 @@ export class LaneService {
 				this.#now()
 			).map((udid) => udid.toUpperCase())
 		);
-		return candidates
-			.filter((device) => free.has(device.udid.toUpperCase()))
-			.sort(
-				(left, right) =>
-					Number(isPhone(right)) - Number(isPhone(left)) ||
-					runtimeVersion(right) - runtimeVersion(left) ||
-					left.name.localeCompare(right.name)
-			)[0]?.udid;
+		return inPickOrder(
+			candidates.filter((device) => free.has(device.udid.toUpperCase())),
+			this.#pickOrder?.read()
+		)[0]?.udid;
 	}
 
 	#noFreeDeviceReason(
@@ -2555,6 +2557,9 @@ export class LaneService {
 	 * deep link without restart keeps the app as it is. A terminate that was
 	 * asked for and fails stops the launch; the first launch's own is best
 	 * effort.
+	 * A Simulator that has shut down since boots first when `wake` asks, as a
+	 * launch someone asked for does: a lane outlasts its Simulator's idle
+	 * shutdown.
 	 * Past the lane lookup and the restart check, a failure is a
 	 * LaneLaunchError naming the lane.
 	 */
@@ -2565,9 +2570,11 @@ export class LaneService {
 		signal: AbortSignal,
 		{
 			restart = false,
+			wake = false,
 			warnings,
 		}: {
 			restart?: boolean;
+			wake?: boolean;
 			/** Where the launch adds what it could not do unasked. */
 			warnings?: string[] | undefined;
 		} = {}
@@ -2577,7 +2584,11 @@ export class LaneService {
 			throw restartWithoutBundleIdentifier(lane);
 		}
 		try {
-			return await this.#launch(lane, url, agent, restart, signal, warnings);
+			return await this.#launch(lane, url, agent, signal, {
+				restart,
+				wake,
+				warnings,
+			});
 		} catch (error) {
 			throw new LaneLaunchError(lane.id, error);
 		}
@@ -2587,9 +2598,12 @@ export class LaneService {
 		lane: Lane,
 		url: string | undefined,
 		agent: Pick<LaneAgent, 'kind' | 'sessionId'> | undefined,
-		restart: boolean,
 		signal: AbortSignal,
-		warnings: string[] | undefined
+		{
+			restart,
+			wake,
+			warnings,
+		}: { restart: boolean; wake: boolean; warnings: string[] | undefined }
 	): Promise<Lane> {
 		const laneId = lane.id;
 		this.#assertRequiredBackendReady(lane);
@@ -2636,6 +2650,7 @@ export class LaneService {
 			url === undefined || opensLaneDevClient(target, lane.port);
 		await this.#checkStoredIdentity(lane);
 		this.#assertLaunchTarget(lane, signal);
+		if (wake) await this.#wakeSimulator(lane, signal, warnings);
 		// Opening a scheme the Simulator has no app for fails with an opaque
 		// FBSOpenApplicationServiceErrorDomain error; check first and say what to
 		// build. The check only runs when the worktree told us its bundle id.
@@ -2771,6 +2786,55 @@ export class LaneService {
 		await this.#store.upsert(launched);
 		this.#touch();
 		return launched;
+	}
+
+	/**
+	 * Boots the lane's Simulator if it has shut down since the lane started,
+	 * or is about to: the boot waits for a shutdown that is under way, and an
+	 * automatic one that is only queued gives way to it.
+	 */
+	async #wakeSimulator(
+		lane: Lane,
+		signal: AbortSignal,
+		warnings: string[] | undefined
+	): Promise<void> {
+		const { devices, jobs } = await this.#simulator.refresh();
+		const device = devices.find(({ udid }) => udid === lane.simulatorUdid);
+		const shuttingDown = jobs.some(
+			(job) =>
+				job.kind === 'device.shutdown' &&
+				job.deviceUdid === lane.simulatorUdid &&
+				job.finishedAt === undefined
+		);
+		if (!device || (device.state === 'booted' && !shuttingDown)) return;
+		await this.#runSimulatorAction(
+			{
+				actionId: `lane-wake-${randomUUID()}`,
+				kind: 'device.boot',
+				udid: lane.simulatorUdid,
+			},
+			signal,
+			warnings,
+			lane
+		);
+	}
+
+	/**
+	 * Whether a Metro restart opens the lane's dev client again: it was open
+	 * against the lane's Metro, and the lane has a scheme to open it with. A
+	 * lane without one was opened through its dev client's full URL, which is
+	 * never kept. On a Simulator that has shut down no app is open, and a
+	 * restarted Metro is no reason to boot it: the next launch does.
+	 */
+	#reopensDevClient(lane: Lane): boolean {
+		return (
+			lane.lastLaunchedAt !== undefined &&
+			lane.scheme !== undefined &&
+			this.#simulator
+				.getState()
+				.devices.find(({ udid }) => udid === lane.simulatorUdid)?.state !==
+				'shutdown'
+		);
 	}
 
 	/**
@@ -3031,7 +3095,7 @@ export class LaneService {
 				return;
 			}
 			const restarted = await this.#respawnMetro(lane, environment, undefined);
-			if (reopensDevClient(restarted)) {
+			if (this.#reopensDevClient(restarted)) {
 				await this.launchLane(laneId, undefined, undefined, signal);
 			}
 			return;
@@ -3095,7 +3159,7 @@ export class LaneService {
 		record.env = decision.env;
 		record.metro = 'restarted';
 		this.#touch();
-		if (reopensDevClient(restarted) && !record.deferredLaunch) {
+		if (this.#reopensDevClient(restarted) && !record.deferredLaunch) {
 			await this.#launchInBackground(laneId, record, signal);
 		}
 	}
@@ -3130,7 +3194,7 @@ export class LaneService {
 			signal
 		);
 		this.#touch();
-		if (record.deferredLaunch || reopensDevClient(restarted)) {
+		if (record.deferredLaunch || this.#reopensDevClient(restarted)) {
 			await this.#launchInBackground(lane.id, record, signal);
 		}
 	}
@@ -3234,7 +3298,9 @@ export class LaneService {
 			signal,
 			async () => {
 				if (!this.#backendRecords.get(laneId)?.deferredLaunch) return;
-				await this.launchLane(laneId, undefined, undefined, signal);
+				await this.launchLane(laneId, undefined, undefined, signal, {
+					wake: true,
+				});
 			}
 		);
 	}
@@ -4388,7 +4454,7 @@ export class LaneService {
 			if (
 				record.metro !== 'needs-restart' &&
 				(record.deferredLaunch ||
-					(record.metro === 'restarted' && reopensDevClient(lane)))
+					(record.metro === 'restarted' && this.#reopensDevClient(lane)))
 			) {
 				await this.#launchInBackground(laneId, record, signal);
 			}
@@ -4506,7 +4572,8 @@ export class LaneService {
 	/**
 	 * Opens the dev client for a lane on the lane's own account, not the
 	 * agent's; a failure is noted on the lane's backend, after what the
-	 * backend itself said.
+	 * backend itself said. Only a launch someone asked for, held back until
+	 * now, boots a Simulator that has shut down meanwhile.
 	 */
 	async #launchInBackground(
 		laneId: string,
@@ -4514,7 +4581,9 @@ export class LaneService {
 		signal: AbortSignal
 	): Promise<void> {
 		try {
-			await this.launchLane(laneId, undefined, undefined, signal);
+			await this.launchLane(laneId, undefined, undefined, signal, {
+				wake: record.deferredLaunch,
+			});
 		} catch (error) {
 			record.deferredLaunch = false;
 			record.deferredRestart = false;

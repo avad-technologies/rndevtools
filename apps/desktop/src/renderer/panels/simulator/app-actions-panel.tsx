@@ -1,6 +1,5 @@
 import { Button } from '@heroui/react/button';
 import { Input } from '@heroui/react/input';
-import { Switch } from '@heroui/react/switch';
 import { NativeSelect } from '@heroui-pro/react/native-select';
 import {
 	Accessibility,
@@ -33,6 +32,7 @@ import {
 	useMemo,
 	useState,
 } from 'react';
+import { SimulatorFieldSwitch } from '@/components/simulator-switch';
 import { EmptyPanel, PanelHeader } from '@/components/ui';
 import { targetConfig } from '@/simulator/target-config';
 import type { SimulatorCapability } from '../../../shared/simulator-protocol';
@@ -863,20 +863,11 @@ function ActionConfiguration({
 								: 'Use a time zone such as America/Los_Angeles.'}
 					</p>
 				) : null}
-				<Switch
+				<SimulatorFieldSwitch
 					isSelected={slowAnimations}
-					size="sm"
+					label="Slow app animations"
 					onChange={setSlowAnimations}
-				>
-					<Switch.Content>
-						<span className="sim-switch-copy">
-							<strong>Slow app animations</strong>
-						</span>
-					</Switch.Content>
-					<Switch.Control>
-						<Switch.Thumb />
-					</Switch.Control>
-				</Switch>
+				/>
 			</>
 		);
 	}

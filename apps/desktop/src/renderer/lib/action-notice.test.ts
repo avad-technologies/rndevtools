@@ -58,9 +58,16 @@ describe('actionNoticeRuntimes', () => {
 		expect(actionNoticeRuntimes('connected', 'lanes')).toEqual(['desktop']);
 		expect(actionNoticeRuntimes('simulator', 'automation')).toEqual(['recipe']);
 		expect(actionNoticeRuntimes('simulator', 'slimming')).toEqual(['slimming']);
-		for (const tool of ['actions', 'captures', 'builds', 'settings'] as const) {
+		for (const tool of ['actions', 'captures', 'builds'] as const) {
 			expect(actionNoticeRuntimes('simulator', tool)).toEqual(['simulator']);
 		}
+	});
+
+	it('shows the lane runtime on Settings, which saves the order lanes pick in', () => {
+		expect(actionNoticeRuntimes('simulator', 'settings')).toEqual([
+			'simulator',
+			'lanes',
+		]);
 	});
 
 	it('also shows lane and stack notices on the Simulators tool, which starts and stops lanes', () => {

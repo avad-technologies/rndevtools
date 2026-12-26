@@ -14,6 +14,7 @@ import {
 import type { RecipeState } from '../shared/recipe-protocol';
 import {
 	DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
+	IDLE_SHUTDOWN_WARNING_MS,
 	type IdleSimulatorShutdownSettings,
 	RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
 } from '../shared/simulator-idle-shutdown-protocol';
@@ -21,6 +22,7 @@ import type {
 	SimulatorCapability,
 	SimulatorDevice,
 } from '../shared/simulator-protocol';
+import { PASSIVE_CAPTURE_ACTION_PREFIX } from '../shared/simulator-work';
 import type { SlimmingState } from '../shared/slimming-protocol';
 import {
 	IDLE_SHUTDOWN_ACTION_PREFIX,
@@ -251,11 +253,13 @@ async function waitForCondition(
 async function createHarness({
 	devices = [makeDevice(UDID_A, 'Slim 1 · iPhone 17 Pro')],
 	settings = DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
+	keepAwake = [],
 	sweepIntervalMs = 60_000,
 	failureCooldownMs = 5 * MINUTE,
 }: {
 	devices?: SimulatorDevice[];
 	settings?: IdleSimulatorShutdownSettings;
+	keepAwake?: readonly string[];
 	sweepIntervalMs?: number;
 	failureCooldownMs?: number;
 } = {}) {
@@ -287,23 +291,11 @@ async function createHarness({
 	const broker = createObservablePort(makeBrokerState());
 	const lanesPort = createObservablePort(makeLaneState());
 	let holdingLanesOverride:
-		| Array<{
-				id: string;
-				simulatorUdid: string;
-				worktreePath: string;
-				agent?: { kind: 'claude' | 'codex' | 'other'; sessionId: string };
-				metro: 'starting' | 'ready' | 'stopped';
-				startedAt: number;
-				starting?: boolean;
-		  }>
+		| Array<{ simulatorUdid: string; starting?: boolean }>
 		| undefined;
 
 	const agentsPort = createObservablePort(makeAgentState(clock));
 	let holdsMap = new Map<string, DeviceHold>();
-	const agentsRefresh = vi.fn(async () => {
-		agentsPort.setState({ ...agentsPort.getState(), updatedAt: now() });
-		return agentsPort.getState();
-	});
 
 	const slimming = createObservablePort(makeSlimmingState());
 	const recipes = createObservablePort(makeRecipeState());
@@ -311,6 +303,10 @@ async function createHarness({
 	let persistedSettings: IdleSimulatorShutdownSettings = { ...settings };
 	const saveSettings = vi.fn(async (next: IdleSimulatorShutdownSettings) => {
 		persistedSettings = { ...next };
+	});
+	let persistedKeepAwake = keepAwake;
+	const saveKeepAwake = vi.fn(async (next: readonly string[]) => {
+		persistedKeepAwake = [...next];
 	});
 	const logs: Array<{ level: 'info' | 'warn'; message: string }> = [];
 
@@ -321,31 +317,20 @@ async function createHarness({
 			...lanesPort,
 			holdingLanes: () =>
 				holdingLanesOverride ??
-				lanesPort.getState().lanes.map((lane) => ({
-					id: lane.id,
-					simulatorUdid: lane.simulatorUdid,
-					worktreePath: lane.worktreePath,
-					...(lane.agent
-						? {
-								agent: {
-									kind: lane.agent.kind,
-									sessionId: lane.agent.sessionId,
-								},
-							}
-						: {}),
-					metro: lane.metro,
-					startedAt: lane.startedAt,
-				})),
+				lanesPort
+					.getState()
+					.lanes.map(({ simulatorUdid }) => ({ simulatorUdid })),
 		},
 		agents: {
 			...agentsPort,
 			holds: () => holdsMap,
-			refresh: agentsRefresh,
 		},
 		slimming,
 		recipes,
 		readSettings: () => persistedSettings,
 		saveSettings,
+		readKeepAwake: () => persistedKeepAwake,
+		saveKeepAwake,
 		onLog: (level, message) => logs.push({ level, message }),
 		sweepIntervalMs,
 		failureCooldownMs,
@@ -365,7 +350,6 @@ async function createHarness({
 			holdingLanesOverride = next;
 		},
 		agents: agentsPort,
-		agentsRefresh,
 		setHolds: (entries: DeviceHold[]) => {
 			holdsMap = new Map(
 				entries.map((hold) => [hold.simulatorUdid.toUpperCase(), hold])
@@ -378,27 +362,123 @@ async function createHarness({
 		slimming,
 		recipes,
 		saveSettings,
+		saveKeepAwake,
 		logs,
 		idleService,
+		/** Waits out the warning an idle Simulator gets, and the shutdown. */
+		finishIdleShutdown: async (udid: string) => {
+			expect(idleService.getState().byDevice[udid]).toMatchObject({
+				status: 'warning',
+				shutdownAt: now() + IDLE_SHUTDOWN_WARNING_MS,
+			});
+			advance(IDLE_SHUTDOWN_WARNING_MS);
+			await idleService.sweep();
+			await waitForCondition(() => host.shutdownCalls.includes(udid));
+			await waitForCondition(
+				() => idleService.getState().recentEvents[0]?.status === 'complete'
+			);
+		},
+	};
+}
+
+function makeSession(
+	connectedAt: number,
+	overrides: Partial<DeviceSession> = {}
+): DeviceSession {
+	return {
+		info: {
+			id: 'device-1',
+			name: 'ExampleApp',
+			platform: 'ios',
+			simulatorUdid: UDID_A,
+			capabilities: [],
+		},
+		status: 'online',
+		connectedAt,
+		lastSeenAt: connectedAt,
+		sequence: 1,
+		latencyMs: 5,
+		tools: createEmptyDeviceTools(),
+		...overrides,
+	};
+}
+
+function toolsAtRoute(currentPath: string): DeviceSession['tools'] {
+	return {
+		...createEmptyDeviceTools(),
+		routes: ['/', '/settings'].map((route) => ({
+			id: route,
+			path: route,
+			name: route,
+			kind: 'static' as const,
+			isCurrent: route === currentPath,
+			isVisible: route === currentPath,
+			depth: 0,
+		})),
+	};
+}
+
+function makeLane(startedAt: number): LaneView {
+	return {
+		id: 'lane-11111111-2222-3333-4444-555555555555',
+		worktreePath: '/Users/dev/code/example',
+		branch: 'feat/test',
+		simulatorUdid: UDID_A,
+		environment: 'development',
+		port: 8100,
+		metro: 'ready',
+		logPath: '/Users/dev/lane.log',
+		startedAt,
+	};
+}
+
+function makeHold(
+	via: DeviceHold['via'],
+	udid = UDID_A,
+	sessionId = 'sess-1'
+): DeviceHold {
+	return {
+		simulatorUdid: udid,
+		via,
+		...(via === 'lane' ? { laneId: makeLane(0).id } : {}),
+		holder: { kind: 'claude', sessionId },
+		holderLive: true,
 	};
 }
 
 describe('SimulatorIdleShutdownService', () => {
-	it('queues a normal device.shutdown job after 30 minutes of inactivity and preserves simulator data', async () => {
+	it('warns after 30 minutes without use and shuts down through a normal job 5 minutes later', async () => {
 		const h = await createHarness();
 		expect(h.idleService.getState().settings).toEqual({
 			enabled: true,
 			timeoutMinutes: 30,
 		});
-		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'idle',
+			idleUntilAt: h.now() + 30 * MINUTE,
+		});
 
 		h.advance(29 * MINUTE);
 		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([]);
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
 
 		h.advance(1 * MINUTE);
 		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'warning',
+			shutdownAt: h.now() + IDLE_SHUTDOWN_WARNING_MS,
+		});
+		expect(h.logs.at(-1)).toEqual({
+			level: 'info',
+			message: `Slim 1 · iPhone 17 Pro (${UDID_A}) has had no use for 30 min and shuts down in 5 min unless something uses it.`,
+		});
 
+		h.advance(IDLE_SHUTDOWN_WARNING_MS - 1_000);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+
+		h.advance(1_000);
+		await h.idleService.sweep();
 		await waitForCondition(
 			() => h.idleService.getState().recentEvents[0]?.status === 'complete'
 		);
@@ -413,16 +493,16 @@ describe('SimulatorIdleShutdownService', () => {
 			kind: 'device.shutdown',
 			deviceUdid: UDID_A,
 			status: 'complete',
+			message: 'Shut down automatically after 35 min without use.',
 		});
-		expect(job?.message).toContain('30 min of inactivity');
-
-		const event = h.idleService.getState().recentEvents[0];
-		expect(event).toMatchObject({
+		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
 			udid: UDID_A,
 			deviceName: 'Slim 1 · iPhone 17 Pro',
 			status: 'complete',
 			timeoutMinutes: 30,
+			trigger: 'idle',
 		});
+		expect(h.idleService.getState().byDevice).toEqual({});
 		expect(
 			h.logs.some(
 				(entry) =>
@@ -432,6 +512,227 @@ describe('SimulatorIdleShutdownService', () => {
 		).toBe(true);
 	});
 
+	it('shuts an unused lane Simulator down with its Metro running and its app connected, and says the lane is kept', async () => {
+		const h = await createHarness();
+		h.lanes.setState(makeLaneState([makeLane(h.now())]));
+		h.setHolds([makeHold('lane')]);
+		const session = makeSession(h.now());
+		const heartbeat = () =>
+			h.broker.setState(makeBrokerState([{ ...session, lastSeenAt: h.now() }]));
+		heartbeat();
+
+		h.advance(29 * MINUTE);
+		heartbeat();
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'idle',
+			heldVia: 'lane',
+		});
+
+		h.advance(1 * MINUTE);
+		heartbeat();
+		await h.idleService.sweep();
+		heartbeat();
+		await h.finishIdleShutdown(UDID_A);
+		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
+			heldVia: 'lane',
+			message:
+				'Shut down automatically after 35 min without use. Its lane is kept.',
+		});
+	});
+
+	it('shuts a claimed but unused Simulator down and keeps the claim', async () => {
+		const h = await createHarness();
+		h.setHolds([makeHold('claim')]);
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		await h.finishIdleShutdown(UDID_A);
+		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
+			trigger: 'idle',
+			heldVia: 'claim',
+			message:
+				'Shut down automatically after 35 min without use. Its claim is kept.',
+		});
+	});
+
+	it('takes the warning back as soon as something uses the Simulator', async () => {
+		const h = await createHarness();
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('warning');
+
+		const states: (string | undefined)[] = [];
+		h.idleService.subscribe((state) =>
+			states.push(state.byDevice[UDID_A]?.status)
+		);
+		h.advance(4 * MINUTE);
+		h.idleService.recordActivity(UDID_A);
+		expect(states).toEqual(['idle']);
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'idle',
+			idleUntilAt: h.now() + 30 * MINUTE,
+		});
+
+		h.advance(29 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+		h.advance(1 * MINUTE);
+		await h.idleService.sweep();
+		await h.finishIdleShutdown(UDID_A);
+	});
+
+	it('still warns first when the timeout passed while the Mac was asleep', async () => {
+		const h = await createHarness();
+		h.advance(10 * 60 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+		await h.finishIdleShutdown(UDID_A);
+		expect(h.idleService.getState().recentEvents[0]?.message).toContain(
+			'after 605 min without use'
+		);
+	});
+
+	it('warns anew when the Mac slept through the warning', async () => {
+		const h = await createHarness();
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('warning');
+
+		h.advance(8 * 60 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+		await h.finishIdleShutdown(UDID_A);
+	});
+
+	it.each([
+		['the screen it shows', toolsAtRoute('/'), toolsAtRoute('/settings')],
+		[
+			'a route event',
+			createEmptyDeviceTools(),
+			{
+				...createEmptyDeviceTools(),
+				routeEvents: [{ id: 'event-1', at: 1, route: '/settings' }],
+			},
+		],
+	])(
+		'counts an app that connects or changes %s as use, but not one that stays connected',
+		async (_label, before, after) => {
+			const h = await createHarness();
+			h.advance(20 * MINUTE);
+			const session = makeSession(h.now(), { tools: before });
+			h.broker.setState(makeBrokerState([session]));
+			expect(h.idleService.getState().byDevice[UDID_A]?.lastActivityAt).toBe(
+				h.now()
+			);
+
+			h.advance(10 * MINUTE);
+			h.broker.setState(makeBrokerState([{ ...session, lastSeenAt: h.now() }]));
+			expect(h.idleService.getState().byDevice[UDID_A]?.lastActivityAt).toBe(
+				h.now() - 10 * MINUTE
+			);
+
+			h.broker.setState(makeBrokerState([{ ...session, tools: after }]));
+			expect(h.idleService.getState().byDevice[UDID_A]?.lastActivityAt).toBe(
+				h.now()
+			);
+		}
+	);
+
+	it('honors Keep awake at the deadline while the setting is still saving', async () => {
+		const h = await createHarness();
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		h.advance(IDLE_SHUTDOWN_WARNING_MS);
+		let finish: () => void = () => undefined;
+		h.saveKeepAwake.mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve) => {
+					finish = resolve;
+				})
+		);
+		const saving = h.idleService.setKeepAwake({
+			udid: UDID_A,
+			keepAwake: true,
+		});
+		await vi.waitFor(() => expect(h.saveKeepAwake).toHaveBeenCalled());
+		try {
+			await h.idleService.sweep();
+			expect(h.idleService.getState().recentEvents).toEqual([]);
+			expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
+		} finally {
+			finish();
+			await saving;
+		}
+		expect(h.host.shutdownCalls).toEqual([]);
+		expect(h.idleService.getState().keepAwake).toEqual([UDID_A]);
+	});
+
+	it('never shuts down a Simulator that is kept awake, and starts a whole idle window once it no longer is', async () => {
+		const h = await createHarness();
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('warning');
+
+		const kept = await h.idleService.setKeepAwake({
+			udid: UDID_A.toLowerCase(),
+			keepAwake: true,
+		});
+		expect(h.saveKeepAwake).toHaveBeenLastCalledWith([UDID_A]);
+		expect(kept.keepAwake).toEqual([UDID_A]);
+		expect(kept.byDevice[UDID_A]).toMatchObject({
+			status: 'protected',
+			protectionReason: 'kept-awake',
+		});
+
+		// Neither the timeout nor a released lane shuts it down.
+		h.setHolds([makeHold('lane')]);
+		h.setHolds([]);
+		h.advance(5 * 60 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+
+		await h.idleService.setKeepAwake({ udid: UDID_A, keepAwake: false });
+		expect(h.saveKeepAwake).toHaveBeenLastCalledWith([]);
+		h.advance(29 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
+		h.advance(1 * MINUTE);
+		await h.idleService.sweep();
+		await h.finishIdleShutdown(UDID_A);
+	});
+
+	it('keeps the stored Simulators awake, and forgets deleted ones with the next change', async () => {
+		const deleted = '99999999-3333-4444-5555-666666666666';
+		const h = await createHarness({
+			devices: [
+				makeDevice(UDID_A, 'Kept Device'),
+				makeDevice(UDID_B, 'Other Device'),
+			],
+			keepAwake: [UDID_A.toLowerCase(), deleted],
+		});
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			protectionReason: 'kept-awake',
+		});
+		// Two changes at once both last.
+		await Promise.all([
+			h.idleService.setKeepAwake({ udid: UDID_B, keepAwake: true }),
+			h.idleService.setKeepAwake({ udid: UDID_A, keepAwake: false }),
+		]);
+		expect(h.saveKeepAwake).toHaveBeenLastCalledWith([UDID_B]);
+		expect(h.idleService.getState().keepAwake).toEqual([UDID_B]);
+	});
+
+	it('keeps nothing awake that could not be saved', async () => {
+		const h = await createHarness();
+		h.saveKeepAwake.mockRejectedValueOnce(new Error('Disk full'));
+		await expect(
+			h.idleService.setKeepAwake({ udid: UDID_A, keepAwake: true })
+		).rejects.toThrow('Disk full');
+		expect(h.idleService.getState().keepAwake).toEqual([]);
+		await h.idleService.setKeepAwake({ udid: UDID_A, keepAwake: true });
+		expect(h.idleService.getState().keepAwake).toEqual([UDID_A]);
+	});
+
 	it('shuts a Simulator down shortly after its last lane or claim is released, not 30 minutes later', async () => {
 		const h = await createHarness({
 			devices: [
@@ -439,23 +740,17 @@ describe('SimulatorIdleShutdownService', () => {
 				makeDevice(UDID_B, 'Still Held Device'),
 			],
 		});
-		const laneHold = (udid: string): DeviceHold => ({
-			simulatorUdid: udid,
-			via: 'lane',
-			holder: { kind: 'claude', sessionId: `sess-${udid}` },
-			holderLive: true,
-		});
-		h.setHolds([laneHold(UDID_A), laneHold(UDID_B)]);
+		h.setHolds([makeHold('lane', UDID_A), makeHold('lane', UDID_B)]);
 
 		h.advance(10 * MINUTE);
-		h.setHolds([laneHold(UDID_B)]);
+		h.setHolds([makeHold('lane', UDID_B)]);
 
 		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS - 1_000);
 		await h.idleService.sweep();
 		expect(h.host.shutdownCalls).toEqual([]);
 		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
 			status: 'idle',
-			idleUntilAt: h.now() + 1_000,
+			shutdownAt: h.now() + 1_000,
 		});
 
 		h.advance(1_000);
@@ -468,60 +763,22 @@ describe('SimulatorIdleShutdownService', () => {
 			udid: UDID_A,
 			status: 'complete',
 			trigger: 'released',
+			message: 'Shut down automatically after its lane or claim was released.',
 		});
-		const job = h.simulator
-			.getState()
-			.jobs.find((candidate) =>
-				candidate.actionId.startsWith(IDLE_SHUTDOWN_ACTION_PREFIX)
-			);
-		expect(job?.message).toContain('its lane or claim was released');
 		expect(h.idleService.getState().byDevice[UDID_B]).toMatchObject({
-			status: 'protected',
-			protectionReason: 'live-hold',
+			status: 'idle',
+			heldVia: 'lane',
 		});
 	});
 
 	it('shuts a stopped lane Simulator down even while the app the lane left running stays connected', async () => {
 		const h = await createHarness();
-		const lane: LaneView = {
-			id: 'lane-11111111-2222-3333-4444-555555555555',
-			worktreePath: '/Users/dev/code/example',
-			branch: 'feat/test',
-			simulatorUdid: UDID_A,
-			environment: 'development',
-			port: 8100,
-			metro: 'ready',
-			logPath: '/Users/dev/lane.log',
-			startedAt: h.now(),
-		};
-		const session: DeviceSession = {
-			info: {
-				id: 'device-1',
-				name: 'ExampleApp',
-				platform: 'ios',
-				simulatorUdid: UDID_A,
-				capabilities: [],
-			},
-			status: 'online',
-			connectedAt: h.now(),
-			lastSeenAt: h.now(),
-			sequence: 1,
-			latencyMs: 5,
-			tools: createEmptyDeviceTools(),
-		};
-		h.lanes.setState(makeLaneState([lane]));
-		h.setHolds([
-			{
-				simulatorUdid: UDID_A,
-				via: 'lane',
-				laneId: lane.id,
-				holder: { kind: 'claude', sessionId: 'sess-lane' },
-				holderLive: true,
-			},
-		]);
+		const session = makeSession(h.now());
+		h.lanes.setState(makeLaneState([makeLane(h.now())]));
+		h.setHolds([makeHold('lane')]);
 		h.broker.setState(makeBrokerState([session]));
 
-		h.advance(45 * MINUTE);
+		h.advance(10 * MINUTE);
 		await h.idleService.sweep();
 		expect(h.host.shutdownCalls).toEqual([]);
 
@@ -551,82 +808,34 @@ describe('SimulatorIdleShutdownService', () => {
 
 	it('keeps a released Simulator booted when an app connects to it after the release', async () => {
 		const h = await createHarness();
-		h.setHolds([
-			{
-				simulatorUdid: UDID_A,
-				via: 'claim',
-				holder: { kind: 'claude', sessionId: 'first' },
-				holderLive: true,
-			},
-		]);
+		h.setHolds([makeHold('claim')]);
 		h.advance(5 * MINUTE);
 		h.setHolds([]);
 		h.advance(5_000);
-		h.broker.setState(
-			makeBrokerState([
-				{
-					info: {
-						id: 'device-2',
-						name: 'ExampleApp',
-						platform: 'ios',
-						simulatorUdid: UDID_A,
-						capabilities: [],
-					},
-					status: 'online',
-					connectedAt: h.now(),
-					lastSeenAt: h.now(),
-					sequence: 1,
-					latencyMs: 5,
-					tools: createEmptyDeviceTools(),
-				},
-			])
-		);
+		const connectedAt = h.now();
+		h.broker.setState(makeBrokerState([makeSession(connectedAt)]));
 		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS);
 		await h.idleService.sweep();
 		expect(h.host.shutdownCalls).toEqual([]);
 		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
-			status: 'protected',
-			protectionReason: 'connected-session',
+			status: 'idle',
+			idleUntilAt: connectedAt + 30 * MINUTE,
 		});
 	});
 
-	it('keeps a Simulator whose claim ended booted while an app is connected to it', async () => {
+	it('gives a Simulator whose claim ended the whole idle timeout while an app is connected to it', async () => {
 		const h = await createHarness();
-		h.broker.setState(
-			makeBrokerState([
-				{
-					info: {
-						id: 'device-3',
-						name: 'ExampleApp',
-						platform: 'ios',
-						simulatorUdid: UDID_A,
-						capabilities: [],
-					},
-					status: 'online',
-					connectedAt: h.now(),
-					lastSeenAt: h.now(),
-					sequence: 1,
-					latencyMs: 5,
-					tools: createEmptyDeviceTools(),
-				},
-			])
-		);
-		h.setHolds([
-			{
-				simulatorUdid: UDID_A,
-				via: 'claim',
-				holder: { kind: 'claude', sessionId: 'claimer' },
-				holderLive: true,
-			},
-		]);
+		h.broker.setState(makeBrokerState([makeSession(h.now())]));
+		h.setHolds([makeHold('claim')]);
 		h.advance(5 * MINUTE);
+		const releasedAt = h.now();
 		h.setHolds([]);
 		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS + 1_000);
 		await h.idleService.sweep();
 		expect(h.host.shutdownCalls).toEqual([]);
 		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
-			status: 'protected',
-			protectionReason: 'connected-session',
+			status: 'idle',
+			idleUntilAt: releasedAt + 30 * MINUTE,
 		});
 	});
 
@@ -637,19 +846,16 @@ describe('SimulatorIdleShutdownService', () => {
 				makeDevice(UDID_B, 'Held Again Device'),
 			],
 		});
-		const claim = (udid: string, sessionId: string): DeviceHold => ({
-			simulatorUdid: udid,
-			via: 'claim',
-			holder: { kind: 'claude', sessionId },
-			holderLive: true,
-		});
-		h.setHolds([claim(UDID_A, 'first'), claim(UDID_B, 'first')]);
+		h.setHolds([
+			makeHold('claim', UDID_A, 'first'),
+			makeHold('claim', UDID_B, 'first'),
+		]);
 		h.advance(5 * MINUTE);
 		h.setHolds([]);
 
 		h.advance(10_000);
 		h.idleService.recordActivity(UDID_A);
-		h.setHolds([claim(UDID_B, 'second')]);
+		h.setHolds([makeHold('claim', UDID_B, 'second')]);
 		h.setHolds([]);
 		// B's second release restarts its delay.
 		h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS - 1_000);
@@ -660,17 +866,14 @@ describe('SimulatorIdleShutdownService', () => {
 		await h.idleService.sweep();
 		await waitForCondition(() => h.host.shutdownCalls.length === 1);
 		expect(h.host.shutdownCalls).toEqual([UDID_B]);
-		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
-			status: 'idle',
-		});
 
 		// A, used after its release, waits out the ordinary idle timeout.
 		h.advance(29 * MINUTE);
 		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([UDID_B]);
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
 		h.advance(1 * MINUTE);
 		await h.idleService.sweep();
-		await waitForCondition(() => h.host.shutdownCalls.length === 2);
+		await h.finishIdleShutdown(UDID_A);
 		expect(h.host.shutdownCalls).toEqual([UDID_B, UDID_A]);
 		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
 			udid: UDID_A,
@@ -686,16 +889,81 @@ describe('SimulatorIdleShutdownService', () => {
 		expect(h.host.shutdownCalls).toEqual([]);
 	});
 
+	it.each([
+		['released while auto-shutdown is off', false],
+		['released just before auto-shutdown is turned off', true],
+	])(
+		'gives a Simulator %s the whole idle timeout once it is on again',
+		async (_label, enabledAtRelease) => {
+			const h = await createHarness({
+				settings: { enabled: enabledAtRelease, timeoutMinutes: 30 },
+			});
+			h.setHolds([makeHold('lane')]);
+			h.advance(5 * MINUTE);
+			h.idleService.recordActivity(UDID_A);
+			const lastUsedAt = h.now();
+			h.advance(5 * MINUTE);
+			h.setHolds([]);
+			await h.idleService.setSettings({ enabled: false, timeoutMinutes: 30 });
+			expect(h.idleService.getState().byDevice[UDID_A]).not.toHaveProperty(
+				'shutdownAt'
+			);
+
+			h.advance(5 * MINUTE);
+			await h.idleService.setSettings({ enabled: true, timeoutMinutes: 30 });
+			await h.idleService.sweep();
+			expect(h.host.shutdownCalls).toEqual([]);
+			expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+				status: 'idle',
+				idleUntilAt: lastUsedAt + 30 * MINUTE,
+			});
+		}
+	);
+
+	it('keeps the original warning deadline while a client polls the screen resource', async () => {
+		const h = await createHarness();
+		const deadline = h.now() + 30 * MINUTE;
+		const state = h.simulator.getState();
+		const getState = vi.spyOn(h.simulator, 'getState');
+		for (const status of ['running', 'complete'] as const) {
+			h.advance(15 * MINUTE);
+			getState.mockReturnValue({
+				...state,
+				updatedAt: h.now(),
+				jobs: [
+					{
+						id: 'simulator-job-preview',
+						actionId: `${PASSIVE_CAPTURE_ACTION_PREFIX}preview`,
+						deviceUdid: UDID_A,
+						kind: 'capture.screenshot',
+						status,
+						phase: status,
+						message: 'Preview',
+						progressSequence: 1,
+						createdAt: h.now(),
+					},
+				],
+			});
+			await h.idleService.sweep();
+		}
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'warning',
+			shutdownAt: deadline + IDLE_SHUTDOWN_WARNING_MS,
+		});
+		getState.mockRestore();
+		await h.finishIdleShutdown(UDID_A);
+	});
+
 	it('resets the inactivity timer on explicit activity (HID/CLI/UI) and simulator actions', async () => {
 		const h = await createHarness();
 
 		h.advance(25 * MINUTE);
 		h.idleService.recordActivity(UDID_A);
+		expect(h.idleService.getState().byDevice[UDID_A]?.idleUntilAt).toBe(
+			h.now() + 30 * MINUTE
+		);
 
 		h.advance(20 * MINUTE);
-		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([]);
-
 		// Run a normal Simulator action (e.g. screenshot/url/ui) to prove job observation resets activity too.
 		const receipt = h.simulator.runAction({
 			actionId: 'ui-action-1',
@@ -708,186 +976,57 @@ describe('SimulatorIdleShutdownService', () => {
 				h.simulator.getState().jobs.find((j) => j.id === receipt.jobId)
 					?.status === 'complete'
 		);
-
-		h.advance(29 * MINUTE);
-		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([]);
-
-		h.advance(2 * MINUTE);
-		await h.idleService.sweep();
-		await waitForCondition(() => h.host.shutdownCalls.length === 1);
-		expect(h.host.shutdownCalls).toEqual([UDID_A]);
+		expect(h.idleService.getState().byDevice[UDID_A]?.idleUntilAt).toBe(
+			h.now() + 30 * MINUTE
+		);
 	});
 
-	it('protects simulators with active lane Metro, and starts a fresh idle window once Metro stops', async () => {
+	it('counts a lane start, a launch, an agent on it and a claim as use', async () => {
 		const h = await createHarness();
-		const lane: LaneView = {
-			id: 'lane-11111111-2222-3333-4444-555555555555',
-			worktreePath: '/Users/dev/code/example',
-			branch: 'feat/test',
-			simulatorUdid: UDID_A,
-			environment: 'development',
-			port: 8100,
-			metro: 'ready',
-			logPath: '/Users/dev/lane.log',
-			startedAt: h.now(),
-		};
+		const lastUse = () =>
+			h.idleService.getState().byDevice[UDID_A]?.lastActivityAt;
+		h.advance(MINUTE);
+		const lane = makeLane(h.now());
 		h.lanes.setState(makeLaneState([lane]));
+		expect(lastUse()).toBe(h.now());
 
-		h.advance(45 * MINUTE);
-		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([]);
-		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
-			status: 'protected',
-			protectionReason: 'lane-metro',
-		});
+		h.advance(MINUTE);
+		h.lanes.setState(makeLaneState([{ ...lane, lastLaunchedAt: h.now() }]));
+		expect(lastUse()).toBe(h.now());
 
-		// Lane stops cleanly; simulator gets a full 30-minute idle window after stop.
-		h.lanes.setState(makeLaneState([]));
-		h.advance(29 * MINUTE);
-		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([]);
-
-		h.advance(1 * MINUTE);
-		await h.idleService.sweep();
-		await waitForCondition(() => h.host.shutdownCalls.length === 1);
-		expect(h.host.shutdownCalls).toEqual([UDID_A]);
-	});
-
-	it('protects simulators with an online connected app session and shuts down 30 minutes after disconnect', async () => {
-		const h = await createHarness();
-		const session: DeviceSession = {
-			info: {
-				id: 'device-1',
-				name: 'ExampleApp',
-				platform: 'ios',
-				simulatorUdid: UDID_A,
-				capabilities: [],
-			},
-			status: 'online',
-			connectedAt: h.now(),
-			lastSeenAt: h.now(),
-			sequence: 1,
-			latencyMs: 5,
-			tools: createEmptyDeviceTools(),
-		};
-		h.broker.setState(makeBrokerState([session]));
-
-		h.advance(60 * MINUTE);
-		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([]);
-		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
-			status: 'protected',
-			protectionReason: 'connected-session',
-		});
-
-		// App disconnects.
-		h.broker.setState(
-			makeBrokerState([{ ...session, status: 'offline', lastSeenAt: h.now() }])
-		);
-		h.advance(29 * MINUTE);
-		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([]);
-
-		h.advance(1 * MINUTE);
-		await h.idleService.sweep();
-		await waitForCondition(() => h.host.shutdownCalls.length === 1);
-		expect(h.host.shutdownCalls).toEqual([UDID_A]);
-	});
-
-	it('protects live holds and confirmed abandoned-hold grace periods, while shutting down stale unconfirmed Codex/MCP claims', async () => {
-		const h = await createHarness({
-			devices: [
-				makeDevice(UDID_A, 'Live Claude Device'),
-				makeDevice(UDID_B, 'Stale Codex Device'),
-			],
-		});
-
-		h.setHolds([
-			{
-				simulatorUdid: UDID_A,
-				via: 'claim',
-				holder: { kind: 'claude', sessionId: 'live-claude' },
-				holderLive: true,
-			},
-			{
-				simulatorUdid: UDID_B,
-				via: 'claim',
-				holder: { kind: 'codex', sessionId: 'mcp-codex' },
-				holderLive: false,
-			},
-		]);
-
-		h.advance(35 * MINUTE);
-		await h.idleService.sweep();
-		await waitForCondition(
-			() => h.idleService.getState().recentEvents[0]?.status === 'complete'
-		);
-
-		expect(h.agentsRefresh).toHaveBeenCalled();
-		expect(h.host.shutdownCalls).toEqual([UDID_B]);
-		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
-			status: 'protected',
-			protectionReason: 'live-hold',
-		});
-		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
-			udid: UDID_B,
-			status: 'complete',
-			retainedUnconfirmedHold: true,
-		});
-		expect(h.idleService.getState().recentEvents[0]?.message).toContain(
-			'unconfirmed agent hold retained'
-		);
-
-		// Now Claude exits and enters the 10-minute grace period: still protected until releaseAt.
-		h.setHolds([
-			{
-				simulatorUdid: UDID_A,
-				via: 'claim',
-				holder: { kind: 'claude', sessionId: 'live-claude' },
-				holderLive: false,
-				abandonedSince: h.now(),
-				releaseAt: h.now() + 10 * MINUTE,
-			},
-		]);
-		h.advance(5 * MINUTE);
-		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([UDID_B]);
-		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
-			status: 'protected',
-			protectionReason: 'abandoned-hold-grace',
-		});
-
-		// Once releaseAt passes, idle time (already >= 30 min since last actual activity) allows shutdown.
-		h.advance(5 * MINUTE);
-		await h.idleService.sweep();
-		await waitForCondition(() => h.host.shutdownCalls.length === 2);
-		expect(h.host.shutdownCalls).toEqual([UDID_B, UDID_A]);
-	});
-
-	it('fails closed when agent discovery is unavailable for a held simulator', async () => {
-		const h = await createHarness();
+		h.advance(MINUTE);
 		h.agents.setState(
 			makeAgentState(h.now(), {
-				discovery: { claude: 'ok', codex: 'unavailable' },
+				byDevice: {
+					[UDID_A]: [
+						{
+							kind: 'claude',
+							sessionId: 'sess-1',
+							title: 'Session',
+							live: true,
+							via: 'touch',
+							lastSeenAt: h.now(),
+						},
+					],
+				},
 			})
 		);
-		h.setHolds([
-			{
-				simulatorUdid: UDID_A,
-				via: 'claim',
-				holder: { kind: 'codex', sessionId: 'mcp-codex' },
-				holderLive: false,
-			},
-		]);
+		expect(lastUse()).toBe(h.now());
 
-		h.advance(45 * MINUTE);
-		await h.idleService.sweep();
-		expect(h.host.shutdownCalls).toEqual([]);
-		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
-			status: 'protected',
-			protectionReason: 'discovery-unavailable',
-		});
+		h.advance(MINUTE);
+		h.agents.setState(
+			makeAgentState(h.now(), {
+				claims: [
+					{
+						simulatorUdid: UDID_A,
+						kind: 'claude',
+						sessionId: 'sess-1',
+						claimedAt: h.now(),
+					},
+				],
+			})
+		);
+		expect(lastUse()).toBe(h.now());
 	});
 
 	it('protects devices with active slimming jobs, active recipe runs, or starting lanes', async () => {
@@ -963,25 +1102,22 @@ describe('SimulatorIdleShutdownService', () => {
 		);
 
 		h.recipes.setState(makeRecipeState([]));
-		h.setHoldingLanes([
-			{
-				id: 'lane-starting',
-				simulatorUdid: UDID_A,
-				worktreePath: '/Users/dev/code/example',
-				metro: 'stopped',
-				startedAt: h.now(),
-				starting: true,
-			},
-		]);
+		h.setHoldingLanes([{ simulatorUdid: UDID_A, starting: true }]);
 		h.advance(40 * MINUTE);
 		await h.idleService.sweep();
 		expect(h.host.shutdownCalls).toEqual([]);
 		expect(h.idleService.getState().byDevice[UDID_A]?.protectionReason).toBe(
 			'lane-starting'
 		);
+
+		// Once the work is over, the whole idle timeout is still ahead.
+		h.setHoldingLanes(undefined);
+		h.advance(29 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
 	});
 
-	it('does nothing when disabled and persists settings updates immediately', async () => {
+	it('does nothing when disabled, persists settings updates immediately, and warns before the first shutdown', async () => {
 		const h = await createHarness({
 			settings: { enabled: false, timeoutMinutes: 15 },
 		});
@@ -1001,35 +1137,96 @@ describe('SimulatorIdleShutdownService', () => {
 		expect(nextState.settings).toEqual({ enabled: true, timeoutMinutes: 15 });
 
 		await h.idleService.sweep();
-		await waitForCondition(() => h.host.shutdownCalls.length === 1);
-		expect(h.host.shutdownCalls).toEqual([UDID_A]);
+		expect(h.host.shutdownCalls).toEqual([]);
+
+		// Turned off and on again during the warning, it warns anew.
+		h.advance(4 * MINUTE);
+		await h.idleService.setSettings({ enabled: false, timeoutMinutes: 15 });
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
+		await h.idleService.setSettings({ enabled: true, timeoutMinutes: 15 });
+		h.advance(1 * MINUTE);
+		await h.idleService.sweep();
+		await h.finishIdleShutdown(UDID_A);
 	});
 
-	it('backs off after a failed shutdown and cancels if activity arrives before execution', async () => {
+	it('warns anew when the timeout changes back and forth during the warning', async () => {
+		const h = await createHarness();
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('warning');
+
+		await h.idleService.setSettings({ enabled: true, timeoutMinutes: 60 });
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
+		h.advance(IDLE_SHUTDOWN_WARNING_MS);
+		await h.idleService.setSettings({ enabled: true, timeoutMinutes: 30 });
+		await h.idleService.sweep();
+		expect(h.host.shutdownCalls).toEqual([]);
+		await h.finishIdleShutdown(UDID_A);
+	});
+
+	it('backs off after a failed shutdown, then warns anew before it tries again', async () => {
 		const h = await createHarness({ failureCooldownMs: 5 * MINUTE });
 		h.host.setFailShutdown(true);
 
-		h.advance(35 * MINUTE);
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		h.advance(IDLE_SHUTDOWN_WARNING_MS);
 		await h.idleService.sweep();
 		await waitForCondition(
 			() => h.idleService.getState().recentEvents[0]?.status === 'failed'
 		);
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
 		const failedCount = h.simulator.getState().jobs.length;
 
-		// Within cooldown, sweep does not spam another shutdown job.
-		h.advance(2 * MINUTE);
+		// Within the cooldown, a sweep neither announces nor queues another one.
+		h.host.setFailShutdown(false);
+		h.advance(4 * MINUTE);
 		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
 		expect(h.simulator.getState().jobs.length).toBe(failedCount);
 
-		// After cooldown, simulate activity arriving right before simctl shutdown executes.
-		h.host.setFailShutdown(false);
-		h.advance(5 * MINUTE);
-		const origRunAction = h.simulator.runAction.bind(h.simulator);
+		h.advance(1 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.simulator.getState().jobs.length).toBe(failedCount);
+		await h.finishIdleShutdown(UDID_A);
+	});
+
+	it('announces nothing for a shutdown it could not queue until the cooldown is over', async () => {
+		const h = await createHarness({ failureCooldownMs: 5 * MINUTE });
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		h.advance(IDLE_SHUTDOWN_WARNING_MS);
+		vi.spyOn(h.simulator, 'runAction').mockImplementationOnce((action) => ({
+			actionId: action.actionId,
+			accepted: false,
+			error: 'The queue is full.',
+		}));
+		await h.idleService.sweep();
+		expect(h.idleService.getState().recentEvents[0]).toMatchObject({
+			status: 'failed',
+			message: 'The queue is full.',
+		});
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
+
+		h.advance(4 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
+		h.advance(1 * MINUTE);
+		await h.idleService.sweep();
+		await h.finishIdleShutdown(UDID_A);
+	});
+
+	it('cancels a shutdown when something uses the Simulator before it runs', async () => {
+		const h = await createHarness();
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		h.advance(IDLE_SHUTDOWN_WARNING_MS);
+		const runAction = h.simulator.runAction.bind(h.simulator);
 		vi.spyOn(h.simulator, 'runAction').mockImplementationOnce(
 			(action, context) => {
-				// Record fresh activity before the async job reaches assertLifecycleOwnership.
+				// Use that arrives before the job reaches assertLifecycleOwnership.
 				h.idleService.recordActivity(UDID_A, h.now());
-				return origRunAction(action, context);
+				return runAction(action, context);
 			}
 		);
 
@@ -1040,14 +1237,65 @@ describe('SimulatorIdleShutdownService', () => {
 		expect(h.host.shutdownCalls).toEqual([]);
 	});
 
+	it('waits out another whole idle timeout after someone cancels the shutdown', async () => {
+		const h = await createHarness();
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		h.advance(IDLE_SHUTDOWN_WARNING_MS);
+		const runAction = h.simulator.runAction.bind(h.simulator);
+		vi.spyOn(h.simulator, 'runAction').mockImplementationOnce(
+			(action, context) => {
+				const receipt = runAction(action, context);
+				expect(h.simulator.cancelJob(receipt.jobId ?? '')).toBe(true);
+				return receipt;
+			}
+		);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().recentEvents[0]?.status).toBe('cancelled');
+
+		await h.idleService.sweep();
+		expect(h.idleService.getState().recentEvents).toHaveLength(1);
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'idle',
+			idleUntilAt: h.now() + 30 * MINUTE,
+		});
+	});
+
 	it('triggers sweeps automatically on the periodic timer even without window polling', async () => {
 		vi.useFakeTimers();
 		const h = await createHarness({ sweepIntervalMs: 1_000 });
 
 		h.advance(31 * MINUTE);
-		await vi.advanceTimersByTimeAsync(1_000);
-		await vi.advanceTimersByTimeAsync(50);
+		await vi.advanceTimersByTimeAsync(1_050);
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('warning');
 
+		h.advance(IDLE_SHUTDOWN_WARNING_MS);
+		await vi.advanceTimersByTimeAsync(1_050);
 		expect(h.host.shutdownCalls).toEqual([UDID_A]);
+	});
+
+	it('shuts down when a warning or a release is over, not at the next periodic sweep', async () => {
+		vi.useFakeTimers();
+		const h = await createHarness({
+			devices: [
+				makeDevice(UDID_A, 'Idle Device'),
+				makeDevice(UDID_B, 'Released Device'),
+			],
+			sweepIntervalMs: 60 * MINUTE,
+		});
+		const passTime = async (ms: number) => {
+			h.advance(ms);
+			await vi.advanceTimersByTimeAsync(ms);
+		};
+		h.setHolds([makeHold('lane', UDID_B)]);
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		h.idleService.recordActivity(UDID_B);
+		h.setHolds([]);
+
+		await passTime(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS + 1_050);
+		expect(h.host.shutdownCalls).toEqual([UDID_B]);
+		await passTime(IDLE_SHUTDOWN_WARNING_MS);
+		expect(h.host.shutdownCalls).toEqual([UDID_B, UDID_A]);
 	});
 });

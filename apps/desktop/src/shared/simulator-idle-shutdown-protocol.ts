@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import type { DeviceHold } from './device-hold';
 import { simulatorJobIdSchema, udidSchema } from './simulator-protocol';
 
 /**
@@ -10,29 +9,24 @@ import { simulatorJobIdSchema, udidSchema } from './simulator-protocol';
  * `device.shutdown` job (preserving all Simulator data — never erasing).
  *
  * Guardrails:
- * - Active work always protects a Simulator: an in-flight Simulator, Slimming,
- *   or Recipe job; a lane whose Metro is starting or ready (or a lane start
- *   reservation); a live connected app session (`online` on the broker); or
- *   any live hold (`holderLive: true`, including operator-started lanes, live
- *   Claude Code sessions, and Codex sessions active in the last 30 minutes).
- * - Confirmed dead holds (`holderLive: false` with a `releaseAt` deadline)
- *   remain protected until `releaseAt` so `DEVICE_HOLD_GRACE_MS` is honored.
- * - Unconfirmed holds (`unconfirmed: true`, or `holderLive: false` with no
- *   `releaseAt`: a Codex session outside its recent-thread window, or an
- *   `other` agent) do NOT block idle shutdown once the Simulator has had no
- *   activity for the configured timeout and no active Metro/session/job, and
- *   discovery for that agent kind is healthy. The hold record itself is
- *   retained while the Simulator is shut down to reclaim RAM, until the
- *   holder releases it or its idle window in `device-hold.ts` ends.
+ * - Use keeps a Simulator awake, not ownership. A running Metro, a connected
+ *   app, a lane or a claim says that someone started something, not that
+ *   anyone still uses it, so none of them blocks the idle timeout. All of
+ *   them outlast the shutdown: the lane keeps its Metro, port and device, the
+ *   claim keeps its holder, and the Simulator boots again on its next use.
+ * - Work in progress always protects a Simulator: an in-flight Simulator job
+ *   (a recording included), a Slimming job, a Recipe run, or a lane start.
+ * - A Simulator the operator keeps awake is never shut down here.
+ * - An idle Simulator is warned about first, and shuts down only
+ *   {@link IDLE_SHUTDOWN_WARNING_MS} after that warning, so a Mac that slept
+ *   through the timeout still warns once it wakes. One that slept through the
+ *   warning warns again. Any use in between takes the warning back.
  * - A Simulator whose lane or claim was just released returns to the pool
- *   without waiting out the idle timeout: once nothing holds it for
+ *   without waiting out the idle timeout, and without a warning, since its
+ *   holder said it was done: once nothing holds it for
  *   {@link RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS} and nothing has used it since,
- *   it shuts down under every guard above. Lanes only pick shut-down devices,
- *   so a released device left booted is lost to them. The caller decides what
- *   counts as a connected session then: the app a stopped lane left running
- *   does not.
- * - When discovery for a held Simulator's agent kind is `unavailable`, clocks
- *   fail closed (`discovery-unavailable`) and the Simulator is not shut down.
+ *   it shuts down under the guards above. Lanes only pick shut-down devices,
+ *   so a released device left booted is lost to them.
  */
 
 export const DEFAULT_IDLE_SIMULATOR_SHUTDOWN_MINUTES = 30;
@@ -47,6 +41,15 @@ export const MAX_IDLE_SHUTDOWN_EVENTS = 20;
  * that is stopped and started again on the same device takes it back first.
  */
 export const RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS = 30_000;
+/** How long an idle Simulator stays booted after its shutdown is announced. */
+export const IDLE_SHUTDOWN_WARNING_MS = 5 * 60_000;
+/**
+ * How late an announced shutdown may still happen. A sweep runs every minute,
+ * so the Mac slept through one later than this, and it is announced anew.
+ */
+export const IDLE_SHUTDOWN_OVERDUE_MS = 2 * 60_000;
+/** The most Simulators the operator can keep awake at once. */
+export const MAX_KEEP_AWAKE_SIMULATORS = 64;
 
 const MAX_SHORT_TEXT = 4 * 1024;
 const identifierSchema = z.string().trim().min(1).max(256);
@@ -71,16 +74,24 @@ export const DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS: IdleSimulatorShutdownSett
 		timeoutMinutes: DEFAULT_IDLE_SIMULATOR_SHUTDOWN_MINUTES,
 	};
 
+export const keepAwakeSimulatorsSchema = z
+	.array(udidSchema)
+	.max(MAX_KEEP_AWAKE_SIMULATORS);
+
+export const simulatorKeepAwakeRequestSchema = z.strictObject({
+	udid: udidSchema,
+	keepAwake: z.boolean(),
+});
+export type SimulatorKeepAwakeRequest = z.infer<
+	typeof simulatorKeepAwakeRequestSchema
+>;
+
 const idleSimulatorProtectionReasonSchema = z.enum([
 	'active-job',
 	'active-slimming',
 	'active-recipe',
 	'lane-starting',
-	'lane-metro',
-	'connected-session',
-	'live-hold',
-	'abandoned-hold-grace',
-	'discovery-unavailable',
+	'kept-awake',
 ]);
 export type IdleSimulatorProtectionReason = z.infer<
 	typeof idleSimulatorProtectionReasonSchema
@@ -89,12 +100,14 @@ export type IdleSimulatorProtectionReason = z.infer<
 const idleSimulatorDeviceStatusSchema = z.strictObject({
 	udid: udidSchema,
 	lastActivityAt: timestampSchema,
-	status: z.enum(['protected', 'idle', 'shutting-down']),
+	status: z.enum(['protected', 'idle', 'warning', 'shutting-down']),
 	protectionReason: idleSimulatorProtectionReasonSchema.optional(),
-	/** When an unblocked idle Simulator becomes eligible for auto-shutdown. */
+	/** When the idle timeout ends and the shutdown is announced. */
 	idleUntilAt: timestampSchema.optional(),
-	/** Whether an unconfirmed or expired dead hold is still attached to the device. */
-	deadHoldPresent: z.boolean().optional(),
+	/** When an announced or released Simulator shuts down unless it is used. */
+	shutdownAt: timestampSchema.optional(),
+	/** What holds the Simulator, and still does once it is shut down. */
+	heldVia: z.enum(['lane', 'claim']).optional(),
 });
 export type IdleSimulatorDeviceStatus = z.infer<
 	typeof idleSimulatorDeviceStatusSchema
@@ -115,7 +128,8 @@ const idleSimulatorShutdownEventSchema = z.strictObject({
 	jobId: simulatorJobIdSchema.optional(),
 	status: z.enum(['queued', 'complete', 'cancelled', 'failed']),
 	message: shortTextSchema,
-	retainedUnconfirmedHold: z.boolean().optional(),
+	/** What held the Simulator, and still does. */
+	heldVia: z.enum(['lane', 'claim']).optional(),
 	/** `released` when the shutdown followed a hold's release, not the idle timeout. */
 	trigger: z.enum(['idle', 'released']).optional(),
 });
@@ -127,6 +141,8 @@ export const idleSimulatorShutdownStateSchema = z.strictObject({
 	revision: z.number().int().nonnegative(),
 	updatedAt: timestampSchema,
 	settings: idleSimulatorShutdownSettingsSchema,
+	/** Simulators the operator keeps awake, booted or not. */
+	keepAwake: keepAwakeSimulatorsSchema,
 	byDevice: z.record(udidSchema, idleSimulatorDeviceStatusSchema),
 	recentEvents: z
 		.array(idleSimulatorShutdownEventSchema)
@@ -144,80 +160,82 @@ export type SimulatorIdleShutdownBridge = {
 	setIdleSimulatorShutdownSettings: (
 		settings: IdleSimulatorShutdownSettings
 	) => Promise<IdleSimulatorShutdownState>;
+	setSimulatorKeepAwake: (
+		request: SimulatorKeepAwakeRequest
+	) => Promise<IdleSimulatorShutdownState>;
+	/** Counts as use of the Simulator: its idle timeout starts over. */
+	markSimulatorInUse: (udid: string) => Promise<IdleSimulatorShutdownState>;
 };
 
 export type IdleSimulatorEvaluationInput = Readonly<{
-	udid: string;
 	now: number;
 	timeoutMs: number;
 	lastActivityAt: number;
-	lane?:
-		| Readonly<{
-				starting?: boolean | undefined;
-				metro: 'starting' | 'ready' | 'stopped';
-		  }>
-		| undefined;
-	hold?: DeviceHold | undefined;
-	discovery: Readonly<{
-		claude: 'ok' | 'unavailable';
-		codex: 'ok' | 'unavailable';
-	}>;
-	hasOnlineSession: boolean;
 	hasActiveSimulatorJob: boolean;
 	hasActiveSlimmingJob: boolean;
 	hasActiveRecipeRun: boolean;
+	laneStarting: boolean;
+	keptAwake: boolean;
 	/** True when an automated idle-shutdown job is already queued or running for this UDID. */
 	shutdownPending?: boolean;
+	/** When the operator was last warned that this Simulator shuts down. */
+	warnedAt?: number | undefined;
 	/**
 	 * When the Simulator's last lane or claim was released, if nothing has
-	 * used it since. It may then shut down `releaseDelayMs` after that.
+	 * used or held it since. It shuts down `RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS`
+	 * after that.
 	 */
 	releasedAt?: number | undefined;
-	releaseDelayMs?: number | undefined;
 }>;
 
 export type IdleSimulatorEvaluation =
-	| Readonly<{
-			eligible: false;
-			status: 'shutting-down';
-			/** Whether the Simulator is actively busy and should keep advancing lastActivityAt. */
-			keepsActive: false;
-			deadHoldPresent: boolean;
-	  }>
+	| Readonly<{ eligible: false; status: 'shutting-down' }>
 	| Readonly<{
 			eligible: false;
 			status: 'protected';
 			protectionReason: IdleSimulatorProtectionReason;
 			/**
-			 * Active work (running Metro, connected session, active jobs) advances
-			 * `lastActivityAt` so a Simulator gets a full idle window after the work
-			 * ends. Passive waits (abandoned grace, discovery unavailable, or a live
-			 * hold with no running Metro/session) protect without resetting the
-			 * device's real last-activity timestamp.
+			 * Work in progress advances `lastActivityAt`, so a Simulator gets a
+			 * full idle window after the work ends. Keeping one awake protects it
+			 * without pretending that anyone used it.
 			 */
 			keepsActive: boolean;
-			deadHoldPresent: boolean;
 	  }>
 	| Readonly<{
 			eligible: false;
 			status: 'idle';
-			keepsActive: false;
 			idleMs: number;
-			idleUntilAt: number;
-			deadHoldPresent: boolean;
+			/** Absent for a released Simulator, which does not wait out the timeout. */
+			idleUntilAt?: number;
+			/** Set for a released Simulator only. */
+			shutdownAt?: number;
+			/** The timeout is over: announce the shutdown before it happens. */
+			warningDue: boolean;
+	  }>
+	| Readonly<{
+			eligible: false;
+			status: 'warning';
+			idleMs: number;
+			shutdownAt: number;
 	  }>
 	| Readonly<{
 			eligible: true;
-			status: 'idle';
-			keepsActive: false;
+			status: 'idle' | 'warning';
 			idleMs: number;
-			idleUntilAt: number;
-			retainedUnconfirmedHold: boolean;
-			expiredConfirmedClaim: boolean;
-			/** Eligible because its hold was released, before the idle timeout. */
+			shutdownAt: number;
+			/** Eligible because its hold was released, not because it was idle. */
 			released: boolean;
-			deadHoldPresent: boolean;
 	  }>;
+
+function workInProgress(
+	input: IdleSimulatorEvaluationInput
+): IdleSimulatorProtectionReason | undefined {
+	if (input.hasActiveSimulatorJob) return 'active-job';
+	if (input.hasActiveSlimmingJob) return 'active-slimming';
+	if (input.hasActiveRecipeRun) return 'active-recipe';
+	if (input.laneStarting) return 'lane-starting';
+	return undefined;
+}
 
 /**
  * Pure policy evaluation for one booted Simulator. Shared by the background
@@ -227,168 +245,62 @@ export type IdleSimulatorEvaluation =
 export function evaluateBootedSimulatorIdle(
 	input: IdleSimulatorEvaluationInput
 ): IdleSimulatorEvaluation {
-	const {
-		now,
-		timeoutMs,
-		lastActivityAt,
-		lane,
-		hold,
-		discovery,
-		hasOnlineSession,
-		hasActiveSimulatorJob,
-		hasActiveSlimmingJob,
-		hasActiveRecipeRun,
-		shutdownPending = false,
-		releasedAt,
-		releaseDelayMs = RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS,
-	} = input;
-	const deadHoldPresent = Boolean(hold && !hold.holderLive);
-
-	if (shutdownPending) {
+	const { now, timeoutMs, lastActivityAt, releasedAt, warnedAt } = input;
+	if (input.shutdownPending) {
+		return { eligible: false, status: 'shutting-down' };
+	}
+	const work = workInProgress(input);
+	if (work) {
 		return {
 			eligible: false,
-			status: 'shutting-down',
+			status: 'protected',
+			protectionReason: work,
+			keepsActive: true,
+		};
+	}
+	if (input.keptAwake) {
+		return {
+			eligible: false,
+			status: 'protected',
+			protectionReason: 'kept-awake',
 			keepsActive: false,
-			deadHoldPresent,
 		};
-	}
-	if (hasActiveSimulatorJob) {
-		return {
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'active-job',
-			keepsActive: true,
-			deadHoldPresent,
-		};
-	}
-	if (hasActiveSlimmingJob) {
-		return {
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'active-slimming',
-			keepsActive: true,
-			deadHoldPresent,
-		};
-	}
-	if (hasActiveRecipeRun) {
-		return {
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'active-recipe',
-			keepsActive: true,
-			deadHoldPresent,
-		};
-	}
-	if (lane?.starting) {
-		return {
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'lane-starting',
-			keepsActive: true,
-			deadHoldPresent,
-		};
-	}
-	if (lane && (lane.metro === 'starting' || lane.metro === 'ready')) {
-		return {
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'lane-metro',
-			keepsActive: true,
-			deadHoldPresent,
-		};
-	}
-	if (hasOnlineSession) {
-		return {
-			eligible: false,
-			status: 'protected',
-			protectionReason: 'connected-session',
-			keepsActive: true,
-			deadHoldPresent,
-		};
-	}
-	if (hold) {
-		if (hold.holderLive) {
-			return {
-				eligible: false,
-				status: 'protected',
-				protectionReason: 'live-hold',
-				keepsActive: false,
-				deadHoldPresent: false,
-			};
-		}
-		if (
-			hold.holder &&
-			((hold.holder.kind === 'claude' && discovery.claude === 'unavailable') ||
-				(hold.holder.kind === 'codex' && discovery.codex === 'unavailable'))
-		) {
-			return {
-				eligible: false,
-				status: 'protected',
-				protectionReason: 'discovery-unavailable',
-				keepsActive: false,
-				deadHoldPresent: true,
-			};
-		}
-		if (
-			hold.unconfirmed !== true &&
-			hold.releaseAt !== undefined &&
-			now < hold.releaseAt
-		) {
-			return {
-				eligible: false,
-				status: 'protected',
-				protectionReason: 'abandoned-hold-grace',
-				keepsActive: false,
-				deadHoldPresent: true,
-			};
-		}
 	}
 
 	const idleMs = Math.max(0, Math.round(now - lastActivityAt));
-	// A released Simulator nothing holds goes back to the pool soon after.
-	const releaseUntilAt =
-		releasedAt !== undefined && !hold ? releasedAt + releaseDelayMs : undefined;
-	const idleUntilAt =
-		releaseUntilAt === undefined
-			? lastActivityAt + timeoutMs
-			: Math.min(lastActivityAt + timeoutMs, releaseUntilAt);
-	const released =
-		releaseUntilAt !== undefined && now >= releaseUntilAt && idleMs < timeoutMs;
-	if (idleMs >= timeoutMs || released) {
-		const retainedUnconfirmedHold = Boolean(
-			hold &&
-				!hold.holderLive &&
-				(hold.releaseAt === undefined ||
-					(hold.unconfirmed === true && now < hold.releaseAt))
-		);
-		const expiredConfirmedClaim = Boolean(
-			hold &&
-				hold.via === 'claim' &&
-				!hold.holderLive &&
-				hold.releaseAt !== undefined &&
-				now >= hold.releaseAt
-		);
-		return {
-			eligible: true,
-			status: 'idle',
-			keepsActive: false,
-			idleMs,
-			idleUntilAt,
-			retainedUnconfirmedHold,
-			expiredConfirmedClaim,
-			released,
-			deadHoldPresent,
-		};
+	if (releasedAt !== undefined) {
+		const shutdownAt = releasedAt + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS;
+		return now >= shutdownAt
+			? { eligible: true, status: 'idle', idleMs, shutdownAt, released: true }
+			: {
+					eligible: false,
+					status: 'idle',
+					idleMs,
+					shutdownAt,
+					warningDue: false,
+				};
 	}
 
-	return {
-		eligible: false,
-		status: 'idle',
-		keepsActive: false,
-		idleMs,
-		idleUntilAt,
-		deadHoldPresent,
-	};
+	const idleUntilAt = lastActivityAt + timeoutMs;
+	// A warning from before the last use, or before a longer timeout would have
+	// ended, announced a shutdown that did not happen. So did one slept through.
+	if (
+		warnedAt === undefined ||
+		warnedAt < idleUntilAt ||
+		now > warnedAt + IDLE_SHUTDOWN_WARNING_MS + IDLE_SHUTDOWN_OVERDUE_MS
+	) {
+		return {
+			eligible: false,
+			status: 'idle',
+			idleMs,
+			idleUntilAt,
+			warningDue: now >= idleUntilAt,
+		};
+	}
+	const shutdownAt = warnedAt + IDLE_SHUTDOWN_WARNING_MS;
+	return now >= shutdownAt
+		? { eligible: true, status: 'warning', idleMs, shutdownAt, released: false }
+		: { eligible: false, status: 'warning', idleMs, shutdownAt };
 }
 
 /** Validates a renderer minutes field against the shared settings schema. */
@@ -416,6 +328,23 @@ export function parseIdleShutdownMinutesInput(
 	return { minutes };
 }
 
+/**
+ * Why an idle Simulator is about to shut down, and what outlasts it. It says
+ * what was seen, since taps made in another app never reach RN Devtools.
+ */
+export function idleShutdownReason(
+	timeoutMinutes: number,
+	heldVia: IdleSimulatorDeviceStatus['heldVia']
+): string {
+	const kept =
+		heldVia === 'lane'
+			? 'Its lane and Metro keep running.'
+			: heldVia === 'claim'
+				? 'Its claim is kept.'
+				: 'Its apps and data are kept.';
+	return `No use seen for ${timeoutMinutes} min. ${kept}`;
+}
+
 /** Human-readable explanation for why a booted Simulator is currently protected. */
 export function idleProtectionLabel(
 	reason: IdleSimulatorProtectionReason
@@ -429,15 +358,7 @@ export function idleProtectionLabel(
 			return 'Recipe run in progress';
 		case 'lane-starting':
 			return 'Lane starting';
-		case 'lane-metro':
-			return 'Active lane Metro';
-		case 'connected-session':
-			return 'Connected app session';
-		case 'live-hold':
-			return 'Live hold';
-		case 'abandoned-hold-grace':
-			return 'Abandoned hold grace period';
-		case 'discovery-unavailable':
-			return 'Agent discovery unavailable';
+		case 'kept-awake':
+			return 'Kept awake';
 	}
 }

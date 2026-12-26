@@ -38,8 +38,17 @@ Local iOS Simulator tooling on macOS:
 
 - Multi-Simulator fleet discovery, creation, cloning, boot/shutdown, erase/delete,
   installed-app inventory, process drill-down, disk inventory, and host/device metrics
+- A warning after 30 minutes of inactivity by default, followed by shutdown five
+  minutes later. Change the timeout in Settings or use **Keep awake** on a
+  particular Simulator. Its lane, Metro and claim survive shutdown. A capture by
+  its holder wakes it and reopens the lane's app at its first screen
+- **Clean up** shows last use and disk usage. Choose **Largest first** to find
+  the biggest devices or review suggestions for unavailable Simulators and
+  those unused for 30 days. Confirm the named devices together. RN Devtools
+  rechecks each one before deletion and skips any that changed or came into use
 - Experimental SimSlim profiles with compatibility gating, exact previews, checkpoints,
-  verification, rollback, drift repair, capability doctor, and sequential batches
+  verification, rollback, drift repair, capability doctor, sequential batches, and a notice
+  when macOS has undone a profile
 - Bundle-aware app install/launch/terminate, deep links, APNs payloads, permissions,
   location/routes, locale/time zone, appearance, Dynamic Type, status bar, keychain,
   pasteboard, and main-owned directory reveal actions
@@ -59,7 +68,8 @@ Local iOS Simulator tooling on macOS:
 - Lanes: one git worktree on one Simulator with its own leased Metro port, so
   several branches and coding agents run side by side. Lanes refuse to steal a
   worktree, Simulator, or port; Metro health, agent attribution, and the Metro
-  log are visible on the fleet wall and in the Lanes panel
+  log are visible on the fleet wall and in the Lanes panel. Choose **Automatic**
+  in **Start lane** to use the first free Simulator in the order set in Settings
 
   A lane's first dev-client launch, at its start or later, whoever runs it,
   terminates a running copy of the lane's app on its Simulator first, so the

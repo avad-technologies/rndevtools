@@ -78,7 +78,7 @@ Devtools, only on Simulators the calling session holds or that nobody holds
 verified or the user approved once in the app. `lane --operation up --slim
 <profile>` applies a profile in the lane's own boot→slim→Metro→launch sequence
 under the same gates. `lane --operation up` needs only `--worktree`: without
-`--udid` the desktop picks an available, shut-down iPhone, and when none is free it returns a
+`--udid` the desktop picks an available, shut-down Simulator, and when none is free it returns a
 `deviceRequest` that the user settles in the Lanes panel (use an existing
 Simulator, clone one, or dismiss) while the agent polls `lane --operation ls`. `act` is limited to the desktop service's explicit
 unattended-action allowlist.
@@ -99,8 +99,20 @@ rndevtools lane --operation launch --lane-id LANE_ID
 
 Its flags, like any command's, make it ignore stdin, so automation that leaves
 its input pipe open does not block it; `--operation` and `--udid` are both
-required. Read-only MCP approvals are unchanged. Reload the agent client to
-discover the new tool and review its tool-approval policy.
+required.
+
+By default, RN Devtools warns after 30 idle minutes and shuts down five minutes
+later. Run `rndevtools simulators` to see the configured timeout and upcoming
+shutdowns. A capture can wake a Simulator this session holds and reopen the
+lane's app at its first screen. Check the screenshot before sending input.
+Use `rndevtools capture --udid DEVICE_UDID --wake=false` for a passive preview.
+Like the MCP screen resource, it leaves a sleeping device off and preserves
+the idle deadline.
+
+Reload the agent client to pick up the new MCP tool descriptions. Review
+existing approval lists for `capture`, `apps`, `elements`, `screen` and `wait`.
+Those tools can wake a held Simulator and no longer carry a read-only hint.
+Setup preserves existing approval lists.
 
 ## MCP server
 
@@ -567,8 +579,8 @@ reads the scheme and bundle identifier from `lane.ios` in `.rndevtools.json`
 or the static Expo config when it starts. See [app configuration](../../README.md#app-configuration-for-lanes)
 for dynamic apps and required environment variables. A lane started without a scheme opens its
 dev client only through `launch --url` with a full launch URL, which the
-error's `recovery` gives. Without `--udid` the desktop picks a free iPhone
-that is shut down, unclaimed and outside any other lane. When none is free it parks
+error's `recovery` gives. Without `--udid` the desktop follows the Simulator
+order in Settings, skipping devices that are running, claimed or in a lane. When none is free it parks
 a device request for the user and `lane --operation ls` reports how it was
 settled. A request fulfilled with a lane whose launch then failed says so in
 its `message`, which gives the command that launches the lane again.

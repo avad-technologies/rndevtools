@@ -1,3 +1,7 @@
+import {
+	type CleanupSimulator,
+	simulatorLastUseText,
+} from '../shared/simulator-cleanup-protocol';
 import type { SimulatorAction } from '../shared/simulator-protocol';
 
 export type SimulatorConfirmationCopy = { detail: string; title: string };
@@ -40,6 +44,28 @@ function safePromptLine(value: string): string {
 	);
 }
 
+/** Names every Simulator a cleanup deletes: one confirmation covers them all. */
+export function simulatorDeletionCopy(
+	simulators: readonly CleanupSimulator[],
+	now: number
+): SimulatorConfirmationCopy & { confirmLabel: string } {
+	const one = simulators.length === 1;
+	const what = one ? 'Simulator' : `${simulators.length} Simulators`;
+	const lines = simulators.map(
+		({ lastUsedAt, name, pairedWith, runtimeName, udid }) => {
+			const pairing = pairedWith
+				? ` · removes pairing with ${safePromptLine(pairedWith)}`
+				: '';
+			return `${safePromptLine(name)} (${safePromptLine(runtimeName)}, ${udid.slice(0, 8)}): ${simulatorLastUseText(lastUsedAt, now).toLowerCase()}${pairing}`;
+		}
+	);
+	return {
+		title: one ? 'Delete this Simulator?' : `Delete these ${what}?`,
+		detail: `${lines.join('\n')}\n\n${one ? 'It and its' : 'They and their'} apps and data are permanently deleted. This cannot be undone.`,
+		confirmLabel: `Delete ${what}`,
+	};
+}
+
 function exactTarget(device: SimulatorConfirmationDevice): string {
 	return `UDID: ${device.udid}\nTarget name: ${safePromptLine(device.name)}`;
 }
@@ -58,7 +84,7 @@ export function simulatorConfirmationCopy(
 	if (action.kind === 'device.delete') {
 		return {
 			title: 'Delete this Simulator?',
-			detail: `${exactTarget(device)}\n\nThis Simulator and all of its local data will be permanently deleted.`,
+			detail: `${exactTarget(device)}\n\nThis Simulator and all of its local data will be permanently deleted. Any watch pairing will also be removed.`,
 		};
 	}
 	if (action.kind === 'disk.cleanup') {

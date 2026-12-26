@@ -309,8 +309,8 @@ func (session *session) writeError() error {
 // sequencer keeps the order in which calls naming the same device
 // arrived, where that order shows: a call starts only after the earlier
 // calls that may change one of its devices have finished, so a swipe's steps
-// and the screenshot after them run in the agent's order. A read-only call
-// holds nothing up, so a long wait never delays the device it watches.
+// and the screenshot after them run in the agent's order. Observations
+// hold nothing up, so a long wait never delays the input it watches for.
 type sequencer struct {
 	lock sync.Mutex
 	// latest is, per device, the done channel of the last call admitted that
@@ -353,7 +353,7 @@ func (order *sequencer) release(devices []string, done chan struct{}) {
 }
 
 // callScope is what the ordering needs from a call: the devices it names,
-// and whether it may change them, which any tool not marked read-only may.
+// and whether later calls must wait for it to finish.
 func callScope(request rpcRequest) (devices []string, mutating bool) {
 	switch request.Method {
 	case "tools/call":
@@ -381,6 +381,13 @@ func callScope(request rpcRequest) (devices []string, mutating bool) {
 			}
 			op, _ := call.Arguments["operation"].(string)
 			return devices, op != "ls" && op != "status" && op != "capture"
+		}
+		// Observations can now wake a held device, so they need approval.
+		// Keep their original concurrency: the desktop coalesces wakes and
+		// rejects stale input arriving during a restart.
+		switch kind {
+		case protocol.CommandWait, protocol.CommandCapture, protocol.CommandScreen, protocol.CommandElements, protocol.CommandApps:
+			return namedDevices(call.Arguments), false
 		}
 		return namedDevices(call.Arguments), !toolMeta[kind].readOnly
 	case "resources/read":
@@ -555,7 +562,8 @@ const instructions = `For Android emulators use android with operation ls, then 
 	`hand: a dev client only re-pointed at a new Metro stays registered as a debug target on the Metro it ` +
 	`came from (a lane restarts its app on its first dev-client launch by itself). To recover a Simulator this exact session ` +
 	`already holds, use simulator with operation "shutdown" or "boot" and its UDID. Follow a pending job before ` +
-	`starting the next operation. For a worktree with ` +
+	`starting the next operation. By default an idle Simulator gets a warning after 30 minutes and shuts down five minutes ` +
+	`later. Its lane or claim stays yours. Capture to wake it and see the app's first screen before you send input. For a worktree with ` +
 	`supabase/config.toml, get its own database with supabase (operation "up") or lane (operation up), which ` +
 	`connects the app automatically; if RN Devtools says it is not managing that worktree, start ` +
 	`it yourself from the worktree with supabase start --runtime native (never without --runtime ` +

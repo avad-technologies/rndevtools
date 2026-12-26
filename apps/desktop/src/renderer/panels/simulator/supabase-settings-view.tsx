@@ -1,6 +1,5 @@
 import { Button } from '@heroui/react/button';
 import { Input } from '@heroui/react/input';
-import { Switch } from '@heroui/react/switch';
 import {
 	Check,
 	FolderOpen,
@@ -19,6 +18,10 @@ import {
 	useRef,
 	useState,
 } from 'react';
+import {
+	SimulatorFieldSwitch,
+	SimulatorSwitch,
+} from '@/components/simulator-switch';
 import { SupabaseNotice, SupabaseSelect } from '@/components/supabase-ui';
 import {
 	DisabledReason,
@@ -655,31 +658,25 @@ function FeatureSurface({
 					Local Supabase (alpha)
 				</h2>
 				<div className="supabase-feature-switch">
-					<Switch
+					<SimulatorSwitch
 						{...(availability.allowed
 							? {}
 							: { 'aria-describedby': switchReasonId })}
 						aria-label="Local Supabase"
 						isDisabled={!availability.allowed}
 						isSelected={enabled}
-						size="sm"
 						onChange={onSetEnabled}
 					>
-						<Switch.Content>
-							<span className="supabase-switch-label">
-								{isPending('feature')
-									? enabled
-										? 'Turning off…'
-										: 'Turning on…'
-									: enabled
-										? 'On'
-										: 'Off'}
-							</span>
-						</Switch.Content>
-						<Switch.Control>
-							<Switch.Thumb />
-						</Switch.Control>
-					</Switch>
+						<span className="supabase-switch-label">
+							{isPending('feature')
+								? enabled
+									? 'Turning off…'
+									: 'Turning on…'
+								: enabled
+									? 'On'
+									: 'Off'}
+						</span>
+					</SimulatorSwitch>
 					<span className="supabase-field-hint">
 						{enabled ? 'Turn off…' : 'Turn on…'}
 					</span>
@@ -836,27 +833,21 @@ function SettingSwitch({
 }) {
 	return (
 		<div className="supabase-switch-row">
-			<Switch
+			<SimulatorFieldSwitch
 				{...lockedProps}
-				aria-label={label}
+				description={
+					<>
+						{description}
+						{warning ? (
+							<span className="supabase-switch-warning">{warning}</span>
+						) : null}
+					</>
+				}
+				label={label}
 				isDisabled={disabled}
 				isSelected={selected}
-				size="sm"
 				onChange={onChange}
-			>
-				<Switch.Content>
-					<span className="sim-switch-copy">
-						<strong>{label}</strong>
-						<small>{description}</small>
-						{warning ? (
-							<small className="supabase-switch-warning">{warning}</small>
-						) : null}
-					</span>
-				</Switch.Content>
-				<Switch.Control>
-					<Switch.Thumb />
-				</Switch.Control>
-			</Switch>
+			/>
 		</div>
 	);
 }

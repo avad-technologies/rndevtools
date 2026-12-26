@@ -2806,6 +2806,72 @@ describe('LaneService', () => {
 		expect(laneIds()).toEqual([owned.id]);
 	});
 
+	it('gives a lane that names no Simulator the first free one in the order the user saved', async () => {
+		const third = 'CCCCCCCC-2222-4333-8444-555555555555';
+		simulator.state = simulatorState([
+			{ udid: UDID, state: 'shutdown' },
+			{ udid: OTHER_UDID, state: 'shutdown' },
+			{ udid: third, state: 'shutdown' },
+		]);
+		const setOrder = (lanes: LaneService, simulatorUdids: string[]) =>
+			lanes.runOperation({
+				actionId: 'op-order',
+				kind: 'lane.set-pick-order',
+				simulatorUdids,
+			});
+		expect(await setOrder(service, [third])).toMatchObject({
+			completed: false,
+			error: 'This session cannot save a Simulator order.',
+		});
+		await service.stop();
+
+		let saved: readonly string[] = [];
+		service = new LaneService({
+			store,
+			simulator,
+			metro,
+			worktrees,
+			now: () => now,
+			pickOrder: {
+				read: () => saved,
+				write: async (udids) => {
+					saved = udids;
+				},
+			},
+		});
+		await service.start();
+		expect(service.getState().pickOrder).toBeUndefined();
+		const pushed = vi.fn();
+		service.subscribe(pushed);
+		const receipt = await setOrder(service, [third, OTHER_UDID]);
+		expect(receipt).toMatchObject({
+			completed: true,
+			state: { pickOrder: [third, OTHER_UDID] },
+		});
+		expect(pushed).toHaveBeenCalled();
+
+		const up = (worktreePath: string) =>
+			service.runOperation({
+				actionId: 'op-ordered-up',
+				kind: 'lane.start',
+				worktreePath,
+				environment: 'development',
+				launch: false,
+			});
+		expect(await up(WORKTREE)).toMatchObject({
+			lane: { simulatorUdid: third },
+		});
+		// Only the first lane's Simulator started; the fake starts them all.
+		simulator.state = simulatorState([
+			{ udid: UDID, state: 'shutdown' },
+			{ udid: OTHER_UDID, state: 'shutdown' },
+			{ udid: third, state: 'booted' },
+		]);
+		expect(await up(OTHER_WORKTREE)).toMatchObject({
+			lane: { simulatorUdid: OTHER_UDID },
+		});
+	});
+
 	it('releases a lane whose owner has been gone past the grace period, and only then', async () => {
 		metro.healthyPorts.add(8_100);
 		let holderLive = true;
@@ -8228,6 +8294,35 @@ describe('LaneService', () => {
 			expect(lanes.getState().lanes[0]?.backend).not.toHaveProperty('launch');
 		});
 
+		it('boots a Simulator that shut down while a launch was held back, for that launch', async () => {
+			const late = deferred<LaneBackendLateAttach>();
+			backends.answers.push(starting(late.promise));
+			expect((await up()).backend).toMatchObject({ launch: 'deferred' });
+			expect(kinds()).toEqual(['device.boot']);
+			simulator.state = simulatorState([{ udid: UDID, state: 'shutdown' }]);
+			late.resolve(ready());
+			await eventually(() =>
+				expect(kinds()).toEqual([
+					'device.boot',
+					'device.boot',
+					'app.list',
+					'app.terminate',
+					'url.open',
+				])
+			);
+		});
+
+		it('leaves a Simulator that shut down off when only its Metro restarts for a moved backend', async () => {
+			const started = await up();
+			expect(started.completed).toBe(true);
+			const actions = kinds();
+			simulator.state = simulatorState([{ udid: UDID, state: 'shutdown' }]);
+			backends.answers.push(ready(MOVED_API_URL));
+			await lanes.restartMetro(started.lane?.id as string, 'ports-moved');
+			expect(metro.started[1]?.laneEnv).toEqual(backendEnv(MOVED_API_URL));
+			expect(kinds()).toEqual(actions);
+		});
+
 		it.each([true, false])(
 			'restarts the app on the launch a resumed lane up held back for its backend only when asked (restart %s)',
 			async (restart) => {
@@ -10134,6 +10229,105 @@ describe('LaneService', () => {
 				simulatorUdid: CLONE_UDID,
 			});
 			expect(kinds().slice(-2)).toEqual(['app.list', 'app.terminate']);
+		});
+	});
+
+	describe('a lane whose Simulator has shut down', () => {
+		const kinds = () => simulator.actions.map((action) => action.kind);
+
+		/** A launched lane whose Simulator an idle shutdown has turned off since. */
+		async function asleepLane(): Promise<{ laneId: string; mark: number }> {
+			// Every spawn gets its own PID, so a restarted Metro is a live one.
+			metro.start = async (input) => {
+				metro.healthyPorts.add(input.port);
+				return metro.launch(input);
+			};
+			const started = await service.runOperation({
+				actionId: 'op-asleep-start',
+				kind: 'lane.start',
+				worktreePath: WORKTREE,
+				simulatorUdid: UDID,
+				environment: 'development',
+				launch: true,
+			});
+			expect(started.completed).toBe(true);
+			simulator.state = simulatorState([{ udid: UDID, state: 'shutdown' }]);
+			return {
+				laneId: started.lane?.id as string,
+				mark: simulator.actions.length,
+			};
+		}
+
+		function launch(laneId: string) {
+			return service.runOperation({
+				actionId: `op-wake-${Math.random().toString(16).slice(2)}`,
+				kind: 'lane.launch',
+				laneId,
+			});
+		}
+
+		it('boots it before a launch opens the app, on the same Metro', async () => {
+			const { laneId, mark } = await asleepLane();
+			simulator.bootWarnings = ['Simulator window could not open.'];
+			const launched = await launch(laneId);
+			expect(launched.completed).toBe(true);
+			expect(launched.lane).toMatchObject({ id: laneId, port: 8_100 });
+			expect(launched.warnings).toEqual(simulator.bootWarnings);
+			expect(kinds().slice(mark)).toEqual([
+				'device.boot',
+				'app.list',
+				'url.open',
+			]);
+			expect(simulator.actions[mark]).toMatchObject({ udid: UDID });
+			expect(metro.started).toHaveLength(1);
+		});
+
+		it('boots it again when a shutdown that has not finished would turn it off', async () => {
+			const { laneId, mark } = await asleepLane();
+			simulator.state = simulatorState(
+				[{ udid: UDID, state: 'booted' }],
+				[
+					{
+						id: 'idle-shutdown',
+						actionId: 'idle-shutdown',
+						kind: 'device.shutdown',
+						status: 'running',
+						progressSequence: 1,
+						phase: 'running',
+						createdAt: 1,
+						deviceUdid: UDID,
+					} as unknown as SimulatorJob,
+				]
+			);
+			expect((await launch(laneId)).completed).toBe(true);
+			expect(kinds().slice(mark)).toEqual([
+				'device.boot',
+				'app.list',
+				'url.open',
+			]);
+		});
+
+		it('names the lane and opens nothing when it cannot boot', async () => {
+			const { laneId, mark } = await asleepLane();
+			simulator.failKinds['device.boot'] = 'Unable to boot the Simulator.';
+			const launched = await launch(laneId);
+			expect(launched.completed).toBe(false);
+			expect(launched.error).toContain('Unable to boot the Simulator.');
+			expect(launched.lane?.id).toBe(laneId);
+			expect(kinds().slice(mark)).toEqual(['device.boot']);
+		});
+
+		it('stays off through a Metro restart, and boots for the next launch', async () => {
+			const { laneId, mark } = await asleepLane();
+			await service.restartMetro(laneId, 'operator');
+			expect(metro.started).toHaveLength(2);
+			expect(kinds()).toHaveLength(mark);
+			expect((await launch(laneId)).completed).toBe(true);
+			expect(kinds().slice(mark)).toEqual([
+				'device.boot',
+				'app.list',
+				'url.open',
+			]);
 		});
 	});
 

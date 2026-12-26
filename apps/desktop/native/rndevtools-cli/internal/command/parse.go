@@ -100,6 +100,7 @@ var commandFields = map[protocol.Command][]fieldSpec{
 	protocol.CommandCapture: {
 		{flagName: "udid", path: []string{"udid"}, kind: fieldString, usage: "Simulator UDID."},
 		{flagName: "format", path: []string{"format"}, kind: fieldString, usage: "png or jpeg."},
+		{flagName: "wake", path: []string{"wake"}, kind: fieldBoolean, usage: "Set false for a passive preview that leaves a shut-down Simulator off and does not reset its idle timer."},
 		{flagName: "name", path: []string{"name"}, kind: fieldString, usage: "Capture name."},
 	},
 	protocol.CommandRecord: {
@@ -131,7 +132,7 @@ var commandFields = map[protocol.Command][]fieldSpec{
 	protocol.CommandLane: {
 		{flagName: "operation", path: []string{"operation"}, kind: fieldString, usage: "up, down, ls, status, launch, or log. Use status to find the exact Simulator and check its app connection without relaunching."},
 		{flagName: "worktree", path: []string{"worktreePath"}, kind: fieldString, usage: "Absolute worktree path (up; or to address a lane).", cwdRelative: true},
-		{flagName: "udid", path: []string{"udid"}, kind: fieldString, usage: "Simulator UDID the lane runs on (up). Omit it to let RN Devtools pick a free iPhone that is shut down. Pass the exact UDID to share a running device with an embedded viewer. When none is free the result carries a deviceRequest for the user to settle in the app."},
+		{flagName: "udid", path: []string{"udid"}, kind: fieldString, usage: "Simulator UDID the lane runs on (up). Omit it to let RN Devtools pick a free Simulator that is shut down, in the user's order. Pass the exact UDID to share a running device with an embedded viewer. When none is free the result carries a deviceRequest for the user to settle in the app."},
 		{flagName: "environment", path: []string{"environment"}, kind: fieldString, usage: "Lane environment id; selects the Metro port range (up)."},
 		{flagName: "preferred-port", path: []string{"preferredPort"}, kind: fieldInteger, usage: "Specific Metro port inside the environment range (up)."},
 		{flagName: "launch", path: []string{"launch"}, kind: fieldBoolean, usage: "Open the dev client once Metro is ready (up; default true)."},

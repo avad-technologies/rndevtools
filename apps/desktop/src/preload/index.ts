@@ -80,11 +80,22 @@ import {
 	recipeSummarySchema,
 } from '../shared/recipe-protocol';
 import {
+	type SimulatorCleanupBridge,
+	type SimulatorCleanupInventory,
+	type SimulatorDeletionRequest,
+	type SimulatorDeletionResult,
+	simulatorCleanupInventorySchema,
+	simulatorDeletionRequestSchema,
+	simulatorDeletionResultSchema,
+} from '../shared/simulator-cleanup-protocol';
+import {
 	type IdleSimulatorShutdownSettings,
 	type IdleSimulatorShutdownState,
 	idleSimulatorShutdownSettingsSchema,
 	idleSimulatorShutdownStateSchema,
 	type SimulatorIdleShutdownBridge,
+	type SimulatorKeepAwakeRequest,
+	simulatorKeepAwakeRequestSchema,
 } from '../shared/simulator-idle-shutdown-protocol';
 import {
 	type SimulatorInput,
@@ -117,6 +128,7 @@ import {
 	simulatorOnboardingOperationSchema,
 	simulatorOnboardingReceiptSchema,
 	simulatorStateSchema,
+	udidSchema,
 } from '../shared/simulator-protocol';
 import {
 	SIMULATOR_STREAM_MAX_FRAME_BYTES,
@@ -242,6 +254,7 @@ const bridge: DesktopBridge &
 	UpdateBridge &
 	SimulatorBridge &
 	SimulatorIdleShutdownBridge &
+	SimulatorCleanupBridge &
 	SlimmingBridge &
 	RecipeBridge &
 	BuildInsightsBridge &
@@ -384,6 +397,28 @@ const bridge: DesktopBridge &
 				validated
 			)
 		) as IdleSimulatorShutdownState;
+	},
+	setSimulatorKeepAwake: async (request: SimulatorKeepAwakeRequest) => {
+		const validated = simulatorKeepAwakeRequestSchema.parse(request);
+		return idleSimulatorShutdownStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.setSimulatorKeepAwake, validated)
+		) as IdleSimulatorShutdownState;
+	},
+	markSimulatorInUse: async (udid: string) => {
+		const validated = udidSchema.parse(udid);
+		return idleSimulatorShutdownStateSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.markSimulatorInUse, validated)
+		) as IdleSimulatorShutdownState;
+	},
+	getSimulatorCleanup: async () =>
+		simulatorCleanupInventorySchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.getSimulatorCleanup)
+		) as SimulatorCleanupInventory,
+	deleteSimulators: async (request: SimulatorDeletionRequest) => {
+		const validated = simulatorDeletionRequestSchema.parse(request);
+		return simulatorDeletionResultSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.deleteSimulators, validated)
+		) as SimulatorDeletionResult;
 	},
 	getSlimmingState: async () =>
 		slimmingStateSchema.parse(

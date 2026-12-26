@@ -1,5 +1,25 @@
 # Changelog
 
+## Desktop, unreleased
+
+- By default, RN Devtools warns after 30 minutes of inactivity and shuts
+  the Simulator down five minutes later. The lane, Metro and claim stay
+  available. Use **Keep awake** to exempt a device.
+- Wake a held Simulator with a capture and reopen the lane's app at its first
+  screen. RN Devtools blocks input meant for the old screen during restart.
+  Background screen previews and `capture --wake=false` leave the Simulator
+  and its idle timer alone. MCP tools that can wake it now disclose that.
+- **Clean up** lists last use and disk space, sorts by size and suggests
+  unavailable Simulators and those unused for 30 days. Review and confirm
+  deletions together. Each device is checked again before deletion. Erase and
+  delete require a shut-down Simulator with no lane or claim.
+- Identify Simulators whose SimSlim profile has been undone and select them
+  to reapply it. Set the pick order in Settings and choose **Automatic** when
+  starting a lane to use that order.
+- Fix switches for idle shutdown, lane launch, SimSlim, captures, recipe steps,
+  app animations and local Supabase. The track and label both respond to
+  clicks, and Space toggles the focused switch.
+
 ## Desktop 0.3.1 preview
 
 - Return released Simulators to the pool. A Simulator whose last lane or

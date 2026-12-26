@@ -31,6 +31,7 @@ const IOS_RUNTIME_PATTERN =
 	/^com\.apple\.CoreSimulator\.SimRuntime\.iOS-[A-Za-z0-9.-]+$/;
 const DEVICE_TYPE_PATTERN =
 	/^com\.apple\.CoreSimulator\.SimDeviceType\.[A-Za-z0-9.-]+$/;
+const RUNTIME_IDENTIFIER_PREFIX = 'com.apple.CoreSimulator.SimRuntime.';
 
 type CommandRunner = typeof runSimulatorCommand;
 
@@ -38,6 +39,29 @@ export type SimctlInventory = {
 	runtimes: SimulatorRuntime[];
 	deviceTypes: SimulatorDeviceType[];
 	devices: SimulatorDevice[];
+};
+
+/**
+ * A device as CoreSimulator records it, whatever its platform, and whether or
+ * not its runtime is still there. {@link SimctlInventory} has only the
+ * iPhones and iPads that Simulator controls work on.
+ */
+export type SimctlDeviceRecord = {
+	udid: string;
+	name: string;
+	state: SimulatorDevice['state'];
+	isAvailable: boolean;
+	runtimeName: string;
+	deviceTypeIdentifier?: string;
+	/** When it last booted or shut down; absent for one that never booted. */
+	lastUsedAt?: number;
+	/** When it last booted, which is all that an older Xcode tells. */
+	lastBootedAt?: number;
+	dataPath?: string;
+	dataBytes?: number;
+	/** The name of the watch or phone it is paired with. */
+	pairedWith?: string;
+	pairedWithUdid?: string;
 };
 
 function dataRecord(value: unknown): Record<string, unknown> | undefined {
@@ -197,6 +221,97 @@ export function parseSimctlInventory(value: unknown): SimctlInventory {
 				left.name.localeCompare(right.name)
 		),
 	};
+}
+
+/** `iOS 26.2` from `com.apple.CoreSimulator.SimRuntime.iOS-26-2`. */
+function runtimeNameFromIdentifier(identifier: string): string {
+	const [platform, ...version] = identifier
+		.replace(RUNTIME_IDENTIFIER_PREFIX, '')
+		.slice(0, 128)
+		.split('-');
+	return version.length > 0
+		? `${platform} ${version.join('.')}`
+		: `${platform}`;
+}
+
+/** Which device each paired watch and phone belongs to, by upper-cased UDID. */
+function pairedDevices(value: unknown) {
+	const partners = new Map<
+		string,
+		Pick<SimctlDeviceRecord, 'pairedWith' | 'pairedWithUdid'>
+	>();
+	for (const pair of Object.values(dataRecord(value) ?? {})) {
+		const record = dataRecord(pair);
+		const watch = dataRecord(record?.watch);
+		const phone = dataRecord(record?.phone);
+		for (const [device, other] of [
+			[watch, phone],
+			[phone, watch],
+		]) {
+			const udid = validString(device?.udid, UDID_PATTERN);
+			const name = boundedString(other?.name);
+			const partner = validString(other?.udid, UDID_PATTERN)?.toUpperCase();
+			const label = name ?? partner;
+			if (udid && label) {
+				partners.set(udid.toUpperCase(), {
+					pairedWith: label,
+					...(partner ? { pairedWithUdid: partner } : {}),
+				});
+			}
+		}
+	}
+	return partners;
+}
+
+export function parseSimctlDeviceRecords(value: unknown): SimctlDeviceRecord[] {
+	const root = dataRecord(value);
+	if (!root) throw new Error('simctl inventory was not an object.');
+	const runtimeNames = new Map<string, string>();
+	for (const value of Array.isArray(root.runtimes) ? root.runtimes : []) {
+		const record = dataRecord(value);
+		const identifier = boundedString(record?.identifier);
+		const name = boundedString(record?.name);
+		if (identifier && name) runtimeNames.set(identifier, name);
+	}
+	const partners = pairedDevices(root.pairs);
+	const devices: SimctlDeviceRecord[] = [];
+	for (const [runtimeIdentifier, rawDevices] of Object.entries(
+		dataRecord(root.devices) ?? {}
+	)) {
+		for (const value of Array.isArray(rawDevices) ? rawDevices : []) {
+			if (devices.length >= MAX_DEVICE_ITEMS) return devices;
+			const record = dataRecord(value);
+			const udid = validString(record?.udid, UDID_PATTERN);
+			const name = boundedString(record?.name);
+			if (!record || !udid || !name) continue;
+			const deviceTypeIdentifier = validString(
+				record.deviceTypeIdentifier,
+				DEVICE_TYPE_PATTERN
+			);
+			const lastUsedAt = Date.parse(boundedString(record.lastUsedAt) ?? '');
+			const lastBootedAt = Date.parse(boundedString(record.lastBootedAt) ?? '');
+			const dataPath = boundedString(record.dataPath);
+			const { dataPathSize } = record;
+			devices.push({
+				udid,
+				name,
+				state: normalizeDeviceState(record.state),
+				isAvailable: availability(record).isAvailable,
+				runtimeName:
+					runtimeNames.get(runtimeIdentifier) ??
+					runtimeNameFromIdentifier(runtimeIdentifier),
+				...(deviceTypeIdentifier ? { deviceTypeIdentifier } : {}),
+				...(lastUsedAt >= 0 ? { lastUsedAt } : {}),
+				...(lastBootedAt >= 0 ? { lastBootedAt } : {}),
+				...(dataPath ? { dataPath } : {}),
+				...(Number.isSafeInteger(dataPathSize) && Number(dataPathSize) >= 0
+					? { dataBytes: Number(dataPathSize) }
+					: {}),
+				...partners.get(udid.toUpperCase()),
+			});
+		}
+	}
+	return devices;
 }
 
 export function parseSimctlApps(value: unknown): SimulatorApp[] {
@@ -436,12 +551,20 @@ export class SimctlProvider {
 	}
 
 	async inventory(signal?: AbortSignal): Promise<SimctlInventory> {
+		return parseSimctlInventory(await this.#list(signal));
+	}
+
+	async deviceRecords(signal?: AbortSignal): Promise<SimctlDeviceRecord[]> {
+		return parseSimctlDeviceRecords(await this.#list(signal));
+	}
+
+	async #list(signal: AbortSignal | undefined): Promise<unknown> {
 		const result = await this.runSimctl(['list', '--json'], {
 			...(signal ? { signal } : {}),
 			timeoutMs: 30_000,
 			maxOutputBytes: MAX_INVENTORY_BYTES,
 		});
-		return parseSimctlInventory(JSON.parse(result.stdout));
+		return JSON.parse(result.stdout);
 	}
 
 	async listApps(udid: string, signal?: AbortSignal): Promise<SimulatorApp[]> {
