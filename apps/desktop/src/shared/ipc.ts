@@ -29,6 +29,8 @@ export const IPC_CHANNELS = {
 		'rndevtools-desktop:simulator:idle-shutdown:state-changed',
 	setIdleSimulatorShutdownSettings:
 		'rndevtools-desktop:simulator:idle-shutdown:set-settings',
+	getSimulatorCleanup: 'rndevtools-desktop:simulator:cleanup:get',
+	deleteSimulators: 'rndevtools-desktop:simulator:cleanup:delete',
 	getSlimmingState: 'rndevtools-desktop:slimming:get-state',
 	slimmingStateChanged: 'rndevtools-desktop:slimming:state-changed',
 	refreshSlimming: 'rndevtools-desktop:slimming:refresh',

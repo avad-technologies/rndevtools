@@ -80,6 +80,15 @@ import {
 	recipeSummarySchema,
 } from '../shared/recipe-protocol';
 import {
+	type SimulatorCleanupBridge,
+	type SimulatorCleanupInventory,
+	type SimulatorDeletionRequest,
+	type SimulatorDeletionResult,
+	simulatorCleanupInventorySchema,
+	simulatorDeletionRequestSchema,
+	simulatorDeletionResultSchema,
+} from '../shared/simulator-cleanup-protocol';
+import {
 	type IdleSimulatorShutdownSettings,
 	type IdleSimulatorShutdownState,
 	idleSimulatorShutdownSettingsSchema,
@@ -242,6 +251,7 @@ const bridge: DesktopBridge &
 	UpdateBridge &
 	SimulatorBridge &
 	SimulatorIdleShutdownBridge &
+	SimulatorCleanupBridge &
 	SlimmingBridge &
 	RecipeBridge &
 	BuildInsightsBridge &
@@ -384,6 +394,16 @@ const bridge: DesktopBridge &
 				validated
 			)
 		) as IdleSimulatorShutdownState;
+	},
+	getSimulatorCleanup: async () =>
+		simulatorCleanupInventorySchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.getSimulatorCleanup)
+		) as SimulatorCleanupInventory,
+	deleteSimulators: async (request: SimulatorDeletionRequest) => {
+		const validated = simulatorDeletionRequestSchema.parse(request);
+		return simulatorDeletionResultSchema.parse(
+			await ipcRenderer.invoke(IPC_CHANNELS.deleteSimulators, validated)
+		) as SimulatorDeletionResult;
 	},
 	getSlimmingState: async () =>
 		slimmingStateSchema.parse(

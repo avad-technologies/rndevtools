@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test';
+import { IPC_CHANNELS } from '../src/shared/ipc';
+import type { CleanupSimulator } from '../src/shared/simulator-cleanup-protocol';
 import { DesktopHarness } from './harness';
 
 let harness: DesktopHarness;
@@ -61,6 +63,24 @@ test('fleet batch selection toggle flips its label', async () => {
 	await harness.window.getByRole('button', { name: 'Done selecting' }).click();
 });
 
+test('the cleanup view lists every Simulator and deletes nothing by itself', async () => {
+	const { window } = harness;
+	await harness.openPanel('simulator/fleet');
+	await window.getByRole('button', { name: /^Clean up/ }).click();
+	await expect(
+		window.getByRole('heading', { name: 'Clean up Simulators', level: 1 })
+	).toBeVisible();
+	// Nothing is selected until the user does, and nothing here presses Delete:
+	// these are the host's own Simulators.
+	await expect(
+		window.getByRole('button', { name: /^Delete selected/ })
+	).toBeDisabled();
+	await window.getByRole('button', { name: 'Back to Simulators' }).click();
+	await expect(
+		window.getByRole('heading', { name: 'Simulators', level: 1 })
+	).toBeVisible();
+});
+
 test('the fleet keeps readable tile bodies and carries the selected device to lane setup', async () => {
 	const { window } = harness;
 	await harness.openPanel('simulator/fleet');
@@ -119,4 +139,70 @@ test('the fleet keeps readable tile bodies and carries the selected device to la
 	await expect(
 		window.getByText('Agent setup checks', { exact: true })
 	).toBeVisible();
+});
+
+test('cleanup keeps choices through sorting and forgets a newly claimed device', async () => {
+	const { app, window } = harness;
+	await harness.openPanel('simulator/settings');
+	await window.setViewportSize({ width: 1040, height: 700 });
+	const old: CleanupSimulator = {
+		udid: '11111111-2222-3333-4444-555555555555',
+		name: 'Example Phone',
+		runtimeName: 'iOS 26.0',
+		family: 'phone',
+		lastUsedAt: Date.now() - 48 * 86_400_000,
+		sizeBytes: 2 * 1024 ** 3,
+		suggestion: 'unused',
+	};
+	const large: CleanupSimulator = {
+		udid: '22222222-2222-3333-4444-555555555555',
+		name: 'Example Tablet',
+		runtimeName: 'iOS 26.1',
+		family: 'tablet',
+		lastUsedAt: Date.now(),
+		sizeBytes: 8 * 1024 ** 3,
+	};
+	const supply = async (devices: CleanupSimulator[]) => {
+		await app.evaluate(
+			({ ipcMain }, { channels, devices }) => {
+				ipcMain.removeHandler(channels.deleteSimulators);
+				ipcMain.handle(channels.deleteSimulators, () => {
+					throw new Error('This test must never delete a Simulator.');
+				});
+				ipcMain.removeHandler(channels.getSimulatorCleanup);
+				ipcMain.handle(channels.getSimulatorCleanup, () => ({
+					simulators: devices,
+				}));
+			},
+			{ channels: IPC_CHANNELS, devices }
+		);
+	};
+	await supply([old, large]);
+	await harness.openPanel('simulator/fleet');
+	await window.getByRole('button', { name: /^Clean up/ }).click();
+	const names = window.locator('.sim-cleanup-list strong');
+	const select = window.getByRole('button', { name: /^Select suggested/ });
+	const remove = window.getByRole('button', { name: /^Delete selected/ });
+	const refresh = window.getByRole('button', {
+		name: 'Look for Simulators again',
+	});
+	await expect(names).toHaveText([old.name, large.name]);
+	await select.click();
+	await expect(remove).toBeEnabled();
+	await window.getByRole('button', { name: 'Largest first' }).click();
+	await expect(names).toHaveText([large.name, old.name]);
+	await expect(
+		window.locator('.sim-cleanup-list .is-selected strong')
+	).toHaveText(old.name);
+	await expect(window.getByText('1 selected · 2.0 GB')).toBeVisible();
+	await harness.screenshot('simulator-cleanup-selected-1040x700');
+	await supply([{ ...old, inUse: 'claim', suggestion: undefined }, large]);
+	await refresh.click();
+	await expect(window.getByText('Claimed', { exact: true })).toBeVisible();
+	await expect(remove).toBeDisabled();
+	await supply([old, large]);
+	await refresh.click();
+	await expect(select).toBeEnabled();
+	await expect(remove).toBeDisabled();
+	await expect(window.locator('.sim-cleanup-list .is-selected')).toHaveCount(0);
 });

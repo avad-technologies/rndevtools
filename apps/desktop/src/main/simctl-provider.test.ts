@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	developerDirectoryLabel,
 	parseSimctlApps,
+	parseSimctlDeviceRecords,
 	parseSimctlFeatures,
 	parseSimctlInventory,
 	parseXcodeVersion,
@@ -295,5 +296,95 @@ Subcommands:
 			screenshot: true,
 			video: true,
 		});
+	});
+
+	it('records every device, whatever its platform, and also without its runtime', () => {
+		const PHONE = UDID;
+		const WATCH = '66666666-2222-3333-4444-555555555555';
+		const GONE = '77777777-2222-3333-4444-555555555555';
+		expect(
+			parseSimctlDeviceRecords({
+				runtimes: [
+					{ identifier: RUNTIME, name: 'iOS 26.0', isAvailable: true },
+					{ identifier: 7, name: 'ignored' },
+				],
+				devices: {
+					[RUNTIME]: [
+						{
+							udid: PHONE,
+							name: 'Example Phone',
+							state: 'Booted',
+							isAvailable: true,
+							deviceTypeIdentifier: DEVICE_TYPE,
+							dataPath: '/devices/phone/data',
+							dataPathSize: 5_000,
+							lastUsedAt: '2026-01-02T03:04:05Z',
+						},
+						{ udid: 'not-a-udid', name: 'ignored' },
+						'ignored',
+					],
+					'com.apple.CoreSimulator.SimRuntime.watchOS-11-2': [
+						{
+							udid: WATCH,
+							name: 'Example Watch',
+							state: 'Shutdown',
+							isAvailable: true,
+							deviceTypeIdentifier: '../../elsewhere',
+							dataPathSize: -1,
+							lastUsedAt: 'not a date',
+						},
+					],
+					'com.apple.CoreSimulator.SimRuntime.iOS-18-6': [
+						{
+							udid: GONE,
+							name: 'Example Old Phone',
+							state: 'Shutdown',
+							isAvailable: false,
+							availabilityError: 'runtime profile not found',
+							lastBootedAt: '2025-01-02T03:04:05Z',
+						},
+					],
+				},
+				pairs: {
+					'pair-1': {
+						watch: { udid: WATCH, name: 'Example Watch' },
+						phone: { udid: PHONE.toLowerCase(), name: 'Example Phone' },
+					},
+					'pair-2': 'ignored',
+				},
+			})
+		).toEqual([
+			{
+				udid: PHONE,
+				name: 'Example Phone',
+				state: 'booted',
+				isAvailable: true,
+				runtimeName: 'iOS 26.0',
+				deviceTypeIdentifier: DEVICE_TYPE,
+				dataPath: '/devices/phone/data',
+				dataBytes: 5_000,
+				lastUsedAt: Date.UTC(2026, 0, 2, 3, 4, 5),
+				pairedWith: 'Example Watch',
+				pairedWithUdid: WATCH,
+			},
+			{
+				udid: WATCH,
+				name: 'Example Watch',
+				state: 'shutdown',
+				isAvailable: true,
+				runtimeName: 'watchOS 11.2',
+				pairedWith: 'Example Phone',
+				pairedWithUdid: PHONE,
+			},
+			{
+				udid: GONE,
+				name: 'Example Old Phone',
+				state: 'shutdown',
+				isAvailable: false,
+				runtimeName: 'iOS 18.6',
+				lastBootedAt: Date.UTC(2025, 0, 2, 3, 4, 5),
+			},
+		]);
+		expect(() => parseSimctlDeviceRecords([])).toThrow('not an object');
 	});
 });

@@ -12,7 +12,7 @@ import {
 	FLEET_TILE_RANGE,
 	FleetPanel,
 	parseSimulatorCreateCount,
-	simulatorEraseAvailability,
+	simulatorDestructiveActionBlocker,
 	simulatorOpenPresentation,
 } from './fleet-panel';
 
@@ -21,6 +21,7 @@ const runtimes = vi.hoisted(() => ({
 	simulator: {} as Record<string, unknown>,
 	lanes: {} as Record<string, unknown>,
 	supabase: {} as Record<string, unknown>,
+	holds: {} as Record<string, unknown>,
 }));
 vi.mock('@/state/simulator-runtime', () => ({
 	useSimulatorRuntime: () => runtimes.simulator,
@@ -39,57 +40,67 @@ vi.mock('@/state/desktop-runtime', () => ({
 	}),
 }));
 vi.mock('@/state/slimming-runtime', () => ({
-	useSlimmingRuntime: () => ({ state: { statusBySimulator: {} } }),
+	useSlimmingRuntime: () => ({ state: { statusBySimulator: {}, jobs: [] } }),
 }));
 vi.mock('@/state/agent-runtime', () => ({
-	useAgentRuntime: () => ({ state: { byDevice: {} } }),
+	useAgentRuntime: () => ({ state: { byDevice: {}, holds: runtimes.holds } }),
 }));
 vi.mock('@/state/simulator-stream-runtime', () => ({
 	useLiveScreen: () => ({ screen: undefined, status: undefined }),
 }));
 vi.mock('@/state/recipe-runtime', () => ({
-	useRecipeRuntime: () => ({ state: { recipes: [] } }),
+	useRecipeRuntime: () => ({ state: { recipes: [], runs: [] } }),
 }));
 
 describe('Simulator Fleet destructive-action policy', () => {
-	it('allows erase only for an available, shut-down target on a live bridge', () => {
+	const available = { isAvailable: true, state: 'shutdown' } as const;
+
+	it('allows erase and delete for a free, shut-down target', () => {
 		expect(
-			simulatorEraseAvailability({ isAvailable: true, state: 'shutdown' }, true)
-		).toEqual({
-			allowed: true,
-			reason: 'Permanently removes installed apps, accounts, and local data.',
-		});
+			simulatorDestructiveActionBlocker(available, true, undefined)
+		).toBeUndefined();
 	});
 
-	it.each(['booted', 'booting', 'shuttingDown'] as const)(
-		'disables erase while the target is %s and tells the operator to shut down first',
-		(state) => {
-			const availability = simulatorEraseAvailability(
-				{ isAvailable: true, state },
-				true
-			);
-			expect(availability.allowed).toBe(false);
-			expect(availability.reason).toContain('Shut down');
-		}
-	);
+	it.each([
+		'booted',
+		'booting',
+		'shuttingDown',
+		'creating',
+		'unknown',
+	] as const)('disables erase and delete while the target is %s', (state) => {
+		expect(
+			simulatorDestructiveActionBlocker(
+				{ ...available, state },
+				true,
+				undefined
+			)
+		).toContain('Shut down');
+	});
 
 	it('fails closed when the bridge or target is unavailable', () => {
 		expect(
-			simulatorEraseAvailability(
-				{ isAvailable: true, state: 'shutdown' },
-				false
-			)
-		).toMatchObject({ allowed: false });
+			simulatorDestructiveActionBlocker(available, false, undefined)
+		).toContain('unavailable');
 		expect(
-			simulatorEraseAvailability(
-				{ isAvailable: false, state: 'shutdown' },
-				true
+			simulatorDestructiveActionBlocker(
+				{ ...available, isAvailable: false },
+				true,
+				undefined
 			)
-		).toMatchObject({
-			allowed: false,
-			reason: expect.stringContaining('unavailable'),
-		});
+		).toContain('unavailable');
 	});
+
+	it.each([
+		['lane', 'Stop the lane first.'],
+		['claim', 'Release the claim first.'],
+	] as const)(
+		'keeps a shut-down target whose %s still needs its data',
+		(heldVia, wayOut) => {
+			expect(
+				simulatorDestructiveActionBlocker(available, true, heldVia)
+			).toContain(wayOut);
+		}
+	);
 });
 
 describe('Simulator Fleet create validation', () => {

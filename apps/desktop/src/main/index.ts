@@ -37,6 +37,10 @@ import type {
 	RecipeSummary,
 } from '../shared/recipe-protocol';
 import { recipeRunConfirmationResultSchema } from '../shared/recipe-protocol';
+import {
+	type CleanupSimulator,
+	simulatorInUseText,
+} from '../shared/simulator-cleanup-protocol';
 import { simulatorInputSchema } from '../shared/simulator-input-protocol';
 import {
 	SIMULATOR_CAPTURE_PROTOCOL_SCHEME,
@@ -116,12 +120,16 @@ import {
 	urlsMatchWithoutHash,
 } from './security';
 import { SimHelperClient } from './sim-helper-client';
+import { SimctlProvider } from './simctl-provider';
 import { createSimulatorCaptureIpcHandlers } from './simulator-capture-ipc';
 import { serveSimulatorCaptureRequest } from './simulator-capture-protocol';
 import { SimulatorCaptureStore } from './simulator-capture-store';
+import { createSimulatorCleanupIpcHandlers } from './simulator-cleanup-ipc';
+import { SimulatorCleanupService } from './simulator-cleanup-service';
 import {
 	simulatorActionNeedsConfirmation,
 	simulatorConfirmationCopy,
+	simulatorDeletionCopy,
 } from './simulator-confirmation';
 import { createSimulatorIdleShutdownIpcHandlers } from './simulator-idle-shutdown-ipc';
 import { SimulatorIdleShutdownService } from './simulator-idle-shutdown-service';
@@ -195,6 +203,7 @@ let brokerStopped = false;
 let shutdownStarted = false;
 let simulatorService: SimulatorService | undefined;
 let simulatorIdleShutdownService: SimulatorIdleShutdownService | undefined;
+let simulatorCleanupService: SimulatorCleanupService | undefined;
 let slimmingService: SlimmingService | undefined;
 let recipeService: RecipeService | undefined;
 let agentCliService: AgentCliService | undefined;
@@ -325,6 +334,23 @@ async function confirmWarning(
 		noLink: true,
 	});
 	return result.response === 1;
+}
+
+async function confirmSimulatorDeletion(
+	event: IpcMainInvokeEvent,
+	simulators: readonly CleanupSimulator[]
+): Promise<boolean> {
+	const { confirmLabel, detail, title } = simulatorDeletionCopy(
+		simulators,
+		Date.now()
+	);
+	return confirmWarning(event, title, detail, confirmLabel);
+}
+
+/** A lane or claim outlasts a shutdown, so a Simulator that is off may be held. */
+function assertSimulatorUnheld(udid: string): void {
+	const hold = agentService?.holds().get(udid.toUpperCase());
+	if (hold) throw new Error(simulatorInUseText(hold.via));
 }
 
 async function confirmCaptureDelete(
@@ -1264,6 +1290,12 @@ function registerIpc(
 			let rawReceipt: SimulatorActionReceipt;
 			try {
 				rawReceipt = simulator.runAction(action, {
+					...(action.kind === 'device.erase' || action.kind === 'device.delete'
+						? {
+								assertLifecycleOwnership: () =>
+									assertSimulatorUnheld(action.udid),
+							}
+						: {}),
 					...(stagedCertificate
 						? { materializeCertificatePath: stagedCertificate.materialize }
 						: {}),
@@ -1891,6 +1923,29 @@ if (!app.requestSingleInstanceLock()) {
 				onLog: (level, message) =>
 					broker.recordDiagnostic(level, 'simulator-idle', message),
 			});
+			simulatorCleanupService = new SimulatorCleanupService({
+				simctl: new SimctlProvider(),
+				simulator: simulatorService,
+				mutationCoordinator: simulatorMutationCoordinator,
+				holds: () => agentService?.holds() ?? new Map(),
+				slimming: slimmingService,
+				recipes: recipeService,
+				onLog: (level, message) =>
+					broker.recordDiagnostic(level, 'simulator-cleanup', message),
+			});
+			const cleanupHandlers = createSimulatorCleanupIpcHandlers({
+				assertTrustedRenderer,
+				service: simulatorCleanupService,
+				confirmDelete: confirmSimulatorDeletion,
+			});
+			ipcMain.handle(
+				IPC_CHANNELS.getSimulatorCleanup,
+				cleanupHandlers.getInventory
+			);
+			ipcMain.handle(
+				IPC_CHANNELS.deleteSimulators,
+				cleanupHandlers.deleteSimulators
+			);
 			agentCliService = new AgentCliService({
 				socketPath: agentSocketPath,
 				handler: createAgentCommandRouter({
@@ -2067,6 +2122,7 @@ app.on('before-quit', (event) => {
 	// slimming, and broker services, which stop once it has finished.
 	void stopForQuit(recipeService?.stop(), () => {
 		const idleShutdownStop = simulatorIdleShutdownService?.stop();
+		simulatorCleanupService?.stop();
 		const simulatorShutdown = simulatorService?.stop();
 		const certificateShutdown = simulatorShutdown
 			? simulatorShutdown.finally(() => stagedCertificateStore?.stop())

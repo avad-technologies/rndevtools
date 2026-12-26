@@ -4,6 +4,7 @@ import { ActionConfirmationStore } from './action-confirmation-store';
 import {
 	simulatorActionNeedsConfirmation,
 	simulatorConfirmationCopy,
+	simulatorDeletionCopy,
 } from './simulator-confirmation';
 
 const UDID = '11111111-2222-3333-4444-555555555555';
@@ -195,6 +196,7 @@ describe('Simulator confirmation policy', () => {
 		expect(copy?.detail.startsWith(`UDID: ${UDID}\nTarget name: `)).toBe(true);
 		expect(copy?.detail).not.toContain('\u202e');
 		expect(copy?.detail).not.toContain('\nUDID: AAAAAAAA');
+		expect(copy?.detail).toContain('Any watch pairing will also be removed.');
 	});
 
 	it('describes the exact allowlisted disk cleanup categories', () => {
@@ -212,5 +214,60 @@ describe('Simulator confirmation policy', () => {
 			title: 'Clean selected Simulator disk data?',
 			detail: expect.stringContaining('caches, logs'),
 		});
+	});
+});
+
+describe('simulatorDeletionCopy', () => {
+	const DAY = 24 * 60 * 60_000;
+	const NOW = 1_000 * DAY;
+	const phone = {
+		udid: UDID,
+		name: 'Example Phone',
+		family: 'phone' as const,
+		runtimeName: 'iOS 26.0',
+		lastUsedAt: NOW - 45 * DAY,
+	};
+
+	it('names every Simulator it covers', () => {
+		const { lastUsedAt: _never, ...unused } = phone;
+		expect(
+			simulatorDeletionCopy(
+				[
+					phone,
+					{
+						...unused,
+						udid: 'AAAAAAAA-2222-3333-4444-555555555555',
+						name: 'Example\nWatch\u202e',
+						runtimeName: 'watchOS 26.0',
+					},
+				],
+				NOW
+			)
+		).toEqual({
+			title: 'Delete these 2 Simulators?',
+			detail:
+				'Example Phone (iOS 26.0, 11111111): last used 45 days ago\n' +
+				'Example Watch (watchOS 26.0, AAAAAAAA): never used\n\n' +
+				'They and their apps and data are permanently deleted. This cannot be undone.',
+			confirmLabel: 'Delete 2 Simulators',
+		});
+	});
+
+	it('reads right for a single one', () => {
+		expect(simulatorDeletionCopy([phone], NOW)).toMatchObject({
+			title: 'Delete this Simulator?',
+			detail: expect.stringContaining('It and its apps and data are'),
+			confirmLabel: 'Delete Simulator',
+		});
+	});
+
+	it('warns which pairing will be removed without allowing another prompt line', () => {
+		const { detail } = simulatorDeletionCopy(
+			[{ ...phone, pairedWith: 'Example\nWatch\u202e' }],
+			NOW
+		);
+		expect(detail.split('\n')[0]).toBe(
+			'Example Phone (iOS 26.0, 11111111): last used 45 days ago · removes pairing with Example Watch'
+		);
 	});
 });

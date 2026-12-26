@@ -1,6 +1,5 @@
 import { Button } from '@heroui/react/button';
 import { Input } from '@heroui/react/input';
-import { Switch } from '@heroui/react/switch';
 import { NativeSelect } from '@heroui-pro/react/native-select';
 import {
 	ChevronDown,
@@ -30,6 +29,7 @@ import { ControllableScreen } from '@/components/controllable-screen';
 import { DeviceScreen } from '@/components/device-screen';
 import { GetStartedChecklist, useGetStarted } from '@/components/get-started';
 import { AgentBadge, AgentGlyph } from '@/components/lane-ui';
+import { SimulatorSwitch } from '@/components/simulator-switch';
 import {
 	BridgeUnavailableNotice,
 	DenseVirtualList,
@@ -57,6 +57,11 @@ import {
 	useIdleSimulatorShutdown,
 } from '@/lib/idle-simulator-shutdown';
 import { useOnboarding } from '@/lib/onboarding';
+import { useSimulatorCleanup } from '@/lib/simulator-cleanup';
+import {
+	cleanupWatchKey,
+	suggestedCleanupUdids,
+} from '@/simulator/cleanup-model';
 import {
 	defaultDiskCleanupCategoryIds,
 	diskInventorySelectionRevision,
@@ -77,6 +82,7 @@ import { targetConfig } from '@/simulator/target-config';
 import { useAgentRuntime } from '@/state/agent-runtime';
 import { useDesktopRuntime } from '@/state/desktop-runtime';
 import { useLaneRuntime } from '@/state/lane-runtime';
+import { useRecipeRuntime } from '@/state/recipe-runtime';
 import {
 	type SimulatorActionInput,
 	useSimulatorRuntime,
@@ -92,6 +98,7 @@ import {
 	laneHealth,
 } from '../../../shared/lane-protocol';
 import type { DeviceSession } from '../../../shared/protocol';
+import { simulatorInUseText } from '../../../shared/simulator-cleanup-protocol';
 import type {
 	SimulatorApp,
 	SimulatorDevice,
@@ -101,6 +108,7 @@ import type {
 	SimulatorDiskInventory,
 	SimulatorRuntime,
 } from '../../../shared/simulator-protocol';
+import { FleetCleanup } from './fleet-cleanup';
 
 export function parseSimulatorCreateCount(value: string): number | null {
 	const trimmed = value.trim();
@@ -108,33 +116,19 @@ export function parseSimulatorCreateCount(value: string): number | null {
 	return Number(trimmed);
 }
 
-export function simulatorEraseAvailability(
+/** Whoever holds a Simulator, booted or not, keeps its data: a lane or a claim. */
+type HeldVia = 'lane' | 'claim' | undefined;
+
+export function simulatorDestructiveActionBlocker(
 	target: Pick<SimulatorDevice, 'isAvailable' | 'state'>,
-	isBridgeAvailable: boolean
-): { allowed: boolean; reason: string } {
-	if (!isBridgeAvailable) {
-		return {
-			allowed: false,
-			reason: 'Desktop Simulator controls are unavailable.',
-		};
-	}
-	if (!target.isAvailable) {
-		return {
-			allowed: false,
-			reason: 'This Simulator is unavailable in Xcode.',
-		};
-	}
-	if (target.state !== 'shutdown') {
-		return {
-			allowed: false,
-			reason:
-				'Shut down this Simulator first; erase is only valid while shut down.',
-		};
-	}
-	return {
-		allowed: true,
-		reason: 'Permanently removes installed apps, accounts, and local data.',
-	};
+	isBridgeAvailable: boolean,
+	heldVia: HeldVia
+): string | undefined {
+	if (!isBridgeAvailable) return 'Desktop Simulator controls are unavailable.';
+	if (heldVia) return simulatorInUseText(heldVia);
+	if (!target.isAvailable) return 'This Simulator is unavailable in Xcode.';
+	if (target.state !== 'shutdown') return 'Shut down this Simulator first.';
+	return undefined;
 }
 
 export function simulatorOpenPresentation(
@@ -208,6 +202,7 @@ export function FleetPanel() {
 		state,
 	} = useSimulatorRuntime();
 	const slimming = useSlimmingRuntime();
+	const recipes = useRecipeRuntime();
 	const lanes = useLaneRuntime();
 	const agents = useAgentRuntime();
 	const idleShutdown = useIdleSimulatorShutdown();
@@ -221,7 +216,19 @@ export function FleetPanel() {
 	const [batchUdids, setBatchUdids] = useState<string[]>([]);
 	const [showCreate, setShowCreate] = useState(false);
 	const [batchMode, setBatchMode] = useState(false);
+	const [showCleanup, setShowCleanup] = useState(false);
 	const [createdJobId, setCreatedJobId] = useState<string | null>(null);
+	const cleanup = useSimulatorCleanup(
+		cleanupWatchKey({
+			simulator: state,
+			holds: agents.state.holds,
+			slimming: slimming.state,
+			recipes: recipes.state,
+		})
+	);
+	const cleanupSuggestions = suggestedCleanupUdids(
+		cleanup.inventory?.simulators ?? []
+	).length;
 	const recentJobs = state.jobs
 		.filter((job) => job.kind.startsWith('device.'))
 		.toReversed();
@@ -352,12 +359,27 @@ export function FleetPanel() {
 		}
 	};
 
+	if (showCleanup) {
+		return (
+			<FleetCleanup cleanup={cleanup} onClose={() => setShowCleanup(false)} />
+		);
+	}
 	return (
 		<section className="panel-root fleet-panel">
 			<PanelHeader
 				actions={
 					<>
 						<RefreshSimulatorsButton compact />
+						{cleanup.isAvailable ? (
+							<Button
+								size="sm"
+								variant="secondary"
+								onPress={() => setShowCleanup(true)}
+							>
+								<Trash2 className="h-3.5 w-3.5" /> Clean up
+								{cleanupSuggestions > 0 ? ` (${cleanupSuggestions})` : ''}
+							</Button>
+						) : null}
 						<Button
 							isDisabled={!isBridgeAvailable}
 							size="sm"
@@ -698,6 +720,9 @@ export function FleetPanel() {
 								}
 								apps={state.appsByDevice[selectedDevice.udid] ?? []}
 								disk={state.diskByDevice[selectedDevice.udid]}
+								heldVia={
+									agents.state.holds[selectedDevice.udid.toUpperCase()]?.via
+								}
 								idleShutdownSummary={idleShutdownDeviceSummary(
 									idleShutdown.state.settings,
 									idleShutdown.state.byDevice[selectedDevice.udid],
@@ -1073,16 +1098,13 @@ function CreateFleetControls({
 					</NativeSelect.Indicator>
 				</NativeSelect.Trigger>
 			</NativeSelect>
-			<Switch
+			<SimulatorSwitch
+				controlFirst
 				isSelected={bootAfterCreate}
 				onChange={setBootAfterCreate}
-				size="sm"
 			>
-				<Switch.Control>
-					<Switch.Thumb />
-				</Switch.Control>
-				<Switch.Content>Open when ready</Switch.Content>
-			</Switch>
+				Open when ready
+			</SimulatorSwitch>
 			<Button
 				isDisabled={!canCreate}
 				size="sm"
@@ -1130,6 +1152,7 @@ function TargetDetail({
 	deviceTypeName,
 	apps,
 	disk,
+	heldVia,
 	idleShutdownSummary,
 	metrics,
 	connectedSessions,
@@ -1151,6 +1174,7 @@ function TargetDetail({
 	deviceTypeName: string | undefined;
 	apps: SimulatorApp[];
 	disk: SimulatorDiskInventory | undefined;
+	heldVia: HeldVia;
 	idleShutdownSummary: string;
 	metrics: SimulatorDeviceMetrics | undefined;
 	connectedSessions: DeviceSession[];
@@ -1172,9 +1196,10 @@ function TargetDetail({
 	const [cloneName, setCloneName] = useState(`${target.name} Copy`);
 	const openPresentation = simulatorOpenPresentation(target, isBridgeAvailable);
 	const canStop = isBridgeAvailable && target.state === 'booted';
-	const eraseAvailability = simulatorEraseAvailability(
+	const destructiveBlocker = simulatorDestructiveActionBlocker(
 		target,
-		isBridgeAvailable
+		isBridgeAvailable,
+		heldVia
 	);
 	const activeApp = metrics?.activeApp;
 	const activeAppName = activeApp
@@ -1686,12 +1711,15 @@ function TargetDetail({
 			<section className="sim-danger-zone">
 				<div>
 					<strong>Erase content and settings</strong>
-					<span>{eraseAvailability.reason}</span>
+					<span>
+						{destructiveBlocker ??
+							'Permanently removes installed apps, accounts, and local data.'}
+					</span>
 				</div>
 				<ConfirmAction
 					confirmLabel="Erase Simulator"
 					description={`This removes every app and all data from ${target.name}. The target must be shut down first.`}
-					isDisabled={!eraseAvailability.allowed}
+					isDisabled={destructiveBlocker !== undefined}
 					title={`Erase ${target.name}?`}
 					triggerIcon={<RotateCcw className="h-3.5 w-3.5" />}
 					triggerLabel="Erase"
@@ -1706,12 +1734,15 @@ function TargetDetail({
 			<section className="sim-danger-zone">
 				<div>
 					<strong>Delete Simulator</strong>
-					<span>Permanently removes this target and its local data.</span>
+					<span>
+						{destructiveBlocker ??
+							'Permanently removes this target and its local data.'}
+					</span>
 				</div>
 				<ConfirmAction
 					confirmLabel="Delete Simulator"
-					description={`Permanently delete ${target.name}. Native confirmation issues a short-lived token bound to this exact request.`}
-					isDisabled={!isBridgeAvailable}
+					description={`This permanently deletes ${target.name}, its apps and its data. Any watch pairing will also be removed.`}
+					isDisabled={destructiveBlocker !== undefined}
 					title={`Delete ${target.name}?`}
 					triggerIcon={<Trash2 className="h-3.5 w-3.5" />}
 					triggerLabel="Delete"

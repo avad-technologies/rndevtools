@@ -666,36 +666,62 @@ describe('simulator service', () => {
 		await service.stop();
 	});
 
-	it('fails fast when a fresh inventory still shows an erase target booted', async () => {
-		const provider = new FakeProvider();
-		const { service } = await createService(provider);
-		const rejected = service.runAction(
-			parsedAction({
-				actionId: 'erase-booted',
-				kind: 'device.erase',
-				udid: UDID,
-			})
-		);
-		const failed = await waitForJob(service, rejected.jobId ?? '', 'failed');
-		expect(failed.message).toBe(
-			'Simulator must be shut down before it can be erased.'
-		);
-		expect(provider.commands).toEqual([]);
+	it.each(['erase', 'delete'] as const)(
+		'refuses %s if the target booted since selection and allows it after shutdown',
+		async (command) => {
+			const provider = new FakeProvider();
+			provider.deviceState = 'shutdown';
+			const { service } = await createService(provider);
+			const perform = (actionId: string) =>
+				service.runAction(
+					parsedAction({ actionId, kind: `device.${command}`, udid: UDID })
+				);
+			try {
+				provider.deviceState = 'booted';
+				const rejected = perform(`${command}-booted`);
+				const failed = await waitForJob(
+					service,
+					rejected.jobId ?? '',
+					'failed'
+				);
+				expect(failed.message).toBe(
+					`Simulator must be shut down before it can be ${command}d.`
+				);
+				expect(provider.commands).toEqual([]);
 
-		provider.deviceState = 'shutdown';
-		const accepted = service.runAction(
-			parsedAction({
-				actionId: 'erase-shutdown',
-				kind: 'device.erase',
-				udid: UDID,
-			})
-		);
-		await waitForJob(service, accepted.jobId ?? '');
-		expect(provider.commands.map((command) => command.args)).toEqual([
-			['erase', UDID],
-		]);
-		await service.stop();
-	});
+				provider.deviceState = 'shutdown';
+				const accepted = perform(`${command}-shutdown`);
+				await waitForJob(service, accepted.jobId ?? '');
+				expect(provider.commands.map((entry) => entry.args)).toEqual([
+					[command, UDID],
+				]);
+			} finally {
+				await service.stop();
+			}
+		}
+	);
+
+	it.each(['device.erase', 'device.delete'] as const)(
+		'asks again who holds the Simulator before %s runs',
+		async (kind) => {
+			const provider = new FakeProvider();
+			provider.deviceState = 'shutdown';
+			const { service } = await createService(provider);
+			const assertLifecycleOwnership = vi.fn(() => {
+				throw new Error('A lane runs on this Simulator. Stop the lane first.');
+			});
+			const refused = service.runAction(
+				parsedAction({ actionId: 'held', kind, udid: UDID }),
+				{ assertLifecycleOwnership }
+			);
+			const failed = await waitForJob(service, refused.jobId ?? '', 'failed');
+			expect(failed.message).toBe(
+				'A lane runs on this Simulator. Stop the lane first.'
+			);
+			expect(provider.commands).toEqual([]);
+			await service.stop();
+		}
+	);
 
 	it('inspects and cleans only fresh helper-planned disk categories', async () => {
 		const provider = new FakeProvider();
