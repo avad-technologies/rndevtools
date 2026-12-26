@@ -176,9 +176,11 @@ export class SimulatorIdleShutdownService {
 	 * the last use no longer counts; see `evaluateBootedSimulatorIdle`.
 	 */
 	readonly #warnedAt = new Map<string, number>();
+	/** A fixed deadline for this boot only. Never written to the settings file. */
+	readonly #snoozedUntil = new Map<string, number>();
 	/** The Simulators held at the last look, to notice a release. */
 	#heldVia: ReadonlyMap<string, DeviceHold['via']> | undefined;
-	/** Fires when the nearest announced or released shutdown is due. */
+	/** Fires at the next shutdown deadline or Keep awake expiry. */
 	#deadlineTimer: NodeJS.Timeout | undefined;
 
 	#onlineSessionUdids = new Set<string>();
@@ -190,6 +192,8 @@ export class SimulatorIdleShutdownService {
 	/** Upper-cased UDIDs the operator keeps awake. */
 	#keepAwake: ReadonlySet<string>;
 	#keepAwakeWrites: Promise<void> = Promise.resolve();
+	/** Writes are serial, so the last request to enable each pin covers earlier ones too. */
+	readonly #pendingKeepAwake = new Map<string, Promise<void>>();
 	#revision = 0;
 	#updatedAt: number;
 	#lastBroadcastKey = '';
@@ -316,6 +320,7 @@ export class SimulatorIdleShutdownService {
 
 	async stop(): Promise<void> {
 		this.#stopped = true;
+		this.#snoozedUntil.clear();
 		if (this.#sweepTimer) clearInterval(this.#sweepTimer);
 		this.#sweepTimer = undefined;
 		if (this.#deadlineTimer) clearTimeout(this.#deadlineTimer);
@@ -374,6 +379,11 @@ export class SimulatorIdleShutdownService {
 		return this.getState();
 	}
 
+	/** Guards shutdown during a save without reporting an unsaved preference. */
+	isKeepAwakePending(udid: string): boolean {
+		return this.#pendingKeepAwake.has(udid.toUpperCase());
+	}
+
 	/**
 	 * Keeps one Simulator awake, or stops doing so, which starts a whole idle
 	 * window. Changes queue up, so two at once never undo each other.
@@ -381,14 +391,35 @@ export class SimulatorIdleShutdownService {
 	async setKeepAwake(
 		value: SimulatorKeepAwakeRequest
 	): Promise<IdleSimulatorShutdownState> {
-		const { udid, keepAwake } = simulatorKeepAwakeRequestSchema.parse(value);
+		const { udid, keepAwake, durationMinutes } =
+			simulatorKeepAwakeRequestSchema.parse(value);
 		const key = udid.toUpperCase();
-		// The click itself is use, even if the disk write takes longer than
-		// the warning has left. Only a successful save opts out permanently.
-		if (keepAwake) this.recordActivity(key);
+		if (durationMinutes !== undefined) {
+			const now = this.#now();
+			// Protect a shutdown already waiting on the device lock. A second
+			// click on the same warning must not move the deadline.
+			if (
+				!this.#stopped &&
+				this.#bootedDevices.has(key) &&
+				!this.#keepAwake.has(key) &&
+				this.#snoozeDeadline(key, now) === undefined
+			) {
+				this.#snoozedUntil.set(key, now + durationMinutes * 60_000);
+				// Re-evaluate the actual last use at expiry and warn afresh if due.
+				this.#warnedAt.delete(key);
+				this.#releasedAt.delete(key);
+				this.#scheduleDeadlineSweep();
+				this.#touch();
+			}
+			return this.getState();
+		}
 		const write = this.#keepAwakeWrites
 			.catch(() => undefined)
 			.then(async () => {
+				if (!keepAwake && !this.#keepAwake.has(key)) {
+					this.#snoozedUntil.delete(key);
+					return;
+				}
 				// Simulators that no longer exist leave the list with the next change.
 				const known = new Set(
 					this.#simulator
@@ -401,10 +432,22 @@ export class SimulatorIdleShutdownService {
 				if (keepAwake) next.push(key);
 				await this.#saveKeepAwake(keepAwakeSimulatorsSchema.parse(next));
 				this.#keepAwake = new Set(next);
+				this.#snoozedUntil.delete(key);
+			})
+			.finally(() => {
+				if (this.#pendingKeepAwake.get(key) === write) {
+					this.#pendingKeepAwake.delete(key);
+				}
 			});
 		this.#keepAwakeWrites = write;
+		if (keepAwake) {
+			// Protect the device before recordActivity can notify any listeners.
+			this.#pendingKeepAwake.set(key, write);
+			this.recordActivity(key);
+		}
 		await write;
 		if (!keepAwake) this.recordActivity(key);
+		this.#scheduleDeadlineSweep();
 		this.#touch();
 		return this.getState();
 	}
@@ -512,7 +555,8 @@ export class SimulatorIdleShutdownService {
 				}
 				continue;
 			}
-			if (evaluation.status === 'shutting-down') continue;
+			if (evaluation.status === 'shutting-down' || this.isKeepAwakePending(key))
+				continue;
 			// One that just failed is neither announced nor tried again yet.
 			if (now < (this.#failedShutdownCooldownUntil.get(key) ?? 0)) continue;
 			if (!evaluation.eligible) {
@@ -639,7 +683,7 @@ export class SimulatorIdleShutdownService {
 			this.#snapshotEvaluationContext(ownActionId),
 			{ ignoreShutdownPending: true }
 		);
-		if (!evaluation.eligible) {
+		if (!evaluation.eligible || this.isKeepAwakePending(udid)) {
 			throw new SimulatorCommandError(
 				'Automatic idle shutdown cancelled because the Simulator became active.',
 				{ kind: 'aborted' }
@@ -667,6 +711,13 @@ export class SimulatorIdleShutdownService {
 		};
 	}
 
+	#snoozeDeadline(key: string, now: number): number | undefined {
+		const until = this.#snoozedUntil.get(key);
+		if (until === undefined || until > now) return until;
+		this.#snoozedUntil.delete(key);
+		return undefined;
+	}
+
 	#evaluateDevice(
 		key: string,
 		now: number,
@@ -681,7 +732,9 @@ export class SimulatorIdleShutdownService {
 			hasActiveSlimmingJob: context.slimmingUdids.has(key),
 			hasActiveRecipeRun: context.recipeUdids.has(key),
 			laneStarting: context.startingLaneUdids.has(key),
-			keptAwake: this.#keepAwake.has(key),
+			keptAwake:
+				this.#keepAwake.has(key) ||
+				this.#snoozeDeadline(key, now) !== undefined,
 			shutdownPending:
 				!ignoreShutdownPending && this.#pendingShutdownByUdid.has(key),
 			warnedAt: this.#warnedAt.get(key),
@@ -737,7 +790,11 @@ export class SimulatorIdleShutdownService {
 				this.#noteUse(previous, now);
 				continue;
 			}
-			if (!this.#settings.enabled) continue;
+			if (
+				!this.#settings.enabled ||
+				this.#snoozeDeadline(previous, now) !== undefined
+			)
+				continue;
 			this.#releasedAt.set(previous, now);
 			released = true;
 		}
@@ -747,15 +804,16 @@ export class SimulatorIdleShutdownService {
 	}
 
 	/**
-	 * Sweeps as soon as the nearest announced or released shutdown is due,
-	 * instead of at the next interval after it.
+	 * Sweeps at the next announced or released shutdown or Keep awake expiry.
+	 * Temporary holds still expire while auto-shutdown is turned off.
 	 */
 	#scheduleDeadlineSweep(): void {
 		if (this.#deadlineTimer) clearTimeout(this.#deadlineTimer);
 		this.#deadlineTimer = undefined;
-		if (this.#stopped || !this.#started || !this.#settings.enabled) return;
+		if (this.#stopped || !this.#started) return;
 		const now = this.#now();
 		const pending = [
+			...this.#snoozedUntil.values(),
 			...[...this.#releasedAt.values()].map(
 				(at) => at + RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS
 			),
@@ -767,6 +825,11 @@ export class SimulatorIdleShutdownService {
 		this.#deadlineTimer = setTimeout(
 			() => {
 				this.#deadlineTimer = undefined;
+				if (!this.#settings.enabled) {
+					this.#emitIfChanged();
+					this.#scheduleDeadlineSweep();
+					return;
+				}
 				void this.sweep().catch(() => undefined);
 			},
 			Math.min(...pending) - now + DEADLINE_SWEEP_MARGIN_MS
@@ -806,6 +869,7 @@ export class SimulatorIdleShutdownService {
 				this.#failedShutdownCooldownUntil.delete(previous);
 				this.#releasedAt.delete(previous);
 				this.#warnedAt.delete(previous);
+				this.#snoozedUntil.delete(previous);
 			}
 		}
 
@@ -858,8 +922,9 @@ export class SimulatorIdleShutdownService {
 				`Shut down ${event.deviceName} (${event.udid}): ${event.message}`
 			);
 		} else if (event.status === 'cancelled') {
-			// Whoever cancelled it wants the Simulator: do not try again next sweep.
-			this.#noteUse(key, this.#now());
+			// Explicit cancellation is use. An hour's snooze has its own deadline.
+			const now = this.#now();
+			if (this.#snoozeDeadline(key, now) === undefined) this.#noteUse(key, now);
 			this.#onLog?.(
 				'info',
 				`Idle shutdown cancelled for ${event.deviceName} (${event.udid}): ${event.message}`
@@ -948,10 +1013,12 @@ export class SimulatorIdleShutdownService {
 			const lastActivityAt = this.#ensureBootedActivity(key, now);
 			const evaluation = this.#evaluateDevice(key, now, context);
 			const heldVia = context.holds.get(key)?.via;
+			const snoozedUntil = this.#snoozeDeadline(key, now);
 			byDevice[device.udid] = {
 				udid: device.udid,
 				lastActivityAt,
 				status: evaluation.status,
+				...(snoozedUntil !== undefined ? { snoozedUntil } : {}),
 				...(evaluation.status === 'protected'
 					? { protectionReason: evaluation.protectionReason }
 					: {}),
@@ -990,6 +1057,7 @@ export class SimulatorIdleShutdownService {
 					status: entry.status,
 					protectionReason: entry.protectionReason,
 					shutdownAt: entry.shutdownAt,
+					snoozedUntil: entry.snoozedUntil,
 					heldVia: entry.heldVia,
 				})),
 		});

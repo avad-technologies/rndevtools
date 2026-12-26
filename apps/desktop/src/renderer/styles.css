@@ -9349,6 +9349,11 @@ button.supabase-prune-row:hover {
 	overflow-wrap: anywhere;
 }
 
+.sim-idle-warnings .action-banner-actions {
+	flex-wrap: wrap;
+	max-width: 100%;
+}
+
 .sim-keep-awake {
 	margin-left: auto;
 }

@@ -74,6 +74,79 @@ describe('DesktopSettingsStore', () => {
 		).toEqual([udid]);
 	});
 
+	it('keeps deletion locks in their own private file across restarts and concurrent writes', async () => {
+		const { root, store } = await fixture();
+		await store.load();
+		expect(store.protectedSimulatorUdids).toEqual([]);
+		const locks = path.join(root, 'simulator-protection-v1.json');
+		// The full inventory exceeds the normal 64 KiB settings read limit.
+		const all = Array.from(
+			{ length: 2_000 },
+			(_, index) => `AAAAAAAA-2222-3333-4444-${String(index).padStart(12, '0')}`
+		);
+		await Promise.all([
+			store.setProtectedSimulatorUdids([udid]),
+			store.setAppearance('light'),
+			store.setSimulatorPickOrder([udid]),
+			store.setProtectedSimulatorUdids(all),
+		]);
+		expect((await stat(locks)).mode & 0o777).toBe(0o600);
+		expect(
+			JSON.parse(await readFile(path.join(root, 'settings-v1.json'), 'utf8'))
+		).toEqual({ version: 1, appearance: 'light' });
+		const simulator = path.join(root, 'simulator-settings-v1.json');
+		expect(JSON.parse(await readFile(simulator, 'utf8'))).toEqual({
+			version: 1,
+			simulatorPickOrder: [udid],
+		});
+		await writeFile(simulator, '{');
+		const restored = new DesktopSettingsStore(root);
+		await restored.load();
+		expect(restored.protectedSimulatorUdids).toEqual(all);
+		await expect(
+			restored.setProtectedSimulatorUdids(['invalid'])
+		).rejects.toThrow();
+		await expect(
+			restored.setProtectedSimulatorUdids([...all, udid])
+		).rejects.toThrow();
+		expect(restored.protectedSimulatorUdids).toEqual(all);
+		await restored.setProtectedSimulatorUdids([]);
+		expect(await new DesktopSettingsStore(root).load()).toEqual({
+			version: 1,
+			appearance: 'light',
+		});
+	});
+
+	it('fails closed on malformed deletion locks without disabling unrelated settings or replacing the file', async () => {
+		const { root, store } = await fixture();
+		await store.load();
+		await store.setKeepAwakeSimulators([udid]);
+		const file = path.join(root, 'simulator-protection-v1.json');
+		for (const bad of [
+			'{',
+			'{"version":2}',
+			'{"version":1,"protectedSimulatorUdids":["bad"]}',
+		]) {
+			await writeFile(file, bad);
+			await store.load();
+			expect(store.keepAwakeSimulators).toEqual([udid]);
+			expect(() => store.protectedSimulatorUdids).toThrow(
+				'Cannot read Simulator deletion protection'
+			);
+			await expect(store.setProtectedSimulatorUdids([])).rejects.toThrow(
+				'Cannot read Simulator deletion protection'
+			);
+			await store.setAppearance('dark');
+			expect(await readFile(file, 'utf8')).toBe(bad);
+		}
+		await writeFile(
+			file,
+			JSON.stringify({ version: 1, protectedSimulatorUdids: [udid] })
+		);
+		await store.load();
+		expect(store.protectedSimulatorUdids).toEqual([udid]);
+	});
+
 	it('keeps Xcode, appearance and idle shutdown when the Simulator file is malformed', async () => {
 		const { root, store } = await fixture();
 		const simulator = path.join(root, 'simulator-settings-v1.json');

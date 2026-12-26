@@ -1,6 +1,9 @@
 import { expect, test } from '@playwright/test';
 import { IPC_CHANNELS } from '../src/shared/ipc';
-import type { CleanupSimulator } from '../src/shared/simulator-cleanup-protocol';
+import type {
+	CleanupSimulator,
+	SimulatorDeletionProtectionRequest,
+} from '../src/shared/simulator-cleanup-protocol';
 import { DesktopHarness } from './harness';
 
 let harness: DesktopHarness;
@@ -97,6 +100,36 @@ test('Keep awake answers a click on its track', async () => {
 	await expect(toggle).not.toBeChecked();
 });
 
+test('deletion protection persists across panels and disables both destructive actions', async () => {
+	// The harness uses a fresh userData directory. Only its preference changes.
+	const { window } = harness;
+	await harness.openPanel('simulator/fleet');
+	const toggle = window.getByRole('switch', { name: 'Protect from deletion' });
+	if ((await toggle.count()) === 0) {
+		test.skip(true, 'No simulator targets discovered on this host.');
+		return;
+	}
+	await expect(toggle).toBeEnabled();
+	await expect(toggle).not.toBeChecked();
+	await window
+		.locator('.switch', { has: toggle })
+		.locator('.switch__control')
+		.click();
+	await expect(toggle).toBeChecked();
+	await harness.openPanel('simulator/settings');
+	await harness.openPanel('simulator/fleet');
+	await expect(toggle).toBeChecked();
+	for (const name of ['Erase', 'Delete']) {
+		await expect(
+			window
+				.locator('.sim-danger-zone')
+				.getByRole('button', { name, exact: true })
+		).toBeDisabled();
+	}
+	await toggle.press('Space');
+	await expect(toggle).not.toBeChecked();
+});
+
 test('the fleet keeps readable tile bodies and carries the selected device to lane setup', async () => {
 	const { window } = harness;
 	await harness.openPanel('simulator/fleet');
@@ -157,42 +190,62 @@ test('the fleet keeps readable tile bodies and carries the selected device to la
 	).toBeVisible();
 });
 
+const old: CleanupSimulator = {
+	udid: '11111111-2222-3333-4444-555555555555',
+	name: 'Example Phone',
+	runtimeName: 'iOS 26.0',
+	family: 'phone',
+	lastUsedAt: Date.now() - 48 * 86_400_000,
+	sizeBytes: 2 * 1024 ** 3,
+	suggestion: 'unused',
+};
+const large: CleanupSimulator = {
+	udid: '22222222-2222-3333-4444-555555555555',
+	name: 'Example Tablet',
+	runtimeName: 'iOS 26.1',
+	family: 'tablet',
+	lastUsedAt: Date.now(),
+	sizeBytes: 8 * 1024 ** 3,
+};
+async function supply(devices: CleanupSimulator[]) {
+	await harness.app.evaluate(
+		({ ipcMain }, { channels, devices }) => {
+			ipcMain.removeHandler(channels.deleteSimulators);
+			ipcMain.handle(channels.deleteSimulators, () => {
+				throw new Error('This test must never delete a Simulator.');
+			});
+			ipcMain.removeHandler(channels.getSimulatorCleanup);
+			ipcMain.handle(channels.getSimulatorCleanup, () => ({
+				simulators: devices,
+			}));
+			ipcMain.removeHandler(channels.setSimulatorDeletionProtection);
+			ipcMain.handle(
+				channels.setSimulatorDeletionProtection,
+				(_event, request: SimulatorDeletionProtectionRequest) => {
+					for (const row of devices) {
+						if (!request.udids.includes(row.udid)) continue;
+						if (request.protectedFromDeletion) {
+							row.protectedFromDeletion = true;
+							row.inUse = 'protected';
+							delete row.suggestion;
+						} else {
+							delete row.protectedFromDeletion;
+							delete row.inUse;
+							row.suggestion = 'unused';
+						}
+					}
+					return { simulators: devices };
+				}
+			);
+		},
+		{ channels: IPC_CHANNELS, devices }
+	);
+}
+
 test('cleanup keeps choices through sorting and forgets a newly claimed device', async () => {
-	const { app, window } = harness;
+	const { window } = harness;
 	await harness.openPanel('simulator/settings');
 	await window.setViewportSize({ width: 1040, height: 700 });
-	const old: CleanupSimulator = {
-		udid: '11111111-2222-3333-4444-555555555555',
-		name: 'Example Phone',
-		runtimeName: 'iOS 26.0',
-		family: 'phone',
-		lastUsedAt: Date.now() - 48 * 86_400_000,
-		sizeBytes: 2 * 1024 ** 3,
-		suggestion: 'unused',
-	};
-	const large: CleanupSimulator = {
-		udid: '22222222-2222-3333-4444-555555555555',
-		name: 'Example Tablet',
-		runtimeName: 'iOS 26.1',
-		family: 'tablet',
-		lastUsedAt: Date.now(),
-		sizeBytes: 8 * 1024 ** 3,
-	};
-	const supply = async (devices: CleanupSimulator[]) => {
-		await app.evaluate(
-			({ ipcMain }, { channels, devices }) => {
-				ipcMain.removeHandler(channels.deleteSimulators);
-				ipcMain.handle(channels.deleteSimulators, () => {
-					throw new Error('This test must never delete a Simulator.');
-				});
-				ipcMain.removeHandler(channels.getSimulatorCleanup);
-				ipcMain.handle(channels.getSimulatorCleanup, () => ({
-					simulators: devices,
-				}));
-			},
-			{ channels: IPC_CHANNELS, devices }
-		);
-	};
 	await supply([old, large]);
 	await harness.openPanel('simulator/fleet');
 	await window.getByRole('button', { name: /^Clean up/ }).click();
@@ -221,4 +274,48 @@ test('cleanup keeps choices through sorting and forgets a newly claimed device',
 	await expect(select).toBeEnabled();
 	await expect(remove).toBeDisabled();
 	await expect(window.locator('.sim-cleanup-list .is-selected')).toHaveCount(0);
+});
+
+test('search and protection never carry a hidden or unlocked choice into deletion', async () => {
+	const { window } = harness;
+	await harness.openPanel('simulator/settings');
+	await window.setViewportSize({ width: 1040, height: 700 });
+	await supply([old, large]);
+	await harness.openPanel('simulator/fleet');
+	await window.getByRole('button', { name: /^Clean up/ }).click();
+	const search = window.getByRole('searchbox', {
+		name: 'Search Simulators to clean up',
+	});
+	const filter = window.getByRole('combobox', { name: 'Filter cleanup list' });
+	const names = window.locator('.sim-cleanup-list strong');
+	const select = window.getByRole('button', { name: /^Select suggested/ });
+	const remove = window.getByRole('button', { name: /^Delete selected/ });
+	await select.click();
+	await expect(remove).toBeEnabled();
+	await search.fill('26.1 TABLET');
+	await expect(names).toHaveText([large.name]);
+	await search.clear();
+	await expect(remove).toBeDisabled();
+	await filter.selectOption({ label: 'Unused 60+ days' });
+	await expect(window.getByText('No matching Simulators')).toBeVisible();
+	await filter.selectOption({ label: 'Unused 30+ days' });
+	await expect(names).toHaveText([old.name]);
+	await select.click();
+	await window.getByRole('button', { name: 'Protect selected' }).click();
+	await expect(remove).toBeDisabled();
+	await expect(select).toBeDisabled();
+	await window.getByRole('button', { name: 'Protected (1)' }).click();
+	await expect(names).toHaveText([old.name]);
+	await expect(remove).toHaveCount(0);
+	await names.first().click();
+	const unlock = window.getByRole('button', { name: 'Remove protection' });
+	await expect(unlock).toBeEnabled();
+	await harness.screenshot('simulator-cleanup-protected-1040x700');
+	await unlock.click();
+	await expect(
+		window.getByText('Removed protection from 1 Simulator.')
+	).toBeVisible();
+	await filter.selectOption({ label: 'All Simulators' });
+	await expect(select).toBeEnabled();
+	await expect(remove).toBeDisabled();
 });

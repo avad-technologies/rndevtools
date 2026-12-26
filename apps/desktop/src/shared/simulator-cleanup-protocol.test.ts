@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	MAX_CLEANUP_DELETIONS,
 	simulatorCleanupSuggestion,
+	simulatorDeletionProtectionRequestSchema,
 	simulatorDeletionRequestSchema,
 	simulatorLastUseText,
 	UNUSED_SIMULATOR_DAYS,
@@ -40,7 +41,7 @@ describe('simulatorCleanupSuggestion', () => {
 		).toBe('unavailable');
 	});
 
-	it.each(['lane', 'claim', 'busy', 'running'] as const)(
+	it.each(['lane', 'claim', 'busy', 'running', 'protected', 'paired'] as const)(
 		'never suggests one in use (%s)',
 		(inUse) => {
 			for (const isAvailable of [true, false]) {
@@ -53,6 +54,23 @@ describe('simulatorCleanupSuggestion', () => {
 			}
 		}
 	);
+
+	it.each([
+		{ protectedFromDeletion: true },
+		{ pairedWith: 'Example Watch' },
+		{ pairedWithUdid: udid(2) },
+	])('never suggests %o even when the runtime is gone', (guard) => {
+		expect(
+			simulatorCleanupSuggestion(
+				{
+					isAvailable: false,
+					lastUsedAt: LONG_AGO,
+					...guard,
+				},
+				NOW
+			)
+		).toBeUndefined();
+	});
 });
 
 describe('simulatorLastUseText', () => {
@@ -76,6 +94,21 @@ describe('simulatorDeletionRequestSchema', () => {
 	it('takes as many Simulators as one confirmation can name', () => {
 		const udids = many.slice(1);
 		expect(simulatorDeletionRequestSchema.parse({ udids })).toEqual({ udids });
+		for (const protectedFromDeletion of [true, false]) {
+			const request = { udids, protectedFromDeletion };
+			expect(simulatorDeletionProtectionRequestSchema.parse(request)).toEqual(
+				request
+			);
+		}
+		expect(
+			simulatorDeletionProtectionRequestSchema.safeParse({ udids }).success
+		).toBe(false);
+		expect(
+			simulatorDeletionProtectionRequestSchema.safeParse({
+				udids,
+				protectedFromDeletion: 'false',
+			}).success
+		).toBe(false);
 	});
 
 	it.each([
@@ -96,5 +129,11 @@ describe('simulatorDeletionRequestSchema', () => {
 		expect(simulatorDeletionRequestSchema.safeParse(request).success).toBe(
 			false
 		);
+		expect(
+			simulatorDeletionProtectionRequestSchema.safeParse({
+				...request,
+				protectedFromDeletion: true,
+			}).success
+		).toBe(false);
 	});
 });

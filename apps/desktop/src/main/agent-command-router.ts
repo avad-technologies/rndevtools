@@ -37,7 +37,10 @@ import {
 	desktopActionCapability,
 	desktopActionSchema,
 } from '../shared/protocol';
-import type { IdleSimulatorShutdownState } from '../shared/simulator-idle-shutdown-protocol';
+import {
+	type IdleSimulatorShutdownState,
+	idleStatusForDevice,
+} from '../shared/simulator-idle-shutdown-protocol';
 import type {
 	SimulatorInput,
 	SimulatorInputResult,
@@ -1191,7 +1194,8 @@ function compactSimulatorState(
 		devices: state.devices
 			.filter((device) => includeUnavailable || device.isAvailable)
 			.map((device) => {
-				const shutdownAt = idle?.byDevice[device.udid]?.shutdownAt;
+				const { shutdownAt, snoozedUntil } =
+					(idle && idleStatusForDevice(idle, device.udid)) ?? {};
 				return {
 					...device,
 					metrics: state.metrics.byDevice[device.udid],
@@ -1199,6 +1203,7 @@ function compactSimulatorState(
 					...(idle?.keepAwake.includes(device.udid.toUpperCase())
 						? { keepAwake: true }
 						: {}),
+					...(snoozedUntil === undefined ? {} : { snoozedUntil }),
 					...(shutdownAt === undefined ? {} : { shutdownAt }),
 				};
 			}),

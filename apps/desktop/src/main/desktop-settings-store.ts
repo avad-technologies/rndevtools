@@ -5,6 +5,7 @@ import {
 	appearancePreferenceSchema,
 } from '../shared/appearance-protocol';
 import { lanePickOrderSchema } from '../shared/lane-protocol';
+import { protectedSimulatorUdidsSchema } from '../shared/simulator-cleanup-protocol';
 import {
 	DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
 	type IdleSimulatorShutdownSettings,
@@ -32,14 +33,22 @@ const simulatorSettingsSchema = z.strictObject({
 	keepAwakeSimulators: keepAwakeSimulatorsSchema.optional(),
 	simulatorPickOrder: lanePickOrderSchema.optional(),
 });
+// Keep deletion locks independent of settings that can safely fall back to
+// defaults. In particular, a malformed pick order must never unlock a device.
+const protectionSettingsSchema = z.strictObject({
+	version: z.literal(1),
+	protectedSimulatorUdids: protectedSimulatorUdidsSchema.optional(),
+});
 type DesktopSettings = z.infer<typeof settingsSchema> &
-	z.infer<typeof simulatorSettingsSchema>;
+	z.infer<typeof simulatorSettingsSchema> &
+	z.infer<typeof protectionSettingsSchema>;
 
 /** Each versioned file owns its validation and queue of atomic replacements. */
 function settingsFile<T extends { version: 1 }>(
 	directory: string,
 	name: string,
-	schema: z.ZodType<T>
+	schema: z.ZodType<T>,
+	maxBytes = MAX_SETTINGS_BYTES
 ) {
 	const file = path.join(directory, `${name}.json`);
 	let values = schema.parse({ version: 1 });
@@ -51,7 +60,7 @@ function settingsFile<T extends { version: 1 }>(
 		},
 		async load() {
 			values = schema.parse({ version: 1 });
-			const read = await readBoundedText(file, MAX_SETTINGS_BYTES, {
+			const read = await readBoundedText(file, maxBytes, {
 				noFollow: true,
 			});
 			if (read.status === 'missing') return;
@@ -85,6 +94,8 @@ export class DesktopSettingsStore {
 	readonly #directory: string;
 	readonly #desktop;
 	readonly #simulators;
+	readonly #protection;
+	#protectionLoaded = false;
 
 	constructor(directory: string) {
 		this.#directory = path.resolve(directory);
@@ -98,16 +109,33 @@ export class DesktopSettingsStore {
 			'simulator-settings-v1',
 			simulatorSettingsSchema
 		);
+		this.#protection = settingsFile(
+			this.#directory,
+			'simulator-protection-v1',
+			protectionSettingsSchema,
+			128 * 1024 // 2,000 saved UDIDs take about 78,000 bytes.
+		);
 	}
 
 	async load(): Promise<DesktopSettings> {
+		this.#protectionLoaded = false;
 		await ensurePrivateDirectory(this.#directory, 'Desktop settings');
+		try {
+			await this.#protection.load();
+			this.#protectionLoaded = true;
+		} catch {
+			// Only deletion, erase and edits to the unreadable file must stop.
+		}
 		// Load these first so Keep awake survives a malformed desktop file.
 		// Conversely, a bad Simulator file must not override an idle opt-out,
 		// the selected Xcode, or appearance. Reads never replace either file.
 		await this.#simulators.load().catch(() => undefined);
 		await this.#desktop.load();
-		return { ...this.#desktop.values, ...this.#simulators.values };
+		return {
+			...this.#desktop.values,
+			...this.#simulators.values,
+			...this.#protection.values,
+		};
 	}
 
 	get appearance(): AppearancePreference {
@@ -129,6 +157,29 @@ export class DesktopSettingsStore {
 	/** The Simulators a new lane tries first, by UDID. */
 	get simulatorPickOrder(): readonly string[] {
 		return this.#simulators.values.simulatorPickOrder ?? [];
+	}
+
+	#assertProtectionLoaded(): void {
+		if (!this.#protectionLoaded) {
+			throw new Error(
+				'Cannot read Simulator deletion protection. Restore simulator-protection-v1.json and restart RN Devtools before editing protection, erasing or deleting Simulators.'
+			);
+		}
+	}
+
+	get protectedSimulatorUdids(): readonly string[] {
+		this.#assertProtectionLoaded();
+		return this.#protection.values.protectedSimulatorUdids ?? [];
+	}
+
+	async setProtectedSimulatorUdids(udids: readonly string[]): Promise<void> {
+		this.#assertProtectionLoaded();
+		await this.#protection.update({
+			protectedSimulatorUdids:
+				udids.length > 0
+					? protectedSimulatorUdidsSchema.parse(udids)
+					: undefined,
+		});
 	}
 
 	async setXcodeDeveloperDirectory(value: string | undefined): Promise<void> {

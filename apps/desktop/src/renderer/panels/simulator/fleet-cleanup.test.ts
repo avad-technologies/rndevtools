@@ -20,6 +20,8 @@ function render(overrides: Partial<SimulatorCleanup> = {}): string {
 		error: null,
 		isLoading: false,
 		isDeleting: false,
+		isSaving: false,
+		setProtection: async () => false,
 		reload: async () => undefined,
 		deleteSimulators: async () => undefined,
 		...overrides,
@@ -45,10 +47,24 @@ describe('FleetCleanup', () => {
 		});
 		expect(markup).toContain('2 Simulators · 4.0 GB');
 		expect(markup).toContain('Select suggested (1)');
-		expect(markup).toContain('None selected');
+		expect(markup).toContain('2.0 GB suggested');
 		expect(markup).toMatch(
 			/<button[^>]*disabled=""[^>]*>[^<]*<svg[^>]*lucide-trash/
 		);
+	});
+
+	it('distinguishes the full estimate from the number selected in one batch', () => {
+		const markup = render({
+			inventory: {
+				simulators: Array.from({ length: 23 }, (_, i) => ({
+					...SIMULATOR,
+					udid: String(i),
+					suggestion: 'unused',
+				})),
+			},
+		});
+		expect(markup).toContain('Select first 20 of 23');
+		expect(markup).toContain('46.0 GB suggested');
 	});
 
 	it('does not count missing size measurements as zero bytes', () => {

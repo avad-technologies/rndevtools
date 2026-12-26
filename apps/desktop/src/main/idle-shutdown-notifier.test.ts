@@ -87,7 +87,8 @@ describe('IdleShutdownNotifier', () => {
 				body: 'No use seen for 30 min. Its lane and Metro keep running.',
 				actions: [
 					{ type: 'button', text: 'Still using it' },
-					{ type: 'button', text: 'Keep awake' },
+					{ type: 'button', text: 'Keep awake for 1 hour' },
+					{ type: 'button', text: 'Always keep awake' },
 				],
 			},
 			{
@@ -131,6 +132,30 @@ describe('IdleShutdownNotifier', () => {
 		expect(h.notifications).toHaveLength(2);
 		expect(h.notifications[0]?.close).toHaveBeenCalledTimes(1);
 		expect(h.notifications[1]?.close).not.toHaveBeenCalled();
+		h.notifications[0]?.emit('action', { actionIndex: 1 });
+		expect(h.keepAwake).not.toHaveBeenCalled();
+	});
+
+	it('honors a click in flight while the shutdown queues, then drops it after the Simulator shuts down', () => {
+		const h = setup();
+		const device = { udid: UDID_A, lastActivityAt: 0 };
+		h.notifier.observe(makeState(warning(UDID_A, 500)));
+		const [notification] = h.notifications;
+		h.notifier.observe(
+			makeState({
+				...device,
+				status: 'protected',
+				protectionReason: 'active-job',
+			})
+		);
+		h.notifier.observe(makeState({ ...device, status: 'shutting-down' }));
+		expect(notification?.close).toHaveBeenCalledTimes(1);
+		notification?.emit('action', { actionIndex: 1 });
+		expect(h.keepAwake).toHaveBeenCalledWith(UDID_A, 60);
+
+		h.notifier.observe(makeState());
+		notification?.emit('action', { actionIndex: 1 });
+		expect(h.keepAwake).toHaveBeenCalledTimes(1);
 	});
 
 	it('acts on its buttons, and opens the window when clicked', async () => {
@@ -142,8 +167,11 @@ describe('IdleShutdownNotifier', () => {
 		expect(h.recordActivity).toHaveBeenCalledWith(UDID_A);
 		expect(h.keepAwake).not.toHaveBeenCalled();
 
-		h.keepAwake.mockRejectedValueOnce(new Error('Disk full'));
 		notification?.emit('action', { actionIndex: 1 });
+		expect(h.keepAwake).toHaveBeenCalledWith(UDID_A, 60);
+
+		h.keepAwake.mockRejectedValueOnce(new Error('Disk full'));
+		notification?.emit('action', { actionIndex: 2 });
 		expect(h.keepAwake).toHaveBeenCalledWith(UDID_A);
 		await vi.waitFor(() =>
 			expect(h.onLog).toHaveBeenCalledWith(

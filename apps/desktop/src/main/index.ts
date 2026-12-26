@@ -38,10 +38,12 @@ import type {
 	RecipeSummary,
 } from '../shared/recipe-protocol';
 import { recipeRunConfirmationResultSchema } from '../shared/recipe-protocol';
+import { batchShutdownBlockers } from '../shared/simulator-batch';
 import {
 	type CleanupSimulator,
 	simulatorInUseText,
 } from '../shared/simulator-cleanup-protocol';
+import { idleProtectionLabel } from '../shared/simulator-idle-shutdown-protocol';
 import { simulatorInputSchema } from '../shared/simulator-input-protocol';
 import {
 	SIMULATOR_CAPTURE_PROTOCOL_SCHEME,
@@ -353,7 +355,12 @@ async function confirmSimulatorDeletion(
 }
 
 /** A lane or claim outlasts a shutdown, so a Simulator that is off may be held. */
-function assertSimulatorUnheld(udid: string): void {
+function assertSimulatorUnheld(
+	udid: string,
+	cleanup: SimulatorCleanupService
+): void {
+	if (cleanup.isProtected(udid))
+		throw new Error(simulatorInUseText('protected'));
 	const hold = agentService?.holds().get(udid.toUpperCase());
 	if (hold) throw new Error(simulatorInUseText(hold.via));
 }
@@ -773,6 +780,7 @@ function rejectedSimulatorAction(
 function registerIpc(
 	simulator: SimulatorService,
 	idleShutdown: SimulatorIdleShutdownService,
+	cleanup: SimulatorCleanupService,
 	slimming: SlimmingService,
 	recipes: RecipeService,
 	buildInsights: BuildInsightsService,
@@ -1173,6 +1181,9 @@ function registerIpc(
 						});
 					}
 				}
+				if (action.kind === 'device.erase' || action.kind === 'device.delete') {
+					assertSimulatorUnheld(action.udid, cleanup);
+				}
 				const target = await simulator.resolveConfirmationTarget(action.udid);
 				if (
 					!(await confirmSimulatorAction(
@@ -1228,6 +1239,22 @@ function registerIpc(
 			}
 		}
 	);
+	// Batch operations can wait behind other work. A device that was free
+	// when selected must still be free when the shutdown reaches the host.
+	const batchBlocker = (udid: string, ignoreActionId?: string) => {
+		if (!agentService) return 'Could not check Simulator holds.';
+		if (idleShutdown.isKeepAwakePending(udid))
+			return idleProtectionLabel('kept-awake');
+		return batchShutdownBlockers({
+			simulator: simulator.getState(),
+			holds: agentService.holds().values(),
+			lanes: lanes.holdingLanes(),
+			slimming: slimming.getState(),
+			recipes: recipes.getState(),
+			idleShutdown: idleShutdown.getState(),
+			...(ignoreActionId ? { ignoreActionId } : {}),
+		}).get(udid.toUpperCase());
+	};
 	ipcMain.handle(
 		IPC_CHANNELS.runSimulatorAction,
 		async (event, value: unknown): Promise<SimulatorActionReceipt> => {
@@ -1302,13 +1329,33 @@ function registerIpc(
 			) {
 				return rejectedSimulatorAction(action, 'File selection was cancelled.');
 			}
+			const batch =
+				action.kind === 'device.shutdown' && action.batch ? action : undefined;
+			if (batch) {
+				const blocker = batchBlocker(batch.udid);
+				if (blocker) return rejectedSimulatorAction(action, blocker);
+			}
 			let rawReceipt: SimulatorActionReceipt;
 			try {
 				rawReceipt = simulator.runAction(action, {
+					...(batch
+						? {
+								assertLifecycleOwnership: () => {
+									const blocker = batchBlocker(batch.udid, batch.actionId);
+									if (blocker) throw new Error(blocker);
+								},
+							}
+						: {}),
 					...(action.kind === 'device.erase' || action.kind === 'device.delete'
 						? {
 								assertLifecycleOwnership: () =>
-									assertSimulatorUnheld(action.udid),
+									assertSimulatorUnheld(action.udid, cleanup),
+							}
+						: {}),
+					...(action.kind === 'device.delete'
+						? {
+								assertDeletable: () =>
+									cleanup.assertDeletable(action.udid, action.actionId),
 							}
 						: {}),
 					...(stagedCertificate
@@ -1952,6 +1999,8 @@ if (!app.requestSingleInstanceLock()) {
 			simulatorCleanupService = new SimulatorCleanupService({
 				simctl: new SimctlProvider(),
 				simulator: simulatorService,
+				readProtected: () => settings.protectedSimulatorUdids,
+				saveProtected: (udids) => settings.setProtectedSimulatorUdids(udids),
 				mutationCoordinator: simulatorMutationCoordinator,
 				holds: () => agentService?.holds() ?? new Map(),
 				slimming: slimmingService,
@@ -1967,6 +2016,10 @@ if (!app.requestSingleInstanceLock()) {
 			ipcMain.handle(
 				IPC_CHANNELS.getSimulatorCleanup,
 				cleanupHandlers.getInventory
+			);
+			ipcMain.handle(
+				IPC_CHANNELS.setSimulatorDeletionProtection,
+				cleanupHandlers.setProtection
 			);
 			ipcMain.handle(
 				IPC_CHANNELS.deleteSimulators,
@@ -2031,6 +2084,7 @@ if (!app.requestSingleInstanceLock()) {
 			registerIpc(
 				simulatorService,
 				simulatorIdleShutdownService,
+				simulatorCleanupService,
 				slimmingService,
 				recipeService,
 				buildInsightsService,
@@ -2123,10 +2177,11 @@ if (!app.requestSingleInstanceLock()) {
 					),
 				recordActivity: (udid) =>
 					simulatorIdleShutdownService?.recordActivity(udid),
-				keepAwake: async (udid) =>
+				keepAwake: async (udid, durationMinutes) =>
 					simulatorIdleShutdownService?.setKeepAwake({
 						udid,
 						keepAwake: true,
+						...(durationMinutes ? { durationMinutes } : {}),
 					}),
 				showWindow: () => {
 					if (!focusOpenWindow() && !shutdownStarted) openWindow();
@@ -2175,13 +2230,14 @@ app.on('before-quit', (event) => {
 	void stopForQuit(recipeService?.stop(), () => {
 		const idleShutdownStop = simulatorIdleShutdownService?.stop();
 		idleShutdownNotifier?.stop();
-		simulatorCleanupService?.stop();
+		const cleanupStop = simulatorCleanupService?.stop();
 		const simulatorShutdown = simulatorService?.stop();
 		const certificateShutdown = simulatorShutdown
 			? simulatorShutdown.finally(() => stagedCertificateStore?.stop())
 			: stagedCertificateStore?.stop();
 		return [
 			idleShutdownStop,
+			cleanupStop,
 			broker.stop(),
 			simulatorShutdown,
 			slimmingService?.stop(),

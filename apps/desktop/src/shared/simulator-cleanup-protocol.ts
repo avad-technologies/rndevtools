@@ -32,7 +32,14 @@ export type SimulatorCleanupSuggestion = z.infer<
 	typeof simulatorCleanupSuggestionSchema
 >;
 
-const simulatorInUseSchema = z.enum(['lane', 'claim', 'busy', 'running']);
+const simulatorInUseSchema = z.enum([
+	'lane',
+	'claim',
+	'busy',
+	'running',
+	'protected',
+	'paired',
+]);
 /** Why a Simulator cannot be deleted now. */
 export type SimulatorInUse = z.infer<typeof simulatorInUseSchema>;
 
@@ -41,6 +48,8 @@ const cleanupSimulatorSchema = z.strictObject({
 	name: shortTextSchema,
 	family: z.enum(['phone', 'tablet', 'watch', 'other']),
 	runtimeName: shortTextSchema,
+	/** Availability is independent of protection and pairing. */
+	isAvailable: z.boolean().optional(),
 	/** When it last booted or shut down. Absent for one that never booted. */
 	lastUsedAt: timestampSchema.optional(),
 	/** Known only for one that never booted, and not always then. */
@@ -50,6 +59,8 @@ const cleanupSimulatorSchema = z.strictObject({
 	/** The watch or phone it is paired with. */
 	pairedWith: shortTextSchema.optional(),
 	pairedWithUdid: udidSchema.optional(),
+	/** An explicit lock on this device, independent of its boot or claim state. */
+	protectedFromDeletion: z.boolean().optional(),
 	inUse: simulatorInUseSchema.optional(),
 	suggestion: simulatorCleanupSuggestionSchema.optional(),
 });
@@ -57,7 +68,12 @@ export type CleanupSimulator = z.infer<typeof cleanupSimulatorSchema>;
 
 type CleanupTarget = Pick<
 	CleanupSimulator,
-	'name' | 'runtimeName' | 'lastUsedAt' | 'pairedWith' | 'pairedWithUdid'
+	| 'name'
+	| 'runtimeName'
+	| 'isAvailable'
+	| 'lastUsedAt'
+	| 'pairedWith'
+	| 'pairedWithUdid'
 >;
 
 /** Recheck the facts shown when the operator selected or confirmed this UDID.
@@ -69,6 +85,7 @@ export function sameCleanupTarget(
 	return (
 		before.name === after.name &&
 		before.runtimeName === after.runtimeName &&
+		before.isAvailable === after.isAvailable &&
 		before.lastUsedAt === after.lastUsedAt &&
 		before.pairedWith === after.pairedWith &&
 		before.pairedWithUdid === after.pairedWithUdid
@@ -82,19 +99,31 @@ export type SimulatorCleanupInventory = z.infer<
 	typeof simulatorCleanupInventorySchema
 >;
 
+function distinctUdids(udids: string[]): boolean {
+	return new Set(udids.map((udid) => udid.toUpperCase())).size === udids.length;
+}
+
+/** Stored locks can span many separate batches. */
+export const protectedSimulatorUdidsSchema = z
+	.array(udidSchema)
+	.max(MAX_CLEANUP_SIMULATORS)
+	.refine(distinctUdids, 'Each Simulator may be listed once.');
+
 export const simulatorDeletionRequestSchema = z.strictObject({
 	udids: z
 		.array(udidSchema)
 		.min(1)
 		.max(MAX_CLEANUP_DELETIONS)
-		.refine(
-			(udids) =>
-				new Set(udids.map((udid) => udid.toUpperCase())).size === udids.length,
-			'Each Simulator may be listed once.'
-		),
+		.refine(distinctUdids, 'Each Simulator may be listed once.'),
 });
 export type SimulatorDeletionRequest = z.infer<
 	typeof simulatorDeletionRequestSchema
+>;
+
+export const simulatorDeletionProtectionRequestSchema =
+	simulatorDeletionRequestSchema.extend({ protectedFromDeletion: z.boolean() });
+export type SimulatorDeletionProtectionRequest = z.infer<
+	typeof simulatorDeletionProtectionRequestSchema
 >;
 
 export const simulatorDeletionResultSchema = z.strictObject({
@@ -120,6 +149,9 @@ export type SimulatorDeletionResult = z.infer<
 
 export type SimulatorCleanupBridge = {
 	getSimulatorCleanup: () => Promise<SimulatorCleanupInventory>;
+	setSimulatorDeletionProtection: (
+		request: SimulatorDeletionProtectionRequest
+	) => Promise<SimulatorCleanupInventory>;
 	/** Main asks for confirmation first, naming every Simulator. */
 	deleteSimulators: (
 		request: SimulatorDeletionRequest
@@ -137,12 +169,29 @@ export function simulatorCleanupSuggestion(
 		lastUsedAt,
 		createdAt,
 		inUse,
-	}: Pick<CleanupSimulator, 'createdAt' | 'inUse' | 'lastUsedAt'> & {
+		pairedWith,
+		pairedWithUdid,
+		protectedFromDeletion,
+	}: Pick<
+		CleanupSimulator,
+		| 'createdAt'
+		| 'inUse'
+		| 'lastUsedAt'
+		| 'pairedWith'
+		| 'pairedWithUdid'
+		| 'protectedFromDeletion'
+	> & {
 		isAvailable: boolean;
 	},
 	now: number
 ): SimulatorCleanupSuggestion | undefined {
-	if (inUse !== undefined) return undefined;
+	if (
+		inUse !== undefined ||
+		protectedFromDeletion ||
+		pairedWith !== undefined ||
+		pairedWithUdid !== undefined
+	)
+		return undefined;
 	if (!isAvailable) return 'unavailable';
 	const unusedSince = lastUsedAt ?? createdAt;
 	if (
@@ -175,5 +224,9 @@ export function simulatorInUseText(inUse: SimulatorInUse): string {
 			return 'RN Devtools is working on this Simulator. Wait for that to finish.';
 		case 'running':
 			return 'This Simulator is running. Shut it down first.';
+		case 'protected':
+			return 'This Simulator is protected. Remove protection in Clean up first.';
+		case 'paired':
+			return 'The paired Simulator is in use, protected or unavailable. Check the pairing before deleting.';
 	}
 }

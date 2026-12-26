@@ -6,12 +6,15 @@ import type { DeviceHold } from '../shared/device-hold';
 import type { RecipeState } from '../shared/recipe-protocol';
 import {
 	type CleanupSimulator,
+	protectedSimulatorUdidsSchema,
 	type SimulatorCleanupInventory,
+	type SimulatorDeletionProtectionRequest,
 	type SimulatorDeletionRequest,
 	type SimulatorDeletionResult,
 	type SimulatorInUse,
 	sameCleanupTarget,
 	simulatorCleanupSuggestion,
+	simulatorDeletionProtectionRequestSchema,
 	simulatorInUseText,
 } from '../shared/simulator-cleanup-protocol';
 import type { SimulatorState } from '../shared/simulator-protocol';
@@ -51,6 +54,8 @@ export type SimulatorCleanupDependencies = {
 	holds: () => ReadonlyMap<string, DeviceHold>;
 	slimming: { getState: () => SlimmingState };
 	recipes: { getState: () => RecipeState };
+	readProtected?: () => readonly string[];
+	saveProtected?: (udids: readonly string[]) => Promise<void>;
 	onLog: (level: 'info' | 'warn', message: string) => void;
 	createdAt?: (record: SimctlDeviceRecord) => Promise<number | undefined>;
 	now?: () => number;
@@ -111,6 +116,9 @@ export class SimulatorCleanupService {
 	) => Promise<number | undefined>;
 	readonly #now: () => number;
 	readonly #controller = new AbortController();
+	readonly #pendingLocks = new Set<ReadonlySet<string>>();
+	#savedLocks: ReadonlySet<string> | undefined;
+	#protectionWrites = Promise.resolve();
 	#deleting = false;
 
 	constructor(dependencies: SimulatorCleanupDependencies) {
@@ -119,45 +127,113 @@ export class SimulatorCleanupService {
 		this.#now = dependencies.now ?? Date.now;
 	}
 
-	/** Lets a deletion under way finish and starts no other. */
-	stop(): void {
+	/** Finish queued protection writes and start no more deletions. */
+	async stop(): Promise<void> {
 		this.#controller.abort(new Error('RN Devtools is quitting.'));
+		await this.#protectionWrites.catch(() => undefined);
+	}
+
+	#storedLocks(): ReadonlySet<string> {
+		// Resolve lazily. An unreadable protection file must prevent mutations
+		// without preventing RN Devtools itself from opening.
+		this.#savedLocks ??= new Set(
+			protectedSimulatorUdidsSchema
+				.parse(this.#dependencies.readProtected?.() ?? [])
+				.map((udid) => udid.toUpperCase())
+		);
+		return this.#savedLocks;
+	}
+
+	isProtected(udid: string): boolean {
+		const key = udid.toUpperCase();
+		if (this.#storedLocks().has(key)) return true;
+		for (const pending of this.#pendingLocks) {
+			if (pending.has(key)) return true;
+		}
+		return false;
+	}
+
+	async setProtection(
+		value: SimulatorDeletionProtectionRequest
+	): Promise<SimulatorCleanupInventory> {
+		this.#controller.signal.throwIfAborted();
+		const { udids, protectedFromDeletion } =
+			simulatorDeletionProtectionRequestSchema.parse(value);
+		const { saveProtected } = this.#dependencies;
+		if (!saveProtected) throw new Error('Simulator protection is unavailable.');
+		const keys = new Set(udids.map((udid) => udid.toUpperCase()));
+		// A lock applies immediately. An unlock applies only once durable.
+		// Keep overlapping requests separate in case one of their writes fails.
+		if (protectedFromDeletion) this.#pendingLocks.add(keys);
+		const write = this.#protectionWrites
+			.catch(() => undefined)
+			.then(async () => {
+				const next = new Set(this.#storedLocks());
+				for (const key of keys) {
+					if (protectedFromDeletion) next.add(key);
+					else next.delete(key);
+				}
+				await saveProtected(protectedSimulatorUdidsSchema.parse([...next]));
+				this.#savedLocks = next;
+			});
+		this.#protectionWrites = write;
+		try {
+			await write;
+		} finally {
+			this.#pendingLocks.delete(keys);
+		}
+		try {
+			return await this.inventory();
+		} catch (error) {
+			throw new Error(
+				'Protection changes were saved. Refresh the Simulator list to see the new state.',
+				{ cause: error }
+			);
+		}
 	}
 
 	async inventory(): Promise<SimulatorCleanupInventory> {
 		const records = await this.#dependencies.simctl.deviceRecords(
 			this.#controller.signal
 		);
-		const inUse = this.#inUseCheck();
+		const dates = await Promise.all(
+			records.map(async (record) => {
+				const lastUsedAt = await lastUse(record);
+				const createdAt =
+					lastUsedAt === undefined ? await this.#createdAt(record) : undefined;
+				return { record, lastUsedAt, createdAt };
+			})
+		);
+		const { inUse, paired } = this.#usage(records);
 		const now = this.#now();
 		return {
-			simulators: await Promise.all(
-				records.map(async (record): Promise<CleanupSimulator> => {
+			simulators: dates.map(
+				({ record, lastUsedAt, createdAt }): CleanupSimulator => {
 					const { dataBytes, isAvailable, pairedWith, pairedWithUdid } = record;
-					const lastUsedAt = await lastUse(record);
-					const createdAt =
-						lastUsedAt === undefined
-							? await this.#createdAt(record)
-							: undefined;
-					const using = inUse(record);
-					const suggestion = simulatorCleanupSuggestion(
-						{ isAvailable, lastUsedAt, createdAt, inUse: using },
-						now
-					);
+					const key = record.udid.toUpperCase();
+					const using = inUse.get(key);
+					const suggestion = paired.has(key)
+						? undefined
+						: simulatorCleanupSuggestion(
+								{ isAvailable, lastUsedAt, createdAt, inUse: using },
+								now
+							);
 					return {
 						udid: record.udid,
 						name: record.name,
 						family: deviceFamily(record.deviceTypeIdentifier),
 						runtimeName: record.runtimeName,
+						isAvailable,
 						...(lastUsedAt === undefined ? {} : { lastUsedAt }),
 						...(createdAt === undefined ? {} : { createdAt }),
 						...(dataBytes === undefined ? {} : { sizeBytes: dataBytes }),
 						...(pairedWith === undefined ? {} : { pairedWith }),
 						...(pairedWithUdid ? { pairedWithUdid } : {}),
+						...(using === 'protected' ? { protectedFromDeletion: true } : {}),
 						...(using === undefined ? {} : { inUse: using }),
 						...(suggestion === undefined ? {} : { suggestion }),
 					};
-				})
+				}
 			),
 		};
 	}
@@ -220,6 +296,21 @@ export class SimulatorCleanupService {
 		}
 	}
 
+	/** Shared with a single-device Delete job, which already holds its lease. */
+	async assertDeletable(udid: string, ignoreActionId?: string): Promise<void> {
+		const records = await this.#dependencies.simctl.deviceRecords(
+			this.#controller.signal
+		);
+		this.#controller.signal.throwIfAborted();
+		const key = udid.toUpperCase();
+		const { inUse } = this.#usage(records, ignoreActionId);
+		if (!inUse.has(key)) {
+			throw new Error('Simulator is not present in the current inventory.');
+		}
+		const reason = inUse.get(key);
+		if (reason !== undefined) throw new Error(simulatorInUseText(reason));
+	}
+
 	async #deleteOne(
 		target: CleanupSimulator,
 		deleted: readonly string[]
@@ -230,21 +321,20 @@ export class SimulatorCleanupService {
 			udid,
 			this.#controller.signal,
 			async () => {
-				const record = (
-					await simctl.deviceRecords(this.#controller.signal)
-				).find(
+				const records = await simctl.deviceRecords(this.#controller.signal);
+				const record = records.find(
 					(candidate) => candidate.udid.toUpperCase() === udid.toUpperCase()
 				);
 				if (!record) return;
 				const lastUsedAt = await lastUse(record);
 				this.#controller.signal.throwIfAborted();
-				const inUse = this.#inUseCheck()(record);
-				if (inUse !== undefined) throw new Error(simulatorInUseText(inUse));
 				// Deleting the other half of this pair earlier in the same batch
 				// can remove the pairing. Never accept a different partner.
 				const removedPair =
 					!record.pairedWith &&
-					deleted.some((id) => id.toUpperCase() === target.pairedWithUdid);
+					deleted.some(
+						(id) => id.toUpperCase() === target.pairedWithUdid?.toUpperCase()
+					);
 				const expected = removedPair
 					? { ...target, pairedWith: undefined, pairedWithUdid: undefined }
 					: target;
@@ -253,6 +343,8 @@ export class SimulatorCleanupService {
 						'This Simulator changed while you were deciding. Review it again before deleting.'
 					);
 				}
+				const inUse = this.#usage(records).inUse.get(udid.toUpperCase());
+				if (inUse !== undefined) throw new Error(simulatorInUseText(inUse));
 				// Not aborted on quit: CoreSimulator would finish it anyway.
 				await simctl.runSimctl(['delete', udid], {
 					timeoutMs: DELETE_TIMEOUT_MS,
@@ -269,23 +361,45 @@ export class SimulatorCleanupService {
 		if (!attempt.acquired) throw new Error(simulatorInUseText('busy'));
 	}
 
-	#inUseCheck(): (
-		record: Pick<SimctlDeviceRecord, 'state' | 'udid'>
-	) => SimulatorInUse | undefined {
+	#usage(records: readonly SimctlDeviceRecord[], ignoreActionId?: string) {
 		const { holds, recipes, simulator, slimming } = this.#dependencies;
+		this.#storedLocks();
 		const held = holds();
 		const busy = new Set([
-			...activeSimulatorJobUdids(simulator.getState()),
+			...activeSimulatorJobUdids(simulator.getState(), ignoreActionId),
 			...activeSlimmingUdids(slimming.getState()),
 			...activeRecipeUdids(recipes.getState()),
 		]);
-		return ({ state, udid }) => {
+		const inUse = new Map<string, SimulatorInUse | undefined>();
+		for (const { state, udid } of records) {
 			const key = udid.toUpperCase();
 			const hold = held.get(key);
-			if (hold) return hold.via;
-			// Before `busy`: it has to shut down whether or not that work ends.
-			if (state !== 'shutdown') return 'running';
-			return busy.has(key) ? 'busy' : undefined;
-		};
+			if (this.isProtected(key)) inUse.set(key, 'protected');
+			else if (hold) inUse.set(key, hold.via);
+			else if (state !== 'shutdown') inUse.set(key, 'running');
+			else inUse.set(key, busy.has(key) ? 'busy' : undefined);
+		}
+		// A watch can name a phone even if the phone's own entry lists a
+		// different watch. Check each reported edge in both directions.
+		const paired = new Set<string>();
+		const blockedByPartner = new Set<string>();
+		for (const { udid, pairedWith, pairedWithUdid } of records) {
+			if (pairedWith === undefined && !pairedWithUdid) continue;
+			const key = udid.toUpperCase();
+			const partner = pairedWithUdid?.toUpperCase();
+			paired.add(key);
+			// A name alone cannot establish that the other side is free.
+			if (!partner || !inUse.has(partner)) {
+				blockedByPartner.add(key);
+				continue;
+			}
+			paired.add(partner);
+			if (inUse.get(partner)) blockedByPartner.add(key);
+			if (inUse.get(key)) blockedByPartner.add(partner);
+		}
+		for (const key of blockedByPartner) {
+			if (!inUse.get(key)) inUse.set(key, 'paired');
+		}
+		return { inUse, paired };
 	}
 }

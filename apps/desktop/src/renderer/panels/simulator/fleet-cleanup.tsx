@@ -1,9 +1,13 @@
 import { Button } from '@heroui/react/button';
+import { NativeSelect } from '@heroui-pro/react/native-select';
 import {
 	ArrowDown,
 	ArrowLeft,
+	ChevronDown,
 	LoaderCircle,
 	RefreshCw,
+	ShieldCheck,
+	ShieldOff,
 	Smartphone,
 	Tablet,
 	Trash2,
@@ -19,17 +23,21 @@ import {
 	EmptyPanel,
 	PanelHeader,
 	PanelNotice,
+	SearchControl,
 	StatusPill,
 	Toolbar,
 } from '@/components/ui';
 import type { SimulatorCleanup } from '@/lib/simulator-cleanup';
 import {
+	CLEANUP_FILTERS,
+	type CleanupFilter,
 	cleanupDetail,
 	cleanupLabel,
 	cleanupRows,
-	deletableSelection,
 	deletionOutcome,
-	suggestedCleanupUdids,
+	filterCleanupRows,
+	isCleanupSuggestion,
+	retainedCleanupSelection,
 } from '@/simulator/cleanup-model';
 import {
 	type CleanupSimulator,
@@ -65,34 +73,84 @@ export function FleetCleanup({
 	cleanup: SimulatorCleanup;
 	onClose: () => void;
 }) {
-	const { deleteSimulators, error, inventory, isDeleting, isLoading, reload } =
-		cleanup;
+	const {
+		deleteSimulators,
+		setProtection,
+		error,
+		inventory,
+		isDeleting,
+		isSaving,
+		isLoading,
+		reload,
+	} = cleanup;
 	const simulators = inventory?.simulators ?? NO_SIMULATORS;
+	const busy = isDeleting || isSaving;
+	const stale = busy || isLoading || Boolean(error);
 	const [largestFirst, setLargestFirst] = useState(false);
+	const [query, setQuery] = useState('');
+	const [filter, setFilter] = useState<CleanupFilter>('all');
+	const unlocking = filter === 'protected';
+	const protectedCount = simulators.filter(
+		(row) => row.protectedFromDeletion
+	).length;
 	const rows = useMemo(
-		() => cleanupRows(simulators, largestFirst),
-		[simulators, largestFirst]
+		() =>
+			cleanupRows(
+				filterCleanupRows(simulators, filter, query, Date.now()),
+				largestFirst
+			),
+		[simulators, largestFirst, filter, query]
 	);
+	const filtered = filter !== 'all' || query.trim() !== '';
 	const [picked, setPicked] = useState<readonly CleanupSimulator[]>([]);
 	const [outcome, setOutcome] =
 		useState<ReturnType<typeof deletionOutcome>>(undefined);
 	const retained = useMemo(
-		() => deletableSelection(picked, simulators),
-		[picked, simulators]
+		() => retainedCleanupSelection(picked, rows, unlocking),
+		[picked, rows, unlocking]
 	);
 	if (retained.length !== picked.length) setPicked(retained);
 	const selected = retained.map(({ udid }) => udid);
-	const select = (ids: readonly string[]) => {
-		if (isDeleting) return;
-		setOutcome(undefined);
-		setPicked(rows.filter((row) => !row.inUse && ids.includes(row.udid)));
-	};
-	const inUse = useMemo(
-		() => rows.flatMap((row) => (row.inUse === undefined ? [] : [row.udid])),
-		[rows]
+	const disabledIds = useMemo(
+		() =>
+			unlocking
+				? []
+				: rows.flatMap((row) =>
+						row.inUse || row.protectedFromDeletion ? [row.udid] : []
+					),
+		[rows, unlocking]
 	);
-	const suggested = useMemo(() => suggestedCleanupUdids(rows), [rows]);
+	const select = (ids: readonly string[]) => {
+		if (busy) return;
+		setOutcome(undefined);
+		setPicked(
+			rows.filter(
+				(row) => !disabledIds.includes(row.udid) && ids.includes(row.udid)
+			)
+		);
+	};
+	const changeFilter = (next: CleanupFilter) => {
+		setFilter(next);
+		setOutcome(undefined);
+		setPicked([]);
+	};
+	const suggested = useMemo(() => rows.filter(isCleanupSuggestion), [rows]);
+	const batch = suggested.slice(0, MAX_CLEANUP_DELETIONS);
+	const toggleProtection = async () => {
+		if (stale || !selected.length) return;
+		setOutcome(undefined);
+		if (await setProtection(selected, !unlocking)) {
+			setPicked([]);
+			const count = selected.length;
+			setOutcome({
+				title: `${unlocking ? 'Removed protection from' : 'Protected'} ${count} Simulator${count === 1 ? '' : 's'}.`,
+				detail: '',
+				failed: false,
+			});
+		}
+	};
 	const deleteSelected = async () => {
+		if (unlocking || stale || !selected.length) return;
 		setOutcome(undefined);
 		const result = await deleteSimulators(selected);
 		if (!result) return;
@@ -108,7 +166,7 @@ export function FleetCleanup({
 						<Button
 							aria-label="Look for Simulators again"
 							className="sim-icon-button"
-							isDisabled={isLoading || isDeleting}
+							isDisabled={isLoading || busy}
 							isIconOnly
 							size="sm"
 							variant="secondary"
@@ -119,7 +177,7 @@ export function FleetCleanup({
 							/>
 						</Button>
 						<Button
-							isDisabled={isDeleting}
+							isDisabled={busy}
 							size="sm"
 							variant="secondary"
 							onPress={onClose}
@@ -128,10 +186,14 @@ export function FleetCleanup({
 						</Button>
 					</>
 				}
-				description={`Suggestions include Simulators unused for ${UNUSED_SIMULATOR_DAYS} days and those missing a runtime. Running, held and busy devices stay protected. Shared files can reduce the space freed.`}
+				description={
+					unlocking
+						? 'Protected Simulators cannot be erased or deleted. Removing protection leaves the device and its data intact.'
+						: `Suggestions include unpaired Simulators unused for ${UNUSED_SIMULATOR_DAYS} days or missing a runtime. Protect devices you want to keep. Shared files can reduce the space freed.`
+				}
 				meta={
 					inventory
-						? `${simulators.length} Simulator${simulators.length === 1 ? '' : 's'} · ${diskUsage(simulators)}`
+						? `${filtered ? `${rows.length} of ` : ''}${simulators.length} Simulator${simulators.length === 1 ? '' : 's'} · ${diskUsage(rows)}`
 						: undefined
 				}
 				title="Clean up Simulators"
@@ -147,27 +209,73 @@ export function FleetCleanup({
 				</PanelNotice>
 			) : null}
 			<Toolbar>
-				<Button
-					isDisabled={
-						isDeleting || isLoading || Boolean(error) || suggested.length === 0
-					}
-					size="sm"
-					variant="secondary"
-					onPress={() => select(suggested)}
-				>
-					Select suggested{suggested.length > 0 ? ` (${suggested.length})` : ''}
-				</Button>
+				<SearchControl
+					ariaLabel="Search Simulators to clean up"
+					placeholder="Name, runtime or UDID"
+					widthClassName="w-[220px]"
+					value={query}
+					onChange={(next) => {
+						setQuery(next);
+						setOutcome(undefined);
+					}}
+				/>
+				<NativeSelect className="sim-filter-select" fullWidth={false}>
+					<NativeSelect.Trigger
+						aria-label="Filter cleanup list"
+						value={filter}
+						disabled={busy}
+						onChange={(event) =>
+							changeFilter(event.currentTarget.value as CleanupFilter)
+						}
+					>
+						{Object.entries(CLEANUP_FILTERS).map(([id, label]) => (
+							<NativeSelect.Option key={id} value={id}>
+								{label}
+							</NativeSelect.Option>
+						))}
+						<NativeSelect.Indicator>
+							<ChevronDown className="h-3 w-3" />
+						</NativeSelect.Indicator>
+					</NativeSelect.Trigger>
+				</NativeSelect>
 				<Button
 					aria-pressed={largestFirst}
-					isDisabled={isDeleting || rows.length < 2}
+					isDisabled={busy || rows.length < 2}
 					size="sm"
 					variant={largestFirst ? 'secondary' : 'ghost'}
 					onPress={() => setLargestFirst(!largestFirst)}
 				>
 					<ArrowDown className="h-3.5 w-3.5" /> Largest first
 				</Button>
+				<span className="sim-toolbar-spacer" />
 				<Button
-					isDisabled={isDeleting || selected.length === 0}
+					aria-pressed={unlocking}
+					isDisabled={busy}
+					size="sm"
+					variant={unlocking ? 'secondary' : 'ghost'}
+					onPress={() => {
+						setQuery('');
+						changeFilter(unlocking ? 'all' : 'protected');
+					}}
+				>
+					<ShieldCheck className="h-3.5 w-3.5" /> Protected ({protectedCount})
+				</Button>
+			</Toolbar>
+			<Toolbar>
+				{unlocking ? null : (
+					<Button
+						isDisabled={stale || suggested.length === 0}
+						size="sm"
+						variant="secondary"
+						onPress={() => select(batch.map(({ udid }) => udid))}
+					>
+						{suggested.length > batch.length
+							? `Select first ${batch.length} of ${suggested.length}`
+							: `Select suggested${batch.length ? ` (${batch.length})` : ''}`}
+					</Button>
+				)}
+				<Button
+					isDisabled={busy || selected.length === 0}
 					size="sm"
 					variant="ghost"
 					onPress={() => setPicked([])}
@@ -179,33 +287,56 @@ export function FleetCleanup({
 						? `${selected.length} selected · ${diskUsage(retained)}${selected.length === MAX_CLEANUP_DELETIONS ? ' · limit reached' : ''}`
 						: outcome && !outcome.failed
 							? outcome.title
-							: 'None selected'}
+							: suggested.length > 0
+								? `${diskUsage(suggested)} suggested`
+								: 'None selected'}
 				</span>
 				<span className="sim-toolbar-spacer" />
 				<Button
-					isDisabled={
-						isDeleting || isLoading || Boolean(error) || selected.length === 0
-					}
+					isDisabled={stale || selected.length === 0}
 					size="sm"
-					variant="danger"
-					onPress={() => void deleteSelected()}
+					variant="secondary"
+					onPress={() => void toggleProtection()}
 				>
-					{isDeleting ? (
-						<LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+					{unlocking ? (
+						<ShieldOff className="h-3.5 w-3.5" />
 					) : (
-						<Trash2 className="h-3.5 w-3.5" />
+						<ShieldCheck className="h-3.5 w-3.5" />
 					)}
-					{isDeleting ? 'Deleting…' : 'Delete selected…'}
+					{isSaving
+						? 'Saving…'
+						: unlocking
+							? 'Remove protection'
+							: 'Protect selected'}
 				</Button>
+				{unlocking ? null : (
+					<Button
+						isDisabled={stale || selected.length === 0}
+						size="sm"
+						variant="danger"
+						onPress={() => void deleteSelected()}
+					>
+						{isDeleting ? (
+							<LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+						) : (
+							<Trash2 className="h-3.5 w-3.5" />
+						)}
+						{isDeleting ? 'Deleting…' : 'Delete selected…'}
+					</Button>
+				)}
 			</Toolbar>
 			<div className="sim-cleanup-list">
 				{inventory ? (
 					<DenseVirtualList
 						ariaLabel="Simulators to clean up"
 						dependencies={[rows]}
-						disabledIds={inUse}
-						emptyDescription="CoreSimulator reported no Simulators."
-						emptyTitle="No Simulators"
+						disabledIds={disabledIds}
+						emptyDescription={
+							filtered
+								? 'Change the filter or clear the search.'
+								: 'CoreSimulator reported no Simulators.'
+						}
+						emptyTitle={filtered ? 'No matching Simulators' : 'No Simulators'}
 						getId={({ udid }) => udid}
 						items={rows}
 						renderItem={(row) => <CleanupRow now={now} simulator={row} />}

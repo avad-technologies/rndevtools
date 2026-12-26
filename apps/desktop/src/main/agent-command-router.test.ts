@@ -6847,6 +6847,36 @@ describe('agent command router', () => {
 		});
 	});
 
+	it('lists temporary wake deadlines separately from permanent opt-outs', async () => {
+		const { dependencies } = fixture();
+		const snoozedUntil = now + 3_600_000;
+		const handler = createAgentCommandRouter({
+			...dependencies,
+			idleShutdown: () => ({
+				revision: 1,
+				updatedAt: now,
+				settings: { enabled: true, timeoutMinutes: 30 },
+				keepAwake: [],
+				byDevice: {
+					[UDID]: {
+						udid: UDID,
+						lastActivityAt: now,
+						status: 'protected',
+						protectionReason: 'kept-awake',
+						snoozedUntil,
+					},
+				},
+				recentEvents: [],
+			}),
+		});
+		const result = await handler(
+			{ kind: 'simulators', includeUnavailable: false },
+			context
+		);
+		expect(result).toMatchObject({ devices: [{ udid: UDID, snoozedUntil }] });
+		expect(result).not.toHaveProperty('devices.0.keepAwake');
+	});
+
 	it('lists when idle Simulators shut down and which ones the user keeps awake', async () => {
 		const { dependencies } = fixture();
 		const settings = { enabled: true, timeoutMinutes: 45 };

@@ -42,10 +42,9 @@ Local iOS Simulator tooling on macOS:
   minutes later. Change the timeout in Settings or use **Keep awake** on a
   particular Simulator. Its lane, Metro and claim survive shutdown. A capture by
   its holder wakes it and reopens the lane's app at its first screen
-- **Clean up** shows last use and disk usage. Choose **Largest first** to find
-  the biggest devices or review suggestions for unavailable Simulators and
-  those unused for 30 days. Confirm the named devices together. RN Devtools
-  rechecks each one before deletion and skips any that changed or came into use
+- [Simulator pool management](#managing-your-simulator-pool) with temporary
+  and permanent wake controls, guarded bulk shutdown, deletion protection and
+  cleanup suggestions based on last use and runtime availability
 - Experimental SimSlim profiles with compatibility gating, exact previews, checkpoints,
   verification, rollback, drift repair, capability doctor, sequential batches, and a notice
   when macOS has undone a profile
@@ -130,6 +129,37 @@ app-scoped network conditions, request/recipe correlation, and development camer
 fixtures. Protocol v1 diagnostics remain accepted.
 
 The app starts in a connection-ready state and shows real development devices as they connect. Set `RNDEVTOOLS_DEMO=true` when you deliberately want a simulated device for UI exploration. Multiple connected and recently disconnected devices are retained in the device picker.
+
+### Managing your Simulator pool
+
+- **Keep a Simulator running.** Choose **Keep awake for 1 hour** in Simulators
+  or in an idle warning. The hold ends early if the Simulator shuts down or
+  RN Devtools quits. When it expires, an idle device gets a fresh five-minute
+  warning before shutdown. Check the expiry time or end the hold in
+  **Settings → Idle simulator shutdown**. The **Keep awake** switch saves a
+  permanent exception. **Still using it** restarts the ordinary idle timer.
+- **Shut down several devices.** In **Simulators → Select multiple**, RN Devtools
+  skips devices that have lanes, claims, active jobs, recipes, slimming work or
+  a wake exception. It checks again when each shutdown starts. The automatic
+  idle timer still applies to inactive lanes and claims and preserves them.
+- **Keep a device's data.** Turn on **Protect from deletion** in its details, or
+  use **Protect selected** in **Clean up**. RN Devtools remembers each device by
+  UDID and blocks erase and delete even after a rename or restart. Protected
+  devices can still shut down. To unlock several, open **Clean up → Protected**,
+  select them and choose **Remove protection**. This clears the selection and
+  leaves their data intact.
+- **Review disk usage.** Open **Simulators → Clean up**. Search by name, runtime,
+  UDID or paired device. Filter by 30, 60 or 90 days of inactivity, or choose
+  **Cannot boot**. **Largest first** puts large eligible devices first. Sizes
+  are estimates because devices can share files. Suggestions include unpaired
+  devices missing a runtime or device type, and devices unused for at least
+  30 days. For a device with no boot history, age counts only when its creation
+  date is known.
+- **Delete only after review.** Review up to 20 names per confirmation. Hiding
+  a device removes it from the selection. RN Devtools checks again before each
+  deletion and skips devices that changed, are protected or came into use.
+  Deleting a paired device removes the pairing, so both sides must be available
+  for deletion. RN Devtools never deletes Simulators automatically.
 
 ### Android emulators
 

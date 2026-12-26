@@ -5,6 +5,7 @@ import {
 	type IdleSimulatorShutdownState,
 	type SimulatorIdleShutdownBridge,
 } from '../../shared/simulator-idle-shutdown-protocol';
+import { formatClock } from './format';
 import {
 	idleShutdownDeviceSummary,
 	idleShutdownStatusPill,
@@ -47,6 +48,23 @@ describe('idle simulator shutdown presentation helpers', () => {
 		expect(
 			idleShutdownStatusPill({ enabled: false, timeoutMinutes: 45 })
 		).toEqual({ label: 'Off', tone: 'default' });
+	});
+
+	it('matches wake deadlines even when a lane normalizes the inventory ID', () => {
+		const mixed = UDID.replace('AA', 'Aa');
+		const state = makeState(undefined, {
+			byDevice: {
+				[mixed]: {
+					udid: mixed,
+					lastActivityAt: 0,
+					status: 'protected',
+					snoozedUntil: 60 * MINUTE,
+				},
+			},
+		});
+		expect(idleShutdownDeviceSummary(state, UDID, 0)).toBe(
+			`Kept awake until ${formatClock(60 * MINUTE)}`
+		);
 	});
 
 	it('describes when each Simulator shuts down, and why it does not', () => {
@@ -120,6 +138,19 @@ describe('idle simulator shutdown presentation helpers', () => {
 		expect(isSimulatorKeptAwake(state, UDID.toLowerCase())).toBe(true);
 		expect(isSimulatorKeptAwake(state, OTHER_UDID)).toBe(false);
 	});
+
+	it('distinguishes the temporary deadline from a permanent exception even with other work in progress', () => {
+		const snoozedUntil = 60 * MINUTE;
+		const state = makeState({
+			status: 'protected',
+			protectionReason: 'active-job',
+			snoozedUntil,
+		});
+		expect(idleShutdownDeviceSummary(state, UDID, 0)).toBe(
+			`Kept awake until ${formatClock(snoozedUntil)}`
+		);
+		expect(isSimulatorKeptAwake(state, UDID)).toBe(false);
+	});
 });
 
 describe('idle simulator shutdown requests', () => {
@@ -146,6 +177,12 @@ describe('idle simulator shutdown requests', () => {
 		expect(bridge.setSimulatorKeepAwake).toHaveBeenCalledWith({
 			udid: UDID,
 			keepAwake: true,
+		});
+		await expect(setSimulatorKeepAwake(UDID, true, 60)).resolves.toBe(true);
+		expect(bridge.setSimulatorKeepAwake).toHaveBeenLastCalledWith({
+			udid: UDID,
+			keepAwake: true,
+			durationMinutes: 60,
 		});
 		await expect(markSimulatorInUse(UDID)).resolves.toBe(true);
 		expect(bridge.markSimulatorInUse).toHaveBeenCalledWith(UDID);
