@@ -250,6 +250,14 @@ async function waitForCondition(
 	throw new Error('Timed out waiting for condition.');
 }
 
+function deferredSave() {
+	let resolve: () => void = () => undefined;
+	const promise = new Promise<void>((settle) => {
+		resolve = settle;
+	});
+	return { promise, resolve };
+}
+
 async function createHarness({
 	devices = [makeDevice(UDID_A, 'Slim 1 · iPhone 17 Pro')],
 	settings = DEFAULT_IDLE_SIMULATOR_SHUTDOWN_SETTINGS,
@@ -365,6 +373,12 @@ async function createHarness({
 		saveKeepAwake,
 		logs,
 		idleService,
+		snooze: () =>
+			idleService.setKeepAwake({
+				udid: UDID_A.toLowerCase(),
+				keepAwake: true,
+				durationMinutes: 60,
+			}),
 		/** Waits out the warning an idle Simulator gets, and the shutdown. */
 		finishIdleShutdown: async (udid: string) => {
 			expect(idleService.getState().byDevice[udid]).toMatchObject({
@@ -643,28 +657,243 @@ describe('SimulatorIdleShutdownService', () => {
 		h.advance(30 * MINUTE);
 		await h.idleService.sweep();
 		h.advance(IDLE_SHUTDOWN_WARNING_MS);
-		let finish: () => void = () => undefined;
-		h.saveKeepAwake.mockImplementationOnce(
-			() =>
-				new Promise<void>((resolve) => {
-					finish = resolve;
-				})
-		);
+		const save = deferredSave();
+		h.saveKeepAwake.mockReturnValueOnce(save.promise);
+		const pendingAtBroadcast: boolean[] = [];
+		h.idleService.subscribe(() => {
+			pendingAtBroadcast.push(h.idleService.isKeepAwakePending(UDID_A));
+		});
 		const saving = h.idleService.setKeepAwake({
 			udid: UDID_A,
 			keepAwake: true,
 		});
-		await vi.waitFor(() => expect(h.saveKeepAwake).toHaveBeenCalled());
 		try {
+			expect(pendingAtBroadcast).toEqual([true]);
+			expect(h.idleService.isKeepAwakePending(UDID_A)).toBe(true);
+			expect(h.idleService.isKeepAwakePending(UDID_B)).toBe(false);
+			expect(h.idleService.getState().keepAwake).toEqual([]);
+			await vi.waitFor(() => expect(h.saveKeepAwake).toHaveBeenCalled());
 			await h.idleService.sweep();
 			expect(h.idleService.getState().recentEvents).toEqual([]);
 			expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('idle');
+			h.setHolds([makeHold('lane')]);
+			h.setHolds([]);
+			h.advance(RELEASED_SIMULATOR_SHUTDOWN_DELAY_MS);
+			await h.idleService.sweep();
+			expect(h.idleService.getState().recentEvents).toEqual([]);
 		} finally {
-			finish();
+			save.resolve();
 			await saving;
 		}
 		expect(h.host.shutdownCalls).toEqual([]);
+		expect(h.idleService.isKeepAwakePending(UDID_A)).toBe(false);
 		expect(h.idleService.getState().keepAwake).toEqual([UDID_A]);
+	});
+
+	it('protects overlapping requests through a failed save and clears the guard on the last failure', async () => {
+		const udid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE';
+		const h = await createHarness({ devices: [makeDevice(udid, 'Phone')] });
+		const first = deferredSave();
+		const second = deferredSave();
+		for (const save of [first, second]) {
+			h.saveKeepAwake.mockImplementationOnce(async () => {
+				await save.promise;
+				throw new Error('Disk full');
+			});
+		}
+		const attempt = (target: string) =>
+			expect(
+				h.idleService.setKeepAwake({ udid: target, keepAwake: true })
+			).rejects.toThrow('Disk full');
+		const initial = attempt(udid);
+		const retry = attempt(udid.toLowerCase());
+		try {
+			expect(h.idleService.isKeepAwakePending(udid.toLowerCase())).toBe(true);
+			first.resolve();
+			await initial;
+			expect(h.idleService.isKeepAwakePending(udid)).toBe(true);
+			expect(h.idleService.getState().keepAwake).toEqual([]);
+		} finally {
+			first.resolve();
+			second.resolve();
+			await retry;
+		}
+		expect(h.idleService.isKeepAwakePending(udid)).toBe(false);
+		expect(h.idleService.getState().keepAwake).toEqual([]);
+	});
+
+	it('snoozes once for an hour, ignores releases and gives a fresh warning before shutdown', async () => {
+		const h = await createHarness({
+			settings: { enabled: true, timeoutMinutes: 120 },
+		});
+		const lastActivityAt = h.now();
+		h.advance(120 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]?.status).toBe('warning');
+		const snoozedUntil = h.now() + 60 * MINUTE;
+		const kept = await h.snooze();
+		expect(kept.keepAwake).toEqual([]);
+		expect(kept.byDevice[UDID_A]).toEqual({
+			udid: UDID_A,
+			status: 'protected',
+			protectionReason: 'kept-awake',
+			lastActivityAt,
+			snoozedUntil,
+		});
+		h.setHolds([makeHold('lane')]);
+		h.setHolds([]);
+		h.advance(59 * MINUTE);
+		await h.idleService.sweep();
+		expect((await h.snooze()).byDevice[UDID_A]?.snoozedUntil).toBe(
+			snoozedUntil
+		);
+		expect(h.host.shutdownCalls).toEqual([]);
+		expect(h.saveKeepAwake).not.toHaveBeenCalled();
+		h.advance(MINUTE);
+		await h.idleService.sweep();
+		expect(
+			h.idleService.getState().byDevice[UDID_A]?.snoozedUntil
+		).toBeUndefined();
+		await h.finishIdleShutdown(UDID_A);
+	});
+
+	it('cancels a queued shutdown if the hour is requested while the job waits for the device', async () => {
+		const h = await createHarness({
+			settings: { enabled: true, timeoutMinutes: 120 },
+		});
+		h.advance(120 * MINUTE);
+		await h.idleService.sweep();
+		h.advance(IDLE_SHUTDOWN_WARNING_MS);
+		const runAction = h.simulator.runAction.bind(h.simulator);
+		vi.spyOn(h.simulator, 'runAction').mockImplementationOnce(
+			(action, context) => {
+				void h.snooze();
+				return runAction(action, context);
+			}
+		);
+		await h.idleService.sweep();
+		await waitForCondition(
+			() => h.idleService.getState().recentEvents[0]?.status === 'cancelled'
+		);
+		expect(h.host.shutdownCalls).toEqual([]);
+		h.advance(60 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'warning',
+			shutdownAt: h.now() + IDLE_SHUTDOWN_WARNING_MS,
+		});
+	});
+
+	it('keeps a fixed expiry across work, counts real use and lets the operator stop early without a save', async () => {
+		const h = await createHarness();
+		const snoozedUntil = h.now() + 60 * MINUTE;
+		await h.snooze();
+		h.advance(55 * MINUTE);
+		const receipt = h.simulator.runAction({
+			actionId: 'ui-action-snoozed',
+			kind: 'statusBar.clear',
+			udid: UDID_A,
+		});
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'protected',
+			protectionReason: 'active-job',
+			snoozedUntil,
+		});
+		await waitForCondition(
+			() =>
+				h.simulator.getState().jobs.find((job) => job.id === receipt.jobId)
+					?.status === 'complete'
+		);
+		h.advance(5 * MINUTE);
+		await h.idleService.sweep();
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'idle',
+			idleUntilAt: h.now() + 25 * MINUTE,
+		});
+		await h.snooze();
+		h.advance(MINUTE);
+		const cancelled = await h.idleService.setKeepAwake({
+			udid: UDID_A,
+			keepAwake: false,
+		});
+		expect(cancelled.byDevice[UDID_A]?.snoozedUntil).toBeUndefined();
+		expect(cancelled.byDevice[UDID_A]?.idleUntilAt).toBe(h.now() + 30 * MINUTE);
+		expect(h.saveKeepAwake).not.toHaveBeenCalled();
+	});
+
+	it('warns at the end of an hour without waiting for the next regular sweep', async () => {
+		vi.useFakeTimers();
+		const h = await createHarness({ sweepIntervalMs: 120 * MINUTE });
+		h.advance(30 * MINUTE);
+		await h.idleService.sweep();
+		await h.snooze();
+		h.advance(60 * MINUTE + 1_050);
+		await vi.advanceTimersByTimeAsync(60 * MINUTE + 1_050);
+		expect(h.idleService.getState().byDevice[UDID_A]).toMatchObject({
+			status: 'warning',
+			shutdownAt: h.now() + IDLE_SHUTDOWN_WARNING_MS,
+		});
+		expect(h.host.shutdownCalls).toEqual([]);
+	});
+
+	it('keeps a snooze visible while auto-shutdown is disabled and broadcasts its expiry', async () => {
+		vi.useFakeTimers();
+		const h = await createHarness();
+		const snoozedUntil = h.now() + 60 * MINUTE;
+		await h.snooze();
+		const off = await h.idleService.setSettings({
+			enabled: false,
+			timeoutMinutes: 30,
+		});
+		expect(off.byDevice[UDID_A]?.snoozedUntil).toBe(snoozedUntil);
+		const listener = vi.fn();
+		h.idleService.subscribe(listener);
+		h.advance(60 * MINUTE + 1_050);
+		await vi.advanceTimersByTimeAsync(60 * MINUTE + 1_050);
+		expect(listener).toHaveBeenCalledWith(
+			expect.objectContaining({
+				byDevice: { [UDID_A]: expect.objectContaining({ status: 'idle' }) },
+			})
+		);
+		expect(
+			h.idleService.getState().byDevice[UDID_A]?.snoozedUntil
+		).toBeUndefined();
+		expect(h.host.shutdownCalls).toEqual([]);
+	});
+
+	it('does not carry an hour across a Simulator reboot or service stop', async () => {
+		const h = await createHarness();
+		await h.snooze();
+		h.host.setDevices([makeDevice(UDID_A, 'Phone', 'shutdown')]);
+		await h.simulator.refresh();
+		await h.snooze();
+		h.host.setDevices([makeDevice(UDID_A, 'Phone')]);
+		await h.simulator.refresh();
+		expect(
+			h.idleService.getState().byDevice[UDID_A]?.snoozedUntil
+		).toBeUndefined();
+		await h.snooze();
+		await h.idleService.stop();
+		expect(
+			h.idleService.getState().byDevice[UDID_A]?.snoozedUntil
+		).toBeUndefined();
+		expect(h.saveKeepAwake).not.toHaveBeenCalled();
+	});
+
+	it('only replaces an hour with permanent Keep awake after saving, and never downgrades a permanent exception', async () => {
+		const h = await createHarness();
+		await h.snooze();
+		h.saveKeepAwake.mockRejectedValueOnce(new Error('Disk full'));
+		const keep = () =>
+			h.idleService.setKeepAwake({ udid: UDID_A, keepAwake: true });
+		await expect(keep()).rejects.toThrow('Disk full');
+		expect(h.idleService.getState().byDevice[UDID_A]?.snoozedUntil).toBe(
+			h.now() + 60 * MINUTE
+		);
+		expect((await keep()).byDevice[UDID_A]?.snoozedUntil).toBeUndefined();
+		expect((await h.snooze()).byDevice[UDID_A]?.snoozedUntil).toBeUndefined();
+		expect(h.idleService.getState().keepAwake).toEqual([UDID_A]);
+		expect(h.saveKeepAwake).toHaveBeenCalledTimes(2);
 	});
 
 	it('never shuts down a Simulator that is kept awake, and starts a whole idle window once it no longer is', async () => {

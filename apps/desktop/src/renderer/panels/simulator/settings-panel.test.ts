@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { formatClock } from '@/lib/format';
 import { createSupabaseDemoState } from '../../../shared/supabase-demo-data';
 import {
 	capabilityGuidance,
@@ -188,12 +189,17 @@ describe('Idle simulator shutdown Settings surface', () => {
 				isDisabled: false,
 				simulators: [
 					{ udid: 'udid-1', name: 'Test Phone' },
-					{ udid: 'udid-2', name: 'Test Pad' },
+					{ udid: 'udid-2', name: 'Test Pad', snoozedUntil: 3_600_000 },
 				],
 				onStop: () => undefined,
 			})
 		);
 		expect(html).toContain('Kept awake');
+		expect(html).toContain('Test Phone · Always');
+		expect(html).toContain(`Test Pad · Until ${formatClock(3_600_000)}`);
+		expect(html).toContain(
+			'when the Simulator shuts down or RN Devtools quits'
+		);
 		expect(html).toContain('aria-label="Stop keeping Test Phone awake"');
 		expect(html).toContain('aria-label="Stop keeping Test Pad awake"');
 	});

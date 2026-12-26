@@ -82,9 +82,11 @@ import {
 import {
 	type SimulatorCleanupBridge,
 	type SimulatorCleanupInventory,
+	type SimulatorDeletionProtectionRequest,
 	type SimulatorDeletionRequest,
 	type SimulatorDeletionResult,
 	simulatorCleanupInventorySchema,
+	simulatorDeletionProtectionRequestSchema,
 	simulatorDeletionRequestSchema,
 	simulatorDeletionResultSchema,
 } from '../shared/simulator-cleanup-protocol';
@@ -414,6 +416,17 @@ const bridge: DesktopBridge &
 		simulatorCleanupInventorySchema.parse(
 			await ipcRenderer.invoke(IPC_CHANNELS.getSimulatorCleanup)
 		) as SimulatorCleanupInventory,
+	setSimulatorDeletionProtection: async (
+		request: SimulatorDeletionProtectionRequest
+	) => {
+		const validated = simulatorDeletionProtectionRequestSchema.parse(request);
+		return simulatorCleanupInventorySchema.parse(
+			await ipcRenderer.invoke(
+				IPC_CHANNELS.setSimulatorDeletionProtection,
+				validated
+			)
+		) as SimulatorCleanupInventory;
+	},
 	deleteSimulators: async (request: SimulatorDeletionRequest) => {
 		const validated = simulatorDeletionRequestSchema.parse(request);
 		return simulatorDeletionResultSchema.parse(

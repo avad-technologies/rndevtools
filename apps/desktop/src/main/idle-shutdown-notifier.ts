@@ -17,7 +17,7 @@ type IdleShutdownNotifierDependencies = {
 	deviceName: (udid: string) => string | undefined;
 	/** Takes the warning back: the idle timeout starts over. */
 	recordActivity: (udid: string) => void;
-	keepAwake: (udid: string) => Promise<unknown>;
+	keepAwake: (udid: string, durationMinutes?: 60) => Promise<unknown>;
 	showWindow: () => void;
 	onLog: (level: 'info' | 'warn', message: string) => void;
 	formatTime?: (at: number) => string;
@@ -40,7 +40,11 @@ export class IdleShutdownNotifier {
 	/** Also keeps each notification alive: macOS drops a collected one. */
 	readonly #shown = new Map<
 		string,
-		{ shutdownAt: number; notification: NativeNotification }
+		{
+			shutdownAt: number;
+			notification: NativeNotification;
+			withdrawn?: boolean;
+		}
 	>();
 	#failureLogged = false;
 
@@ -49,13 +53,28 @@ export class IdleShutdownNotifier {
 	}
 
 	observe({ settings, byDevice }: IdleSimulatorShutdownState): void {
-		for (const [udid, { shutdownAt, notification }] of this.#shown) {
+		for (const [udid, warning] of this.#shown) {
 			const device = byDevice[udid];
-			if (device?.status === 'warning' && device.shutdownAt === shutdownAt) {
+			if (
+				!warning.withdrawn &&
+				device?.status === 'warning' &&
+				device.shutdownAt === warning.shutdownAt
+			) {
 				continue;
 			}
-			this.#shown.delete(udid);
-			notification.close();
+			if (!warning.withdrawn) {
+				warning.withdrawn = true;
+				warning.notification.close();
+			}
+			// SimulatorService publishes the queued job before the idle service
+			// marks it as shutting down. Honor a click in flight through both
+			// states while the job may still be waiting for the device lock.
+			if (
+				device?.status !== 'shutting-down' &&
+				device?.protectionReason !== 'active-job'
+			) {
+				this.#shown.delete(udid);
+			}
 		}
 		for (const device of Object.values(byDevice)) {
 			if (device.status !== 'warning' || device.shutdownAt === undefined) {
@@ -69,7 +88,9 @@ export class IdleShutdownNotifier {
 
 	/** Takes back what is still announced: nothing shuts down after a quit. */
 	stop(): void {
-		for (const { notification } of this.#shown.values()) notification.close();
+		for (const { notification, withdrawn } of this.#shown.values()) {
+			if (!withdrawn) notification.close();
+		}
 		this.#shown.clear();
 	}
 
@@ -90,14 +111,17 @@ export class IdleShutdownNotifier {
 		} = this.#dependencies;
 		if (!isSupported()) return;
 		const name = deviceName(udid) ?? 'A Simulator';
+		const failed = () =>
+			onLog('warn', `Could not keep ${name} (${udid}) awake.`);
 		const actions = [
 			{ text: 'Still using it', run: () => recordActivity(udid) },
 			{
-				text: 'Keep awake',
-				run: () =>
-					void keepAwake(udid).catch(() =>
-						onLog('warn', `Could not keep ${name} (${udid}) awake.`)
-					),
+				text: 'Keep awake for 1 hour',
+				run: () => void keepAwake(udid, 60).catch(failed),
+			},
+			{
+				text: 'Always keep awake',
+				run: () => void keepAwake(udid).catch(failed),
 			},
 		];
 		const notification = createNotification({
@@ -107,7 +131,11 @@ export class IdleShutdownNotifier {
 			silent: true,
 			actions: actions.map(({ text }) => ({ type: 'button', text })),
 		});
-		notification.on('action', ({ actionIndex }) => actions[actionIndex]?.run());
+		notification.on('action', ({ actionIndex }) => {
+			if (this.#shown.get(udid)?.notification === notification) {
+				actions[actionIndex]?.run();
+			}
+		});
 		notification.on('click', showWindow);
 		notification.on('failed', (_event, error) => {
 			if (this.#failureLogged) return;

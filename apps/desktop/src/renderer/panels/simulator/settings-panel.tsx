@@ -453,14 +453,18 @@ const APPEARANCE_OPTIONS: readonly {
 	{ value: 'dark', label: 'Dark', icon: Moon },
 ];
 
-/** Names what never shuts down, so a Simulator kept awake is not forgotten. */
+type KeptAwakeSimulator = Pick<SimulatorDevice, 'udid' | 'name'> & {
+	snoozedUntil?: number;
+};
+
+/** Lists both permanent and temporary exceptions, each with its own Stop action. */
 export function KeptAwakeRow({
 	isDisabled,
 	simulators,
 	onStop,
 }: {
 	isDisabled: boolean;
-	simulators: readonly Pick<SimulatorDevice, 'udid' | 'name'>[];
+	simulators: readonly KeptAwakeSimulator[];
 	onStop: (udid: string) => void;
 }) {
 	if (simulators.length === 0) return null;
@@ -473,12 +477,21 @@ export function KeptAwakeRow({
 				<div>
 					<strong>Kept awake</strong>
 				</div>
-				<p>These Simulators never shut down on their own.</p>
+				<p>
+					{simulators.some(({ snoozedUntil }) => snoozedUntil !== undefined)
+						? 'Temporary holds also end when the Simulator shuts down or RN Devtools quits.'
+						: 'These Simulators never shut down on their own.'}
+				</p>
 			</div>
 			<ul className="sim-kept-awake-list">
-				{simulators.map(({ udid, name }) => (
+				{simulators.map(({ udid, name, snoozedUntil }) => (
 					<li key={udid}>
-						<span>{name}</span>
+						<span>
+							{name} ·{' '}
+							{snoozedUntil === undefined
+								? 'Always'
+								: `Until ${formatClock(snoozedUntil)}`}
+						</span>
 						<Button
 							aria-label={`Stop keeping ${name} awake`}
 							isDisabled={isDisabled}
@@ -503,6 +516,16 @@ export function IdleSimulatorShutdownSurface({
 	const { state, available, saving, error } = useIdleSimulatorShutdown();
 	const { settings, recentEvents } = state;
 	const names = simulatorDisplayNames(devices);
+	const nameOf = (udid: string) => names.get(udid.toUpperCase()) ?? udid;
+	const keptAwake: KeptAwakeSimulator[] = [];
+	for (const { udid, snoozedUntil } of Object.values(state.byDevice)) {
+		if (snoozedUntil !== undefined) {
+			keptAwake.push({ udid, name: nameOf(udid), snoozedUntil });
+		}
+	}
+	for (const udid of state.keepAwake) {
+		keptAwake.push({ udid, name: nameOf(udid) });
+	}
 	const [minutesInput, setMinutesInput] = useState(
 		String(settings.timeoutMinutes)
 	);
@@ -629,10 +652,7 @@ export function IdleSimulatorShutdownSurface({
 				</div>
 				<KeptAwakeRow
 					isDisabled={!available}
-					simulators={state.keepAwake.map((udid) => ({
-						udid,
-						name: names.get(udid.toUpperCase()) ?? udid,
-					}))}
+					simulators={keptAwake}
 					onStop={(udid) => void setSimulatorKeepAwake(udid, false)}
 				/>
 			</div>

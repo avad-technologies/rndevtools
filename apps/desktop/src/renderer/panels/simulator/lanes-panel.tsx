@@ -91,6 +91,7 @@ import {
 	inPickOrder,
 	laneDevClientLaunchUrl,
 } from '../../../shared/lane-protocol';
+import { idleStatusForDevice } from '../../../shared/simulator-idle-shutdown-protocol';
 import type { SimulatorDevice } from '../../../shared/simulator-protocol';
 import type { SlimmingProfile } from '../../../shared/slimming-protocol';
 import {
@@ -1415,7 +1416,9 @@ function LaneDetail({
 						lane,
 						device,
 						idleShutdown.settings.enabled &&
-							!isSimulatorKeptAwake(idleShutdown, lane.simulatorUdid)
+							!isSimulatorKeptAwake(idleShutdown, lane.simulatorUdid) &&
+							idleStatusForDevice(idleShutdown, lane.simulatorUdid)
+								?.snoozedUntil === undefined
 					)}
 					isDisabled={isBusy}
 					title={`Stop lane ${lane.branch}?`}

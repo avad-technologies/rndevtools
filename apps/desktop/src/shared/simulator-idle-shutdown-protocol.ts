@@ -78,10 +78,20 @@ export const keepAwakeSimulatorsSchema = z
 	.array(udidSchema)
 	.max(MAX_KEEP_AWAKE_SIMULATORS);
 
-export const simulatorKeepAwakeRequestSchema = z.strictObject({
-	udid: udidSchema,
-	keepAwake: z.boolean(),
-});
+export const simulatorKeepAwakeRequestSchema = z
+	.strictObject({
+		udid: udidSchema,
+		keepAwake: z.boolean(),
+		/** Omit for permanent Keep awake. */
+		durationMinutes: z.literal(60).optional(),
+	})
+	.refine(
+		({ keepAwake, durationMinutes }) =>
+			keepAwake || durationMinutes === undefined,
+		{
+			message: 'A duration requires Keep awake.',
+		}
+	);
 export type SimulatorKeepAwakeRequest = z.infer<
 	typeof simulatorKeepAwakeRequestSchema
 >;
@@ -102,6 +112,8 @@ const idleSimulatorDeviceStatusSchema = z.strictObject({
 	lastActivityAt: timestampSchema,
 	status: z.enum(['protected', 'idle', 'warning', 'shutting-down']),
 	protectionReason: idleSimulatorProtectionReasonSchema.optional(),
+	/** Kept awake for this boot until this time, even during other work. */
+	snoozedUntil: timestampSchema.optional(),
 	/** When the idle timeout ends and the shutdown is announced. */
 	idleUntilAt: timestampSchema.optional(),
 	/** When an announced or released Simulator shuts down unless it is used. */
@@ -141,7 +153,7 @@ export const idleSimulatorShutdownStateSchema = z.strictObject({
 	revision: z.number().int().nonnegative(),
 	updatedAt: timestampSchema,
 	settings: idleSimulatorShutdownSettingsSchema,
-	/** Simulators the operator keeps awake, booted or not. */
+	/** Simulators the operator keeps awake permanently, booted or not. */
 	keepAwake: keepAwakeSimulatorsSchema,
 	byDevice: z.record(udidSchema, idleSimulatorDeviceStatusSchema),
 	recentEvents: z
@@ -151,6 +163,19 @@ export const idleSimulatorShutdownStateSchema = z.strictObject({
 export type IdleSimulatorShutdownState = z.infer<
 	typeof idleSimulatorShutdownStateSchema
 >;
+
+/** Inventory preserves the spelling returned by CoreSimulator. Lanes may normalize it. */
+export function idleStatusForDevice(
+	{ byDevice }: Pick<IdleSimulatorShutdownState, 'byDevice'>,
+	udid: string
+): IdleSimulatorDeviceStatus | undefined {
+	const key = udid.toUpperCase();
+	return (
+		byDevice[udid] ??
+		byDevice[key] ??
+		Object.values(byDevice).find((device) => device.udid.toUpperCase() === key)
+	);
+}
 
 export type SimulatorIdleShutdownBridge = {
 	getIdleSimulatorShutdownState: () => Promise<IdleSimulatorShutdownState>;

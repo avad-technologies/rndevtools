@@ -30,11 +30,15 @@ import { ControllableScreen } from '@/components/controllable-screen';
 import { DeviceScreen } from '@/components/device-screen';
 import { GetStartedChecklist, useGetStarted } from '@/components/get-started';
 import { AgentBadge, AgentGlyph } from '@/components/lane-ui';
-import { SimulatorSwitch } from '@/components/simulator-switch';
+import {
+	SimulatorFieldSwitch,
+	SimulatorSwitch,
+} from '@/components/simulator-switch';
 import {
 	BridgeUnavailableNotice,
 	DenseVirtualList,
 	formatBytes,
+	limitSelection,
 	NoSimulatorTarget,
 	RefreshSimulatorsButton,
 	SimulatorDiscoveryPending,
@@ -60,10 +64,13 @@ import {
 	useIdleSimulatorShutdown,
 } from '@/lib/idle-simulator-shutdown';
 import { useOnboarding } from '@/lib/onboarding';
-import { useSimulatorCleanup } from '@/lib/simulator-cleanup';
+import {
+	type SimulatorCleanup,
+	useSimulatorCleanup,
+} from '@/lib/simulator-cleanup';
 import {
 	cleanupWatchKey,
-	suggestedCleanupUdids,
+	isCleanupSuggestion,
 } from '@/simulator/cleanup-model';
 import {
 	defaultDiskCleanupCategoryIds,
@@ -104,7 +111,9 @@ import {
 	laneHealth,
 } from '../../../shared/lane-protocol';
 import type { DeviceSession } from '../../../shared/protocol';
+import { batchShutdownBlockers } from '../../../shared/simulator-batch';
 import { simulatorInUseText } from '../../../shared/simulator-cleanup-protocol';
+import { idleStatusForDevice } from '../../../shared/simulator-idle-shutdown-protocol';
 import type {
 	SimulatorApp,
 	SimulatorDevice,
@@ -124,6 +133,35 @@ export function parseSimulatorCreateCount(value: string): number | null {
 
 /** Whoever holds a Simulator, booted or not, keeps its data: a lane or a claim. */
 type HeldVia = 'lane' | 'claim' | undefined;
+
+type FleetBatchAction =
+	| { kind: 'device.boot'; udid: string }
+	| { kind: 'device.shutdown'; udid: string; batch: true };
+
+/** Bind a selection to the visible device and its intended action. A start
+ * selection must never turn into a shutdown when someone else boots it. */
+export function fleetBatchOptions(
+	visible: readonly Pick<SimulatorDevice, 'udid' | 'state' | 'isAvailable'>[],
+	shutdownBlockers: ReadonlyMap<string, string>,
+	picked: readonly FleetBatchAction[]
+) {
+	const choices = new Map<string, FleetBatchAction>();
+	const disabled = new Map<string, string>();
+	for (const { udid, state, isAvailable } of visible) {
+		if (!isAvailable) disabled.set(udid, 'Unavailable');
+		else if (state === 'shutdown')
+			choices.set(udid, { kind: 'device.boot', udid });
+		else if (state === 'booted') {
+			const reason = shutdownBlockers.get(udid.toUpperCase());
+			if (reason) disabled.set(udid, reason);
+			else choices.set(udid, { kind: 'device.shutdown', udid, batch: true });
+		} else disabled.set(udid, 'Waiting for a stable state');
+	}
+	const retained = picked.filter(
+		({ udid, kind }) => choices.get(udid)?.kind === kind
+	);
+	return { choices, disabled, retained };
+}
 
 export function simulatorDestructiveActionBlocker(
 	target: Pick<SimulatorDevice, 'isAvailable' | 'state'>,
@@ -219,7 +257,7 @@ export function FleetPanel() {
 	const [filter, setFilter] = useState<FleetStateFilter>('all');
 	const [layout, setLayout] = useState<FleetLayout>(readStoredLayout);
 	const [tile, setTile] = useState<number>(readStoredTile);
-	const [batchUdids, setBatchUdids] = useState<string[]>([]);
+	const [picked, setPicked] = useState<FleetBatchAction[]>([]);
 	const [showCreate, setShowCreate] = useState(false);
 	const [batchMode, setBatchMode] = useState(false);
 	const [showCleanup, setShowCleanup] = useState(false);
@@ -232,9 +270,8 @@ export function FleetPanel() {
 			recipes: recipes.state,
 		})
 	);
-	const cleanupSuggestions = suggestedCleanupUdids(
-		cleanup.inventory?.simulators ?? []
-	).length;
+	const cleanupSuggestions =
+		cleanup.inventory?.simulators.filter(isCleanupSuggestion).length ?? 0;
 	const recentJobs = state.jobs
 		.filter((job) => job.kind.startsWith('device.'))
 		.toReversed();
@@ -328,41 +365,56 @@ export function FleetPanel() {
 			// Preferences are best-effort.
 		}
 	}, [layout, tile]);
-	useEffect(() => {
-		const known = new Set(state.devices.map((device) => device.udid));
-		setBatchUdids((current) => {
-			const retained = current.filter((udid) => known.has(udid));
-			return retained.length === current.length ? current : retained;
-		});
-	}, [state.devices]);
-
-	const bootableUdids = batchUdids.filter((udid) =>
-		state.devices.some(
-			(device) =>
-				device.udid === udid &&
-				device.isAvailable &&
-				device.state === 'shutdown'
-		)
+	const { choices, disabled, retained } = useMemo(
+		() =>
+			fleetBatchOptions(
+				batchMode ? targets : [],
+				batchMode
+					? batchShutdownBlockers({
+							simulator: state,
+							holds: Object.values(agents.state.holds),
+							lanes: lanes.state.lanes,
+							slimming: slimming.state,
+							recipes: recipes.state,
+							idleShutdown: idleShutdown.state,
+						})
+					: new Map(),
+				picked
+			),
+		[
+			batchMode,
+			targets,
+			state,
+			agents.state.holds,
+			lanes.state.lanes,
+			slimming.state,
+			recipes.state,
+			idleShutdown.state,
+			picked,
+		]
 	);
-	const stoppableUdids = batchUdids.filter((udid) =>
-		state.devices.some(
-			(device) => device.udid === udid && device.state === 'booted'
-		)
-	);
-	const runBatchLifecycle = (kind: 'device.boot' | 'device.shutdown') => {
-		for (const udid of kind === 'device.boot'
-			? bootableUdids
-			: stoppableUdids) {
-			void runAction(
-				{ kind, udid },
-				{
-					successMessage:
-						kind === 'device.boot'
-							? 'Simulator boot queued.'
-							: 'Simulator shutdown queued.',
-				}
-			);
+	if (retained.length !== picked.length) setPicked(retained);
+	const batchUdids = retained.map(({ udid }) => udid);
+	const bootable = retained.filter(({ kind }) => kind === 'device.boot');
+	const stoppable = retained.filter(({ kind }) => kind === 'device.shutdown');
+	const selectBatch = (ids: string[]) => {
+		const selectable = ids.filter((id) => choices.has(id));
+		setPicked(
+			limitSelection(batchUdids, selectable, 20).flatMap(
+				(id) => choices.get(id) ?? []
+			)
+		);
+	};
+	const runBatchLifecycle = (actions: FleetBatchAction[]) => {
+		for (const action of actions) {
+			void runAction(action, {
+				successMessage:
+					action.kind === 'device.boot'
+						? 'Simulator boot queued.'
+						: 'Simulator shutdown queued.',
+			});
 		}
+		setPicked(retained.filter((action) => !actions.includes(action)));
 	};
 
 	if (showCleanup) {
@@ -380,7 +432,11 @@ export function FleetPanel() {
 							<Button
 								size="sm"
 								variant="secondary"
-								onPress={() => setShowCleanup(true)}
+								onPress={() => {
+									setShowCleanup(true);
+									// Dates and missing runtimes can change without a fleet event.
+									if (!cleanup.isLoading) void cleanup.reload();
+								}}
 							>
 								<Trash2 className="h-3.5 w-3.5" /> Clean up
 								{cleanupSuggestions > 0 ? ` (${cleanupSuggestions})` : ''}
@@ -552,22 +608,21 @@ export function FleetPanel() {
 					<>
 						<span className="sim-toolbar-separator" />
 						<Button
-							isDisabled={!isBridgeAvailable || bootableUdids.length === 0}
+							isDisabled={!isBridgeAvailable || bootable.length === 0}
 							size="sm"
 							variant="secondary"
-							onPress={() => runBatchLifecycle('device.boot')}
+							onPress={() => runBatchLifecycle(bootable)}
 						>
-							<Play className="h-3.5 w-3.5" /> Start{' '}
-							{bootableUdids.length || ''}
+							<Play className="h-3.5 w-3.5" /> Start {bootable.length || ''}
 						</Button>
 						<Button
-							isDisabled={!isBridgeAvailable || stoppableUdids.length === 0}
+							isDisabled={!isBridgeAvailable || stoppable.length === 0}
 							size="sm"
 							variant="ghost"
-							onPress={() => runBatchLifecycle('device.shutdown')}
+							onPress={() => runBatchLifecycle(stoppable)}
 						>
 							<Power className="h-3.5 w-3.5" /> Shut down{' '}
-							{stoppableUdids.length || ''}
+							{stoppable.length || ''}
 						</Button>
 					</>
 				) : null}
@@ -577,7 +632,7 @@ export function FleetPanel() {
 					aria-pressed={batchMode}
 					onPress={() => {
 						setBatchMode(!batchMode);
-						setBatchUdids([]);
+						setPicked([]);
 					}}
 				>
 					{batchMode ? 'Done selecting' : 'Select multiple'}
@@ -637,15 +692,12 @@ export function FleetPanel() {
 								emptyTitle="No targets match these filters"
 								items={targets}
 								getId={(target) => target.udid}
-								dependencies={[rowByUdid, runtimeById]}
+								dependencies={[rowByUdid, runtimeById, disabled]}
+								disabledIds={[...disabled.keys()]}
 								rowHeight={64}
 								selectedId={selectedDevice?.udid}
 								selectedIds={batchMode ? batchUdids : undefined}
-								onSelectedIdsChange={
-									batchMode
-										? (ids) => setBatchUdids(ids.slice(0, 20))
-										: undefined
-								}
+								onSelectedIdsChange={batchMode ? selectBatch : undefined}
 								textValue={(target) =>
 									`${target.name} ${runtimeById.get(target.runtimeIdentifier)?.name ?? ''}`
 								}
@@ -667,7 +719,11 @@ export function FleetPanel() {
 													)}
 												</div>
 											) : null}
-											<FleetRowText row={row} target={target} />
+											<FleetRowText
+												row={row}
+												target={target}
+												blocked={disabled.get(target.udid)}
+											/>
 											<TargetStatePill state={target.state} />
 										</>
 									);
@@ -729,6 +785,7 @@ export function FleetPanel() {
 								}
 								apps={state.appsByDevice[selectedDevice.udid] ?? []}
 								disk={state.diskByDevice[selectedDevice.udid]}
+								cleanup={cleanup}
 								heldVia={
 									agents.state.holds[selectedDevice.udid.toUpperCase()]?.via
 								}
@@ -744,6 +801,11 @@ export function FleetPanel() {
 													idleShutdown.state,
 													selectedDevice.udid
 												),
+												snoozed:
+													idleStatusForDevice(
+														idleShutdown.state,
+														selectedDevice.udid
+													)?.snoozedUntil !== undefined,
 												error: idleShutdown.error,
 											}
 										: undefined
@@ -930,9 +992,11 @@ function DeviceWall({
 function FleetRowText({
 	row,
 	target,
+	blocked,
 }: {
 	row: FleetRow | undefined;
 	target: SimulatorDevice;
+	blocked?: string | undefined;
 }) {
 	return (
 		<div className="sim-list-copy">
@@ -955,7 +1019,11 @@ function FleetRowText({
 						: ` · ${formatBytes(row.memoryBytes)}`}
 				</span>
 			</span>
-			{row ? <FleetRowFacts row={row} /> : null}
+			{blocked ? (
+				<span className="fleet-row-facts">{blocked}</span>
+			) : row ? (
+				<FleetRowFacts row={row} />
+			) : null}
 		</div>
 	);
 }
@@ -1175,6 +1243,7 @@ function TargetDetail({
 	deviceTypeName,
 	apps,
 	disk,
+	cleanup,
 	heldVia,
 	idleShutdownSummary,
 	keepAwake,
@@ -1198,10 +1267,13 @@ function TargetDetail({
 	deviceTypeName: string | undefined;
 	apps: SimulatorApp[];
 	disk: SimulatorDiskInventory | undefined;
+	cleanup: SimulatorCleanup;
 	heldVia: HeldVia;
 	idleShutdownSummary: string;
 	/** Absent while nothing shuts idle Simulators down. */
-	keepAwake: { isOn: boolean; error: string | null } | undefined;
+	keepAwake:
+		| { isOn: boolean; snoozed: boolean; error: string | null }
+		| undefined;
 	metrics: SimulatorDeviceMetrics | undefined;
 	connectedSessions: DeviceSession[];
 	isBridgeAvailable: boolean;
@@ -1222,11 +1294,26 @@ function TargetDetail({
 	const [cloneName, setCloneName] = useState(`${target.name} Copy`);
 	const openPresentation = simulatorOpenPresentation(target, isBridgeAvailable);
 	const canStop = isBridgeAvailable && target.state === 'booted';
-	const destructiveBlocker = simulatorDestructiveActionBlocker(
-		target,
-		isBridgeAvailable,
-		heldVia
+	const cleanupDevice = cleanup.inventory?.simulators.find(
+		(row) => row.udid.toUpperCase() === target.udid.toUpperCase()
 	);
+	const protectionPending =
+		cleanup.isAvailable &&
+		(!cleanupDevice ||
+			cleanup.isSaving ||
+			cleanup.isDeleting ||
+			cleanup.isLoading ||
+			!!cleanup.error);
+	const destructiveBlocker = cleanupDevice?.protectedFromDeletion
+		? simulatorInUseText('protected')
+		: protectionPending
+			? 'Check deletion protection in Clean up first.'
+			: simulatorDestructiveActionBlocker(target, isBridgeAvailable, heldVia);
+	const deleteBlocker =
+		destructiveBlocker ??
+		(cleanupDevice?.inUse
+			? simulatorInUseText(cleanupDevice.inUse)
+			: undefined);
 	const activeApp = metrics?.activeApp;
 	const activeAppName = activeApp
 		? apps.find((app) => app.bundleIdentifier === activeApp.bundleIdentifier)
@@ -1324,8 +1411,26 @@ function TargetDetail({
 						isSelected={keepAwake.isOn}
 						onChange={(isOn) => void setSimulatorKeepAwake(target.udid, isOn)}
 					>
-						Keep awake
+						{keepAwake.snoozed ? 'Always keep awake' : 'Keep awake'}
 					</SimulatorSwitch>
+				) : null}
+				{keepAwake && !keepAwake.isOn && target.state === 'booted' ? (
+					<Button
+						size="sm"
+						variant="ghost"
+						aria-label={
+							keepAwake.snoozed
+								? 'End temporary Keep awake'
+								: 'Keep awake for 1 hour'
+						}
+						onPress={() =>
+							void (keepAwake.snoozed
+								? setSimulatorKeepAwake(target.udid, false)
+								: setSimulatorKeepAwake(target.udid, true, 60))
+						}
+					>
+						{keepAwake.snoozed ? 'End 1-hour hold' : 'Keep awake for 1 hour'}
+					</Button>
 				) : null}
 				{keepAwake?.error ? (
 					<p className="sim-field-error" role="alert">
@@ -1433,7 +1538,9 @@ function TargetDetail({
 								description={stopLaneDescription(
 									lane,
 									target,
-									keepAwake !== undefined && !keepAwake.isOn
+									keepAwake !== undefined &&
+										!keepAwake.isOn &&
+										!keepAwake.snoozed
 								)}
 								isDisabled={laneBusy}
 								title={`Stop lane ${lane.branch}?`}
@@ -1761,6 +1868,24 @@ function TargetDetail({
 					</p>
 				</Disclosure>
 			</div>
+			{cleanup.isAvailable ? (
+				<section className="sim-detail-section">
+					<SimulatorFieldSwitch
+						label="Protect from deletion"
+						description="Block erase and delete in RN Devtools. Idle shutdown still applies."
+						isDisabled={protectionPending}
+						isSelected={Boolean(cleanupDevice?.protectedFromDeletion)}
+						onChange={(enabled) =>
+							void cleanup.setProtection([target.udid], enabled)
+						}
+					/>
+					{cleanup.error ? (
+						<p className="sim-field-error" role="alert">
+							{cleanup.error} Refresh in Clean up.
+						</p>
+					) : null}
+				</section>
+			) : null}
 			<section className="sim-danger-zone">
 				<div>
 					<strong>Erase content and settings</strong>
@@ -1788,14 +1913,14 @@ function TargetDetail({
 				<div>
 					<strong>Delete Simulator</strong>
 					<span>
-						{destructiveBlocker ??
+						{deleteBlocker ??
 							'Permanently removes this target and its local data.'}
 					</span>
 				</div>
 				<ConfirmAction
 					confirmLabel="Delete Simulator"
 					description={`This permanently deletes ${target.name}, its apps and its data. Any watch pairing will also be removed.`}
-					isDisabled={destructiveBlocker !== undefined}
+					isDisabled={deleteBlocker !== undefined}
 					title={`Delete ${target.name}?`}
 					triggerIcon={<Trash2 className="h-3.5 w-3.5" />}
 					triggerLabel="Delete"

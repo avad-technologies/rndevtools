@@ -723,6 +723,36 @@ describe('simulator service', () => {
 		}
 	);
 
+	it('rechecks a late deletion lock after the pairing lookup', async () => {
+		const provider = new FakeProvider();
+		provider.deviceState = 'shutdown';
+		const { service } = await createService(provider);
+		let protectedNow = false;
+		try {
+			const receipt = service.runAction(
+				parsedAction({
+					actionId: 'protect-at-last-moment',
+					kind: 'device.delete',
+					udid: UDID,
+				}),
+				{
+					assertDeletable: async () => {
+						await Promise.resolve();
+						protectedNow = true;
+					},
+					assertLifecycleOwnership: () => {
+						if (protectedNow) throw new Error('This Simulator is protected.');
+					},
+				}
+			);
+			const failed = await waitForJob(service, receipt.jobId ?? '', 'failed');
+			expect(failed.message).toBe('This Simulator is protected.');
+			expect(provider.commands).toEqual([]);
+		} finally {
+			await service.stop();
+		}
+	});
+
 	it('inspects and cleans only fresh helper-planned disk categories', async () => {
 		const provider = new FakeProvider();
 		let planCall = 0;

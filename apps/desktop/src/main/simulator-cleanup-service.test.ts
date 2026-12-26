@@ -51,9 +51,11 @@ function hold(simulatorUdid: string, via: DeviceHold['via']): DeviceHold {
 function setup({
 	records = [record()],
 	createdAt,
+	readProtected = () => [],
 }: {
 	records?: SimctlDeviceRecord[];
 	createdAt?: (record: SimctlDeviceRecord) => Promise<number | undefined>;
+	readProtected?: () => readonly string[];
 } = {}) {
 	const world = {
 		records,
@@ -76,6 +78,9 @@ function setup({
 		return { stdout: '', stderr: '', exitCode: 0 };
 	});
 	const onLog = vi.fn();
+	const saveProtected = vi.fn(
+		async (_udids: readonly string[]): Promise<void> => {}
+	);
 	const service = new SimulatorCleanupService({
 		simctl: { deviceRecords, runSimctl },
 		simulator: {
@@ -86,6 +91,8 @@ function setup({
 		},
 		mutationCoordinator: coordinator,
 		holds: () => world.holds,
+		readProtected,
+		saveProtected,
 		slimming: {
 			getState: () =>
 				({ jobs: world.slimmingJobs }) as unknown as SlimmingState,
@@ -106,6 +113,7 @@ function setup({
 		coordinator,
 		runSimctl,
 		deviceRecords,
+		saveProtected,
 		onLog,
 		service,
 		confirm,
@@ -116,7 +124,7 @@ describe('SimulatorCleanupService inventory', () => {
 	it('describes each Simulator and suggests those nobody uses', async () => {
 		const { service } = setup({
 			records: [
-				record({ dataBytes: 5_000, pairedWith: 'Example Watch' }),
+				record({ dataBytes: 5_000 }),
 				record({
 					udid: OTHER,
 					name: 'Example Tablet',
@@ -140,16 +148,17 @@ describe('SimulatorCleanupService inventory', () => {
 				udid: OLD,
 				name: 'Example Phone',
 				family: 'phone',
+				isAvailable: true,
 				runtimeName: 'iOS 26.0',
 				lastUsedAt: NOW - 40 * DAY,
 				sizeBytes: 5_000,
-				pairedWith: 'Example Watch',
 				suggestion: 'unused',
 			},
 			{
 				udid: OTHER,
 				name: 'Example Tablet',
 				family: 'tablet',
+				isAvailable: true,
 				runtimeName: 'iOS 26.0',
 				lastUsedAt: NOW - DAY,
 			},
@@ -157,6 +166,7 @@ describe('SimulatorCleanupService inventory', () => {
 				udid: THIRD,
 				name: 'Example Watch',
 				family: 'watch',
+				isAvailable: false,
 				runtimeName: 'watchOS 11.0',
 				lastUsedAt: NOW - 40 * DAY,
 				suggestion: 'unavailable',
@@ -398,6 +408,7 @@ describe('SimulatorCleanupService deletion', () => {
 		['was renamed', { name: 'New phone' }],
 		['was paired', { pairedWith: 'Example Watch' }],
 		['changed runtime', { runtimeName: 'iOS 26.1' }],
+		['changed availability', { isAvailable: false }],
 	])(
 		'spares a Simulator that %s after confirmation opened',
 		async (_case, change) => {
@@ -429,10 +440,16 @@ describe('SimulatorCleanupService deletion', () => {
 
 	it('rejects a new pairing even if both phones share a name', async () => {
 		const { service, world } = setup({
-			records: [record({ pairedWith: 'Phone', pairedWithUdid: OTHER })],
+			records: [
+				record({ pairedWith: 'Phone', pairedWithUdid: OTHER }),
+				record({ udid: OTHER }),
+			],
 		});
 		const result = await service.delete({ udids: [OLD] }, async () => {
-			world.records = [record({ pairedWith: 'Phone', pairedWithUdid: THIRD })];
+			world.records = [
+				record({ pairedWith: 'Phone', pairedWithUdid: THIRD }),
+				record({ udid: THIRD }),
+			];
 			return true;
 		});
 		expect(result.failed[0]?.error).toContain('changed');
@@ -532,5 +549,278 @@ describe('SimulatorCleanupService deletion', () => {
 			})
 			.catch(() => undefined);
 		expect(runSimctl).not.toHaveBeenCalled();
+	});
+});
+
+describe('Simulator deletion protection', () => {
+	const lock = { udids: [OLD.toLowerCase()], protectedFromDeletion: true };
+	const unlock = { udids: [OLD], protectedFromDeletion: false };
+	const pair = [
+		record({
+			pairedWith: 'Example Watch',
+			pairedWithUdid: OTHER.toLowerCase(),
+		}),
+		record({
+			udid: OTHER,
+			name: 'Example Watch',
+			pairedWith: 'Example Phone',
+			pairedWithUdid: OLD,
+		}),
+	];
+
+	it('applies saved locks by exact UDID ahead of all other reasons, including while a device runs', async () => {
+		const { service, confirm, runSimctl, saveProtected } = setup({
+			records: [
+				record({ state: 'booted' }),
+				record({ udid: OTHER, isAvailable: false }),
+			],
+			readProtected: () => [OLD.toLowerCase(), OTHER],
+		});
+		expect(service.isProtected(OLD)).toBe(true);
+		const { simulators } = await service.inventory();
+		for (const simulator of simulators) {
+			expect(simulator).toMatchObject({
+				protectedFromDeletion: true,
+				inUse: 'protected',
+			});
+			expect(simulator.suggestion).toBeUndefined();
+		}
+		const result = await service.delete({ udids: [OLD, OTHER] }, confirm);
+		expect(result.failed).toHaveLength(2);
+		expect(confirm).not.toHaveBeenCalled();
+		expect(runSimctl).not.toHaveBeenCalled();
+		await expect(service.assertDeletable(OLD)).rejects.toThrow('protected');
+		const after = await service.setProtection(unlock);
+		expect(saveProtected).toHaveBeenCalledExactlyOnceWith([OTHER]);
+		expect(after.simulators[0]?.protectedFromDeletion).toBeUndefined();
+		expect(after.simulators[0]?.inUse).toBe('running');
+	});
+
+	it('never offers paired devices as suggestions, but allows a manual deletion when both are free', async () => {
+		const { service, confirm } = setup({ records: pair });
+		for (const simulator of (await service.inventory()).simulators) {
+			expect(simulator.suggestion).toBeUndefined();
+			expect(simulator.inUse).toBeUndefined();
+		}
+		expect((await service.delete({ udids: [OLD] }, confirm)).deleted).toEqual([
+			OLD,
+		]);
+		expect(confirm).toHaveBeenCalledOnce();
+	});
+
+	it.each(['held', 'busy', 'booted', 'protected', 'missing'] as const)(
+		'rechecks a %s partner after confirmation and blocks both delete paths',
+		async (reason) => {
+			const { service, world, runSimctl } = setup({ records: pair });
+			const result = await service.delete({ udids: [OLD] }, async () => {
+				switch (reason) {
+					case 'held':
+						world.holds.set(OTHER, hold(OTHER, 'claim'));
+						break;
+					case 'busy':
+						world.recipeRuns.push({ status: 'running', targetUdids: [OTHER] });
+						break;
+					case 'booted':
+						world.records = pair.map((entry) =>
+							entry.udid === OTHER ? { ...entry, state: 'booted' } : entry
+						);
+						break;
+					case 'protected':
+						await service.setProtection({ ...lock, udids: [OTHER] });
+						break;
+					case 'missing':
+						world.records = pair.slice(0, 1);
+						break;
+				}
+				return true;
+			});
+			expect(result.failed[0]?.error).toContain('paired Simulator');
+			expect(result.inventory?.simulators[0]?.inUse).toBe('paired');
+			expect(runSimctl).not.toHaveBeenCalled();
+			await expect(service.assertDeletable(OLD)).rejects.toThrow(
+				'paired Simulator'
+			);
+		}
+	);
+
+	it('checks a watch that only names the phone in the reverse direction and rejects unverifiable pairings', async () => {
+		const { service, world } = setup({
+			records: [
+				record(),
+				record({
+					udid: OTHER,
+					pairedWith: 'Example Phone',
+					pairedWithUdid: OLD,
+				}),
+				record({ udid: THIRD, pairedWith: 'Unknown Phone' }),
+			],
+		});
+		world.holds.set(OTHER, hold(OTHER, 'lane'));
+		const inventory = await service.inventory();
+		expect(inventory.simulators.map(({ inUse }) => inUse)).toEqual([
+			'paired',
+			'lane',
+			'paired',
+		]);
+	});
+
+	it('checks the exact target after fresh reads and ignores only the current Delete job', async () => {
+		const { service, world, deviceRecords } = setup();
+		world.jobs.push({
+			deviceUdid: OLD,
+			actionId: 'delete-me',
+			status: 'running',
+		});
+		await expect(
+			service.assertDeletable(OLD.toLowerCase(), 'delete-me')
+		).resolves.toBeUndefined();
+		await expect(service.assertDeletable(OLD, 'different')).rejects.toThrow(
+			'working on'
+		);
+		await expect(service.assertDeletable(OTHER, 'delete-me')).rejects.toThrow(
+			'not present'
+		);
+		deviceRecords.mockImplementationOnce(async () => {
+			world.holds.set(OLD, hold(OLD, 'claim'));
+			return world.records;
+		});
+		await expect(service.assertDeletable(OLD, 'delete-me')).rejects.toThrow(
+			'claimed'
+		);
+	});
+
+	it('applies a lock immediately, even while confirmation is open, then rolls it back if the disk write fails', async () => {
+		const { service, saveProtected, runSimctl } = setup();
+		let fail = () => {};
+		saveProtected.mockImplementationOnce(
+			() =>
+				new Promise<void>((_resolve, reject) => {
+					fail = () => reject(new Error('disk full'));
+				})
+		);
+		let saving: Promise<unknown> | undefined;
+		const result = await service.delete({ udids: [OLD] }, async () => {
+			saving = service.setProtection(lock);
+			expect(service.isProtected(OLD)).toBe(true);
+			return true;
+		});
+		expect(result.failed[0]?.error).toContain('protected');
+		expect(runSimctl).not.toHaveBeenCalled();
+		fail();
+		await expect(saving).rejects.toThrow('disk full');
+		expect(service.isProtected(OLD)).toBe(false);
+		await service.setProtection(lock);
+		expect(service.isProtected(OLD)).toBe(true);
+	});
+
+	it('retains protection during and after a failed unlock, including a competing lock on the same device', async () => {
+		const { service, saveProtected } = setup({ readProtected: () => [OLD] });
+		saveProtected.mockRejectedValueOnce(new Error('write failed'));
+		const unlocking = service.setProtection(unlock);
+		expect(service.isProtected(OLD)).toBe(true);
+		await expect(unlocking).rejects.toThrow('write failed');
+		expect(service.isProtected(OLD)).toBe(true);
+		const first = service.setProtection(unlock);
+		const second = service.setProtection(lock);
+		await first;
+		expect(service.isProtected(OLD)).toBe(true);
+		await second;
+		expect(service.isProtected(OLD)).toBe(true);
+		expect(saveProtected.mock.calls.map(([ids]) => ids)).toEqual([
+			[],
+			[],
+			[OLD],
+		]);
+	});
+
+	it('merges queued edits, preserving locks on devices absent from the current Xcode inventory', async () => {
+		const { service, saveProtected } = setup({
+			readProtected: () => [THIRD],
+			records: pair,
+		});
+		const first = service.setProtection(lock);
+		const second = service.setProtection({ ...lock, udids: [OTHER] });
+		expect(service.isProtected(OTHER)).toBe(true);
+		await Promise.all([first, second]);
+		expect(saveProtected.mock.calls.map(([ids]) => ids)).toEqual([
+			[THIRD, OLD],
+			[THIRD, OLD, OTHER],
+		]);
+		expect(service.isProtected(THIRD)).toBe(true);
+	});
+
+	it('keeps an overlapping pending lock when the first write fails', async () => {
+		const { service, saveProtected } = setup();
+		let finish = () => {};
+		saveProtected
+			.mockRejectedValueOnce(new Error('write failed'))
+			.mockImplementationOnce(
+				() =>
+					new Promise<void>((resolve) => {
+						finish = resolve;
+					})
+			);
+		const first = service.setProtection(lock);
+		const second = service.setProtection(lock);
+		await expect(first).rejects.toThrow('write failed');
+		expect(service.isProtected(OLD)).toBe(true);
+		await vi.waitFor(() => expect(saveProtected).toHaveBeenCalledTimes(2));
+		finish();
+		await second;
+		expect(service.isProtected(OLD)).toBe(true);
+	});
+
+	it('fails closed on unreadable lock data and never overwrites it', async () => {
+		const { service, confirm, runSimctl, saveProtected } = setup({
+			readProtected: () => {
+				throw new Error('unreadable protection');
+			},
+		});
+		expect(() => service.isProtected(OLD)).toThrow('unreadable protection');
+		await expect(service.delete({ udids: [OLD] }, confirm)).rejects.toThrow(
+			'unreadable protection'
+		);
+		await expect(service.assertDeletable(OLD)).rejects.toThrow(
+			'unreadable protection'
+		);
+		await expect(service.setProtection(unlock)).rejects.toThrow(
+			'unreadable protection'
+		);
+		expect(confirm).not.toHaveBeenCalled();
+		expect(runSimctl).not.toHaveBeenCalled();
+		expect(saveProtected).not.toHaveBeenCalled();
+	});
+
+	it('distinguishes a failed refresh from a failed save', async () => {
+		const { service, deviceRecords } = setup({ readProtected: () => [OLD] });
+		deviceRecords.mockRejectedValueOnce(new Error('Xcode unavailable'));
+		await expect(service.setProtection(unlock)).rejects.toThrow(
+			'Protection changes were saved'
+		);
+		expect(service.isProtected(OLD)).toBe(false);
+		expect(
+			(await service.inventory()).simulators[0]?.protectedFromDeletion
+		).toBeUndefined();
+	});
+
+	it('drains accepted protection writes during quit and refuses new ones', async () => {
+		const { service, saveProtected } = setup();
+		let finish = () => {};
+		saveProtected.mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve) => {
+					finish = resolve;
+				})
+		);
+		const first = service.setProtection(lock);
+		const second = service.setProtection(unlock);
+		const stopped = service.stop();
+		await expect(service.setProtection(lock)).rejects.toThrow('quitting');
+		await vi.waitFor(() => expect(saveProtected).toHaveBeenCalledOnce());
+		finish();
+		await stopped;
+		expect(saveProtected.mock.calls.map(([ids]) => ids)).toEqual([[OLD], []]);
+		expect(service.isProtected(OLD)).toBe(false);
+		await Promise.all([first, second]);
 	});
 });

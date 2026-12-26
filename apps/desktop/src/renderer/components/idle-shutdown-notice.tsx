@@ -16,7 +16,7 @@ const COUNTDOWN_INTERVAL_MS = 5_000;
 
 /**
  * Says in every workspace that an idle Simulator is about to shut down, with
- * the two ways to stop that. It reads the runtimes itself, so their pushes
+ * ways to stop that. It reads the runtimes itself, so their pushes
  * re-render this notice and not the panel below it.
  */
 export function IdleShutdownNotice() {
@@ -37,9 +37,10 @@ export function IdleShutdownNotice() {
 	const names = simulatorDisplayNames(simulator.devices);
 	const nameOf = (udid: string) =>
 		names.get(udid.toUpperCase()) ?? 'A Simulator';
-	const keepAwake = async (udid: string) => {
+	const keepAwake = async (udid: string, durationMinutes?: 60) => {
 		// The click clears this warning immediately. Keep a failed save visible.
-		if (!(await setSimulatorKeepAwake(udid, true))) setFailedSave(nameOf(udid));
+		if (!(await setSimulatorKeepAwake(udid, true, durationMinutes)))
+			setFailedSave(nameOf(udid));
 	};
 	return (
 		<section aria-label="Idle Simulators" className="sim-idle-warnings">
@@ -77,12 +78,20 @@ export function IdleShutdownNotice() {
 							Still using it
 						</Button>
 						<Button
-							aria-label={`Keep ${nameOf(udid)} awake`}
+							aria-label={`Keep ${nameOf(udid)} awake for 1 hour`}
+							size="sm"
+							variant="ghost"
+							onPress={() => void keepAwake(udid, 60)}
+						>
+							Keep awake for 1 hour
+						</Button>
+						<Button
+							aria-label={`Always keep ${nameOf(udid)} awake`}
 							size="sm"
 							variant="ghost"
 							onPress={() => void keepAwake(udid)}
 						>
-							Keep awake
+							Always keep awake
 						</Button>
 					</span>
 				</div>

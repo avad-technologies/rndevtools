@@ -4,15 +4,20 @@
 
 - By default, RN Devtools warns after 30 minutes of inactivity and shuts
   the Simulator down five minutes later. The lane, Metro and claim stay
-  available. Use **Keep awake** to exempt a device.
+  available. Keep a device awake for one hour or indefinitely. Settings shows
+  when temporary holds expire and lets you end them early.
+- Bulk shutdown skips held, busy and kept-awake devices and rechecks each
+  queued shutdown before it runs.
 - Wake a held Simulator with a capture and reopen the lane's app at its first
   screen. RN Devtools blocks input meant for the old screen during restart.
   Background screen previews and `capture --wake=false` leave the Simulator
   and its idle timer alone. MCP tools that can wake it now disclose that.
-- **Clean up** lists last use and disk space, sorts by size and suggests
-  unavailable Simulators and those unused for 30 days. Review and confirm
-  deletions together. Each device is checked again before deletion. Erase and
-  delete require a shut-down Simulator with no lane or claim.
+- Search **Clean up** by name, runtime, UDID or paired device. Review disk
+  estimates, sort by size and filter by 30, 60 or 90 days of inactivity.
+  Suggestions exclude paired devices. Deletion requires confirmation and
+  a fresh check of each device and its partner.
+- **Protect from deletion** blocks both erase and delete in RN Devtools.
+  Protect several devices at once and manage them in **Clean up → Protected**.
 - Identify Simulators whose SimSlim profile has been undone and select them
   to reapply it. Set the pick order in Settings and choose **Automatic** when
   starting a lane to use that order.

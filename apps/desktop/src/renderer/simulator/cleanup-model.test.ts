@@ -4,13 +4,15 @@ import {
 	MAX_CLEANUP_DELETIONS,
 } from '../../shared/simulator-cleanup-protocol';
 import {
+	type CleanupFilter,
 	cleanupDetail,
 	cleanupLabel,
 	cleanupRows,
 	cleanupWatchKey,
-	deletableSelection,
 	deletionOutcome,
-	suggestedCleanupUdids,
+	filterCleanupRows,
+	isCleanupSuggestion,
+	retainedCleanupSelection,
 } from './cleanup-model';
 
 const DAY = 24 * 60 * 60_000;
@@ -50,7 +52,10 @@ describe('cleanupRows', () => {
 			'kept-recent',
 			'in-use',
 		]);
-		expect(suggestedCleanupUdids(rows)).toEqual(['never', 'unused']);
+		expect(rows.filter(isCleanupSuggestion).map(({ udid }) => udid)).toEqual([
+			'never',
+			'unused',
+		]);
 	});
 
 	it('sorts by known size with protected devices last and keeps suggestions explicit', () => {
@@ -69,24 +74,28 @@ describe('cleanupRows', () => {
 			'unknown',
 			'held',
 		]);
-		expect(suggestedCleanupUdids(rows)).toEqual(['old']);
+		expect(rows.filter(isCleanupSuggestion).map(({ udid }) => udid)).toEqual([
+			'old',
+		]);
 	});
 
-	it('suggests no more than one deletion takes', () => {
+	it('counts the entire list but only selects as many as one deletion takes', () => {
 		const many = Array.from({ length: MAX_CLEANUP_DELETIONS + 5 }, (_, index) =>
 			simulator(String(index), { suggestion: 'unused' })
 		);
-		expect(suggestedCleanupUdids(many)).toHaveLength(MAX_CLEANUP_DELETIONS);
-		expect(deletableSelection(many, many)).toHaveLength(MAX_CLEANUP_DELETIONS);
+		expect(many.filter(isCleanupSuggestion)).toHaveLength(many.length);
+		expect(retainedCleanupSelection(many, many)).toHaveLength(
+			MAX_CLEANUP_DELETIONS
+		);
 	});
 });
 
-describe('deletableSelection', () => {
+describe('retainedCleanupSelection', () => {
 	it('permanently drops missing, claimed, reused, renamed and newly paired devices', () => {
 		const picked = ['gone', 'free', 'held', 'used', 'renamed', 'paired'].map(
 			(id) => simulator(id)
 		);
-		const retained = deletableSelection(picked, [
+		const retained = retainedCleanupSelection(picked, [
 			simulator('free', { sizeBytes: 100 }),
 			simulator('held', { inUse: 'claim' }),
 			simulator('used', { lastUsedAt: NOW }),
@@ -94,7 +103,9 @@ describe('deletableSelection', () => {
 			simulator('paired', { pairedWith: 'Example Watch' }),
 		]);
 		expect(retained).toEqual([simulator('free', { sizeBytes: 100 })]);
-		expect(deletableSelection(retained, picked)).toEqual([simulator('free')]);
+		expect(retainedCleanupSelection(retained, picked)).toEqual([
+			simulator('free'),
+		]);
 	});
 });
 
@@ -200,5 +211,62 @@ describe('deletionOutcome', () => {
 			detail: 'Deleted 2 Simulators. Example c: It would not go.',
 			failed: true,
 		});
+	});
+});
+
+describe('cleanup filters and protection', () => {
+	const old = simulator('AAAA1111', {
+		name: 'Example Phone',
+		runtimeName: 'iOS 26.1',
+		lastUsedAt: NOW - 60 * DAY,
+		suggestion: 'unused',
+	});
+	const unavailable = simulator('BBBB2222', { suggestion: 'unavailable' });
+	const paired = simulator('pair', { pairedWith: 'Example Watch' });
+	const locked = simulator('lock', {
+		isAvailable: false,
+		protectedFromDeletion: true,
+		inUse: 'protected',
+	});
+	const busy = simulator('held', { inUse: 'claim' });
+	const inventory = [old, unavailable, paired, locked, busy];
+	const filter = (mode: CleanupFilter, query = '') =>
+		filterCleanupRows(inventory, mode, query, NOW);
+
+	it('matches multiple search terms across the runtime, UDID, device and pairing', () => {
+		expect(filter('all', '   aAaa  26.1   PHOne ')).toEqual([old]);
+		expect(filter('paired', 'watch')).toEqual([paired]);
+		expect(filter('unavailable', 'AAA')).toEqual([]);
+		expect(filter('unavailable')).toEqual([unavailable, locked]);
+		expect(filter('inUse')).toEqual([busy]);
+		expect(filter('protected')).toEqual([locked]);
+		expect(filter('suggested')).toEqual([old, unavailable]);
+	});
+	it('distinguishes old devices from unavailable ones on the exact day boundary', () => {
+		expect(filter('unused30')).toEqual([old]);
+		expect(filter('unused60')).toEqual([old]);
+		expect(filter('unused90')).toEqual([]);
+		const { lastUsedAt: _unused, ...unknown } = old;
+		const never = { ...unknown, createdAt: NOW - 90 * DAY };
+		expect(filterCleanupRows([unknown, never], 'unused90', '', NOW)).toEqual([
+			never,
+		]);
+	});
+	it('does not carry hidden choices or a prior lock selection over to deletion', () => {
+		expect(
+			retainedCleanupSelection([old, unavailable], filter('unused60'))
+		).toEqual([old]);
+		expect(retainedCleanupSelection([locked], inventory, true)).toEqual([
+			locked,
+		]);
+		const unlocked = simulator('lock');
+		expect(retainedCleanupSelection([locked], [unlocked])).toEqual([]);
+		expect(retainedCleanupSelection([locked], [unlocked], true)).toEqual([]);
+		expect(retainedCleanupSelection([unlocked], [locked])).toEqual([]);
+		expect(
+			[locked, paired, busy].filter((row) =>
+				isCleanupSuggestion({ ...row, suggestion: 'unused' })
+			)
+		).toEqual([]);
 	});
 });

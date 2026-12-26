@@ -81,6 +81,10 @@ describe('Simulator idle shutdown IPC', () => {
 		});
 		expect(kept.keepAwake).toEqual([UDID]);
 
+		const request = { udid: UDID, keepAwake: true, durationMinutes: 60 };
+		await h.ipc.setKeepAwake(event, request);
+		expect(h.setKeepAwake).toHaveBeenLastCalledWith(request);
+
 		expect(h.ipc.markInUse(event, UDID)).toEqual(h.getState());
 		expect(h.recordActivity).toHaveBeenCalledWith(UDID);
 	});
@@ -111,6 +115,8 @@ describe('Simulator idle shutdown IPC', () => {
 			{ udid: '../device', keepAwake: true },
 			{ udid: UDID },
 			{ udid: UDID, keepAwake: true, extra: 1 },
+			{ udid: UDID, keepAwake: true, durationMinutes: 61 },
+			{ udid: UDID, keepAwake: false, durationMinutes: 60 },
 		]) {
 			await expect(trusted.ipc.setKeepAwake(event, invalid)).rejects.toThrow();
 		}

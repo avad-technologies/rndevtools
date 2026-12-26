@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { formatClock } from '@/lib/format';
 import { errorText } from '@/lib/runtime-action';
 import { formatHoldDuration } from '../../shared/device-hold';
 import {
@@ -9,6 +10,7 @@ import {
 	type IdleSimulatorShutdownState,
 	idleProtectionLabel,
 	idleSimulatorShutdownSettingsSchema,
+	idleStatusForDevice,
 	type SimulatorIdleShutdownBridge,
 } from '../../shared/simulator-idle-shutdown-protocol';
 
@@ -160,10 +162,15 @@ async function applyChange(
 
 export function setSimulatorKeepAwake(
 	udid: string,
-	keepAwake: boolean
+	keepAwake: boolean,
+	durationMinutes?: 60
 ): Promise<boolean> {
 	return applyChange((target) =>
-		target.setSimulatorKeepAwake({ udid, keepAwake })
+		target.setSimulatorKeepAwake({
+			udid,
+			keepAwake,
+			...(durationMinutes !== undefined ? { durationMinutes } : {}),
+		})
 	);
 }
 
@@ -222,9 +229,12 @@ export function idleShutdownDeviceSummary(
 	udid: string,
 	now: number
 ): string {
-	const { settings, byDevice } = state;
+	const { settings } = state;
+	const device = idleStatusForDevice(state, udid);
+	if (device?.snoozedUntil !== undefined) {
+		return `Kept awake until ${formatClock(device.snoozedUntil)}`;
+	}
 	if (!settings.enabled) return 'Off';
-	const device = byDevice[udid];
 	if (!device) {
 		return isSimulatorKeptAwake(state, udid)
 			? 'Never · kept awake'

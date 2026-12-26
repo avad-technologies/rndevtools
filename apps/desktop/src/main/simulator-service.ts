@@ -88,6 +88,8 @@ type SimulatorActionJobMessages = {
 export type SimulatorActionContext = {
 	/** Main-owned authorization rechecked after the coordinator and inventory await. */
 	assertLifecycleOwnership?: () => void;
+	/** Re-read pairing and locks under the deletion lease. */
+	assertDeletable?: () => Promise<void>;
 	cleanupSelectedInput?: () => Promise<void>;
 	/** Optional main-owned lifecycle copy for automated jobs such as idle shutdown. */
 	jobMessages?: SimulatorActionJobMessages;
@@ -1452,6 +1454,10 @@ export class SimulatorService {
 				throw new Error(
 					`Simulator must be shut down before it can be ${erase ? 'erased' : 'deleted'}.`
 				);
+			}
+			if (!erase && context.assertDeletable) {
+				await context.assertDeletable();
+				signal.throwIfAborted();
 			}
 			context.assertLifecycleOwnership?.();
 			await this.#run([erase ? 'erase' : 'delete', action.udid], signal, {

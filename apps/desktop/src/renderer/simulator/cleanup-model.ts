@@ -50,6 +50,79 @@ export function cleanupWatchKey({
 	]);
 }
 
+export const CLEANUP_FILTERS = {
+	all: 'All Simulators',
+	suggested: 'Suggested',
+	unavailable: 'Cannot boot',
+	unused30: 'Unused 30+ days',
+	unused60: 'Unused 60+ days',
+	unused90: 'Unused 90+ days',
+	paired: 'Paired',
+	inUse: 'In use',
+	protected: 'Protected',
+} as const;
+
+export type CleanupFilter = keyof typeof CLEANUP_FILTERS;
+
+export function isCleanupSuggestion(row: CleanupSimulator): boolean {
+	return Boolean(
+		row.suggestion &&
+			!row.inUse &&
+			!row.protectedFromDeletion &&
+			!row.pairedWith &&
+			!row.pairedWithUdid
+	);
+}
+
+/** Age filters only include devices with a known date. A missing runtime
+ * can be worth reviewing even on a brand-new Simulator. */
+export function filterCleanupRows(
+	rows: readonly CleanupSimulator[],
+	filter: CleanupFilter,
+	query: string,
+	now: number
+): CleanupSimulator[] {
+	const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+	return rows.filter((row) => {
+		if (terms.length) {
+			const text = [
+				row.name,
+				row.runtimeName,
+				row.udid,
+				row.pairedWith,
+				row.pairedWithUdid,
+			]
+				.join(' ')
+				.toLowerCase();
+			if (!terms.every((term) => text.includes(term))) return false;
+		}
+		switch (filter) {
+			case 'all':
+				return true;
+			case 'suggested':
+				return isCleanupSuggestion(row);
+			case 'unavailable':
+				return row.isAvailable === false || row.suggestion === 'unavailable';
+			case 'protected':
+				return Boolean(row.protectedFromDeletion);
+			case 'paired':
+				return Boolean(row.pairedWith || row.pairedWithUdid);
+			case 'inUse':
+				return Boolean(
+					row.inUse && row.inUse !== 'protected' && row.inUse !== 'paired'
+				);
+			default: {
+				const at = row.lastUsedAt ?? row.createdAt;
+				return (
+					at !== undefined &&
+					now - at >=
+						{ unused30: 30, unused60: 60, unused90: 90 }[filter] * 86_400_000
+				);
+			}
+		}
+	});
+}
+
 /** Keep protected devices last even when looking for the largest targets. */
 export function cleanupRows(
 	simulators: readonly CleanupSimulator[],
@@ -66,40 +139,46 @@ export function cleanupRows(
 	);
 }
 
-/** The Simulators the cleanup suggests, as many as one deletion takes. */
-export function suggestedCleanupUdids(
-	rows: readonly CleanupSimulator[]
-): string[] {
-	return rows
-		.filter(({ suggestion }) => suggestion !== undefined)
-		.slice(0, MAX_CLEANUP_DELETIONS)
-		.map(({ udid }) => udid);
-}
-
 /**
  * Keep only unchanged selections across inventory updates. An old selection
  * must not silently come back when another session releases its device.
  */
-export function deletableSelection(
+export function retainedCleanupSelection(
 	selected: readonly CleanupSimulator[],
-	simulators: readonly CleanupSimulator[]
+	simulators: readonly CleanupSimulator[],
+	unlocking = false
 ): CleanupSimulator[] {
 	const current = new Map(simulators.map((row) => [row.udid, row]));
 	return selected
 		.flatMap((picked) => {
 			const row = current.get(picked.udid);
-			return row && !row.inUse && sameCleanupTarget(picked, row) ? [row] : [];
+			if (!row || !sameCleanupTarget(picked, row)) return [];
+			if (unlocking)
+				return picked.protectedFromDeletion && row.protectedFromDeletion
+					? [row]
+					: [];
+			return !row.inUse &&
+				!row.protectedFromDeletion &&
+				!picked.protectedFromDeletion
+				? [row]
+				: [];
 		})
 		.slice(0, MAX_CLEANUP_DELETIONS);
 }
 
 export function cleanupLabel({
 	inUse,
+	protectedFromDeletion,
 	suggestion,
 }: CleanupSimulator):
 	| { text: string; tone: 'default' | 'info' | 'warning' }
 	| undefined {
+	if (protectedFromDeletion) return { text: 'Protected', tone: 'info' };
 	switch (inUse ?? suggestion) {
+		case 'protected':
+			return { text: 'Protected', tone: 'info' };
+		case 'paired':
+			return { text: 'Pair in use', tone: 'default' };
 		case 'lane':
 			return { text: 'Has a lane', tone: 'default' };
 		case 'claim':
@@ -121,11 +200,22 @@ export function cleanupLabel({
 
 /** What a row says under the name: its last use, or why it has to stay. */
 export function cleanupDetail(
-	{ createdAt, inUse, lastUsedAt, pairedWith }: CleanupSimulator,
+	{
+		createdAt,
+		inUse,
+		lastUsedAt,
+		pairedWith,
+		isAvailable,
+		suggestion,
+	}: CleanupSimulator,
 	now: number
 ): string {
-	if (inUse !== undefined) return simulatorInUseText(inUse);
+	if (inUse !== undefined && inUse !== 'protected')
+		return simulatorInUseText(inUse);
 	return [
+		isAvailable === false && suggestion !== 'unavailable'
+			? 'Cannot boot'
+			: undefined,
 		simulatorLastUseText(lastUsedAt, now),
 		createdAt === undefined
 			? undefined

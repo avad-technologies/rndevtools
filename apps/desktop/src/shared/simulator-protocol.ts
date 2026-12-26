@@ -920,7 +920,12 @@ export type CaptureCompositionRecipe = z.infer<
 
 export const simulatorActionSchema = z.union([
 	z.strictObject({ ...deviceActionBase, kind: z.literal('device.boot') }),
-	z.strictObject({ ...deviceActionBase, kind: z.literal('device.shutdown') }),
+	z.strictObject({
+		...deviceActionBase,
+		kind: z.literal('device.shutdown'),
+		/** Fleet selections must still be free when their queued shutdown runs. */
+		batch: z.literal(true).optional(),
+	}),
 	z.strictObject({ ...deviceActionBase, kind: z.literal('device.erase') }),
 	z.strictObject({ ...deviceActionBase, kind: z.literal('device.delete') }),
 	z.strictObject({

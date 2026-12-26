@@ -11,6 +11,7 @@ import {
 	clampFleetTile,
 	FLEET_TILE_RANGE,
 	FleetPanel,
+	fleetBatchOptions,
 	parseSimulatorCreateCount,
 	simulatorDestructiveActionBlocker,
 	simulatorOpenPresentation,
@@ -51,6 +52,56 @@ vi.mock('@/state/simulator-stream-runtime', () => ({
 vi.mock('@/state/recipe-runtime', () => ({
 	useRecipeRuntime: () => ({ state: { recipes: [], runs: [] } }),
 }));
+
+describe('Simulator Fleet batch actions', () => {
+	const booted = { udid: 'a', state: 'booted', isAvailable: true } as const;
+	const stopped = { udid: 'b', state: 'shutdown', isAvailable: true } as const;
+	const both = [booted, stopped];
+
+	it('marks only bulk shutdown for main to recheck', () => {
+		const { choices } = fleetBatchOptions(both, new Map(), []);
+		expect([...choices.values()]).toEqual([
+			{ udid: 'a', kind: 'device.shutdown', batch: true },
+			{ udid: 'b', kind: 'device.boot' },
+		]);
+	});
+
+	it('drops a protected selection even if its claim is later released', () => {
+		const picked = [...fleetBatchOptions(both, new Map(), []).choices.values()];
+		const blocked = fleetBatchOptions(
+			both,
+			new Map([['A', 'Claimed']]),
+			picked
+		);
+		expect(blocked.disabled.get('a')).toBe('Claimed');
+		expect(blocked.choices.has('a')).toBe(false);
+		expect(blocked.retained).toEqual([{ udid: 'b', kind: 'device.boot' }]);
+		expect(
+			fleetBatchOptions(both, new Map(), blocked.retained).retained
+		).toEqual(blocked.retained);
+	});
+
+	it('never shuts down a Start selection after another agent boots it or a filter hides a device', () => {
+		const picked = [...fleetBatchOptions(both, new Map(), []).choices.values()];
+		const visible = [{ ...stopped, state: 'booted' as const }];
+		const refreshed = fleetBatchOptions(visible, new Map(), picked);
+		expect(refreshed.choices.get('b')?.kind).toBe('device.shutdown');
+		expect(refreshed.retained).toEqual([]);
+	});
+
+	it('excludes unavailable and transitioning devices', () => {
+		const { disabled, choices } = fleetBatchOptions(
+			[
+				{ ...booted, isAvailable: false },
+				{ ...stopped, state: 'booting' },
+			],
+			new Map(),
+			[]
+		);
+		expect(choices.size).toBe(0);
+		expect([...disabled.keys()]).toEqual(['a', 'b']);
+	});
+});
 
 describe('Simulator Fleet destructive-action policy', () => {
 	const available = { isAvailable: true, state: 'shutdown' } as const;

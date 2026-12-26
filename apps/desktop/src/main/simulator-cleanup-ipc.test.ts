@@ -2,6 +2,7 @@ import type { IpcMainInvokeEvent } from 'electron';
 import { describe, expect, it, vi } from 'vitest';
 import type {
 	CleanupSimulator,
+	SimulatorDeletionProtectionRequest,
 	SimulatorDeletionRequest,
 } from '../shared/simulator-cleanup-protocol';
 import { createSimulatorCleanupIpcHandlers } from './simulator-cleanup-ipc';
@@ -14,9 +15,15 @@ const SIMULATOR: CleanupSimulator = {
 	family: 'phone',
 	runtimeName: 'iOS 26.0',
 };
+const protection = { udids: [UDID], protectedFromDeletion: true };
 
 function setup(assertTrustedRenderer: () => void = () => undefined) {
 	const inventory = vi.fn(async () => ({ simulators: [SIMULATOR] }));
+	const setProtection = vi.fn(
+		async ({ protectedFromDeletion }: SimulatorDeletionProtectionRequest) => ({
+			simulators: [{ ...SIMULATOR, protectedFromDeletion }],
+		})
+	);
 	const deletion = vi.fn(
 		async (
 			{ udids }: SimulatorDeletionRequest,
@@ -34,17 +41,34 @@ function setup(assertTrustedRenderer: () => void = () => undefined) {
 	const confirmDelete = vi.fn(async () => true);
 	return {
 		inventory,
+		setProtection,
 		deletion,
 		confirmDelete,
 		ipc: createSimulatorCleanupIpcHandlers({
 			assertTrustedRenderer,
-			service: { inventory, delete: deletion },
+			service: { inventory, delete: deletion, setProtection },
 			confirmDelete,
 		}),
 	};
 }
 
 describe('Simulator cleanup IPC', () => {
+	it('forwards validated protection requests and returns only the cleanup inventory', async () => {
+		const { ipc, setProtection, deletion, confirmDelete } = setup();
+		expect(await ipc.setProtection(event, protection)).toEqual({
+			simulators: [{ ...SIMULATOR, protectedFromDeletion: true }],
+		});
+		expect(setProtection).toHaveBeenCalledExactlyOnceWith(protection);
+		expect(deletion).not.toHaveBeenCalled();
+		expect(confirmDelete).not.toHaveBeenCalled();
+		setProtection.mockResolvedValueOnce({
+			simulators: [
+				{ ...SIMULATOR, protectedFromDeletion: true, udid: 'invalid' },
+			],
+		});
+		await expect(ipc.setProtection(event, protection)).rejects.toThrow();
+	});
+
 	it('lists Simulators, and deletes only what main had confirmed', async () => {
 		const { confirmDelete, ipc } = setup();
 		expect(await ipc.getInventory(event)).toEqual({ simulators: [SIMULATOR] });
@@ -62,22 +86,31 @@ describe('Simulator cleanup IPC', () => {
 	});
 
 	it('rejects malformed requests before anything is looked up', async () => {
-		const { deletion, ipc } = setup();
+		const { deletion, ipc, setProtection } = setup();
 		for (const request of [undefined, { udids: [] }, { udids: ['all'] }]) {
 			await expect(ipc.deleteSimulators(event, request)).rejects.toThrow();
+			await expect(ipc.setProtection(event, request)).rejects.toThrow();
 		}
+		await expect(
+			ipc.setProtection(event, { ...protection, protectedFromDeletion: 0 })
+		).rejects.toThrow();
+		expect(setProtection).not.toHaveBeenCalled();
 		expect(deletion).not.toHaveBeenCalled();
 	});
 
 	it('rejects untrusted renderers', async () => {
-		const { deletion, inventory, ipc } = setup(() => {
+		const { deletion, inventory, ipc, setProtection } = setup(() => {
 			throw new Error('Untrusted renderer');
 		});
 		await expect(ipc.getInventory(event)).rejects.toThrow('Untrusted renderer');
+		await expect(ipc.setProtection(event, protection)).rejects.toThrow(
+			'Untrusted renderer'
+		);
 		await expect(
 			ipc.deleteSimulators(event, { udids: [UDID] })
 		).rejects.toThrow('Untrusted renderer');
 		expect(inventory).not.toHaveBeenCalled();
+		expect(setProtection).not.toHaveBeenCalled();
 		expect(deletion).not.toHaveBeenCalled();
 	});
 });
