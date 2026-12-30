@@ -231,6 +231,8 @@ type AgentPort = {
 	refresh: () => Promise<AgentState>;
 	runOperation: (operation: AgentOperation) => Promise<AgentState>;
 	noteSessionActivity?: (agent: SessionIdentity) => void;
+	/** Keeps a resumable session's holds; resolves to when they end. */
+	parkSession?: (agent: SessionIdentity, cwd?: string) => Promise<number>;
 	touch: (
 		agent: { kind: AgentKind; sessionId: string },
 		simulatorUdid: string
@@ -2270,6 +2272,26 @@ function createRoutes({
 					});
 				}
 				if (command.kind === 'release' && command.all) {
+					// Only Claude sessions have an exit that can be told from a pause;
+					// a shared identity names no one session to wait for.
+					if (
+						command.resumable &&
+						agents.parkSession &&
+						context.agent.kind === 'claude' &&
+						!isSyntheticHolder(context.agent)
+					) {
+						return {
+							you: context.agent,
+							stoppedLanes: [],
+							pendingLanes: [],
+							releasedClaims: [],
+							errors: [],
+							parkedUntil: await agents.parkSession(
+								context.agent,
+								command.sessionCwd
+							),
+						} satisfies AgentReleaseAllResult;
+					}
 					return releaseEverything(
 						agents,
 						lanes,

@@ -81,6 +81,14 @@ supported client session-end hooks also release. Claude sessions with confirmed
 process exit retain the existing ten-minute grace period. Data is not destroyed
 by release.
 
+An application that runs Claude Code through the Agent SDK can end its process
+minutes after each reply and resume the same session at the next message. The
+session-end hook read that as the end of the session, so the lane an agent had
+just started was gone before the user opened a viewer on it. The hook now parks
+such a session: its holds stay until it resumes, or for an hour, across desktop
+restarts. Leaving, clearing or switching a session still releases at once, and
+idle Simulator shutdown still applies to a parked session's device.
+
 Retaining such holds forever let dead sessions keep Simulators for weeks and
 starved every later `lane up`. A Codex or other session's lanes and claims
 now end once a day passes with no sign of it: no RN Devtools call, touch,

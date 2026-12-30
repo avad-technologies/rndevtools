@@ -552,6 +552,45 @@ func TestHookUsageDescribesTheSupabaseRules(t *testing.T) {
 	}
 }
 
+func TestSessionEndHookParksOnlyASessionItsHostCanResume(t *testing.T) {
+	const released = `{"kind":"release","all":true,"sessionCwd":"/w"}`
+	const parked = `{"kind":"release","all":true,"sessionCwd":"/w","resumable":true}`
+	hosted := map[string]string{"CLAUDE_CODE_SESSION_ID": "s1", "CLAUDE_AGENT_SDK_VERSION": "1.2.3"}
+	cases := []struct {
+		name        string
+		reason      string
+		environment map[string]string
+		want        string
+	}{
+		{"host unloads it", "other", hosted, parked},
+		{"person leaves", "prompt_input_exit", hosted, released},
+		{"cleared", "clear", hosted, released},
+		{"no reason", "", hosted, released},
+		{"terminal closed", "other", map[string]string{"CLAUDE_CODE_SESSION_ID": "s1"}, released},
+		{"another agent", "other", map[string]string{"CODEX_THREAD_ID": "s1", "CLAUDE_AGENT_SDK_VERSION": "1.2.3"}, released},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var seen protocol.Request
+			socketPath := appTestServerCapturing(t, &seen, func(id string) string {
+				return `{"protocol":"rndevtools/1","id":"` + id + `","ok":true,"result":{}}`
+			})
+			var stdout, stderr bytes.Buffer
+			exitCode := Run(Config{
+				Arguments:  []string{"hook", "session-end"},
+				Stdin:      strings.NewReader(`{"session_id":"s1","cwd":"/w","reason":"` + testCase.reason + `"}`),
+				Stdout:     &stdout,
+				Stderr:     &stderr,
+				SocketPath: socketPath,
+				Lookup:     func(name string) string { return testCase.environment[name] },
+			})
+			if exitCode != ExitSuccess || string(seen.Command) != testCase.want {
+				t.Fatalf("exit %d, sent %s, want %s; stderr %s", exitCode, seen.Command, testCase.want, stderr.String())
+			}
+		})
+	}
+}
+
 func TestSessionEndReleaseCommandForwardsOnlyAnAbsoluteCwd(t *testing.T) {
 	cases := []struct {
 		cwd  string
@@ -565,7 +604,7 @@ func TestSessionEndReleaseCommandForwardsOnlyAnAbsoluteCwd(t *testing.T) {
 		{"/bad\x00path", `{"kind":"release","all":true}`},
 	}
 	for _, testCase := range cases {
-		if got := string(sessionEndReleaseCommand(testCase.cwd)); got != testCase.want {
+		if got := string(sessionEndReleaseCommand(testCase.cwd, false)); got != testCase.want {
 			t.Errorf("sessionEndReleaseCommand(%q) = %s, want %s", testCase.cwd, got, testCase.want)
 		}
 	}

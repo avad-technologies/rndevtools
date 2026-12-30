@@ -354,6 +354,9 @@ func Validate(encoded json.RawMessage, expectedKind protocol.Command) error {
 			// session-end hook sends with all so the desktop can release
 			// worktree holds recorded under a shared MCP identity.
 			SessionCwd *string `json:"sessionCwd,omitempty"`
+			// Resumable marks a session whose host ended its process but can
+			// resume it, so the desktop keeps its holds for a while.
+			Resumable *bool `json:"resumable,omitempty"`
 		}
 		if err := decodeAndCheckKind(encoded, expectedKind, &value, valueKind(&value.Kind)); err != nil {
 			return err
@@ -367,6 +370,17 @@ func Validate(encoded json.RawMessage, expectedKind protocol.Command) error {
 			}
 			if !validAbsolutePath(*value.SessionCwd) {
 				return errors.New("sessionCwd must be an absolute path")
+			}
+		}
+		if value.Resumable != nil {
+			if expectedKind != protocol.CommandRelease {
+				return errors.New("claim does not accept resumable")
+			}
+			if value.All == nil {
+				return errors.New("resumable is accepted only with all")
+			}
+			if !*value.Resumable {
+				return errors.New("resumable must be true when given")
 			}
 		}
 		if value.All != nil {

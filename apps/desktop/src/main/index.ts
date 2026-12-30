@@ -2025,51 +2025,68 @@ if (!app.requestSingleInstanceLock()) {
 				IPC_CHANNELS.deleteSimulators,
 				cleanupHandlers.deleteSimulators
 			);
+			const agentCommandHandler = createAgentCommandRouter({
+				...(android ? { android } : {}),
+				agentSetup: () =>
+					agentSetupCheckService?.scan('', true) ??
+					Promise.reject(new Error('Agent setup checks are starting.')),
+				broker,
+				simulator: simulatorService,
+				slimming: slimmingService,
+				lanes: laneService,
+				agents: agentService,
+				supabase: supabaseService,
+				nativePlan: runNativePlan,
+				onSimulatorActivity: (udid) =>
+					simulatorIdleShutdownService?.recordActivity(udid),
+				idleShutdown: () => simulatorIdleShutdownService?.getState(),
+				simulatorInput: (input, signal, assertAccess) =>
+					nativeHostClient.sendSimulatorInput(input, signal, assertAccess),
+				recipes: {
+					list: () => recipeService?.getState().recipes ?? [],
+					get: (recipeId) => recipeService?.getRecipe(recipeId) ?? null,
+					run: (recipeId, udids) => {
+						if (!recipeService)
+							throw new Error('Recipe service is not available.');
+						return recipeService.runRecipe({
+							actionId: `agent-recipe-${randomUUID()}`,
+							recipeId,
+							targetUdids: [...udids],
+							concurrency: Math.min(4, udids.length),
+						});
+					},
+					cancel: (runId) => recipeService?.cancelRun(runId) ?? false,
+					status: (runId) => {
+						const runs = recipeService?.getState().runs ?? [];
+						return runId
+							? (runs.find((run) => run.id === runId) ?? null)
+							: runs;
+					},
+					needsBootedSimulator: (recipeId) => {
+						const recipe = recipeService?.getRecipe(recipeId);
+						return recipe ? recipeNeedsBootedSimulator(recipe) : false;
+					},
+				},
+			});
+			// A parked session that never came back releases what it holds the way
+			// its own release --all would.
+			agentService.onParkedSessionExpired((agent, sessionCwd) =>
+				agentCommandHandler(
+					{
+						kind: 'release',
+						all: true,
+						...(sessionCwd === undefined ? {} : { sessionCwd }),
+					},
+					{
+						requestId: `parked-release-${randomUUID()}`,
+						signal: new AbortController().signal,
+						agent,
+					}
+				)
+			);
 			agentCliService = new AgentCliService({
 				socketPath: agentSocketPath,
-				handler: createAgentCommandRouter({
-					...(android ? { android } : {}),
-					agentSetup: () =>
-						agentSetupCheckService?.scan('', true) ??
-						Promise.reject(new Error('Agent setup checks are starting.')),
-					broker,
-					simulator: simulatorService,
-					slimming: slimmingService,
-					lanes: laneService,
-					agents: agentService,
-					supabase: supabaseService,
-					nativePlan: runNativePlan,
-					onSimulatorActivity: (udid) =>
-						simulatorIdleShutdownService?.recordActivity(udid),
-					idleShutdown: () => simulatorIdleShutdownService?.getState(),
-					simulatorInput: (input, signal, assertAccess) =>
-						nativeHostClient.sendSimulatorInput(input, signal, assertAccess),
-					recipes: {
-						list: () => recipeService?.getState().recipes ?? [],
-						get: (recipeId) => recipeService?.getRecipe(recipeId) ?? null,
-						run: (recipeId, udids) => {
-							if (!recipeService)
-								throw new Error('Recipe service is not available.');
-							return recipeService.runRecipe({
-								actionId: `agent-recipe-${randomUUID()}`,
-								recipeId,
-								targetUdids: [...udids],
-								concurrency: Math.min(4, udids.length),
-							});
-						},
-						cancel: (runId) => recipeService?.cancelRun(runId) ?? false,
-						status: (runId) => {
-							const runs = recipeService?.getState().runs ?? [];
-							return runId
-								? (runs.find((run) => run.id === runId) ?? null)
-								: runs;
-						},
-						needsBootedSimulator: (recipeId) => {
-							const recipe = recipeService?.getRecipe(recipeId);
-							return recipe ? recipeNeedsBootedSimulator(recipe) : false;
-						},
-					},
-				}),
+				handler: agentCommandHandler,
 				...(app.isPackaged
 					? {
 							readiness: async () => {

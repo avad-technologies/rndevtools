@@ -159,7 +159,10 @@ a private local socket.
   explicit release, and its lanes and claims until a day passes with no
   sign of it: no RN Devtools call, and no Codex thread update. A lane
   started from the desktop ends an hour after its Metro stops.
-  Supported session-end hooks release at once. Run `release --all` when the
+  Supported session-end hooks release at once. A Claude session that an
+  application runs through the Agent SDK pauses between turns instead: its
+  lane stays up for the user to look at, and everything it holds is released
+  if it does not resume within an hour. Run `release --all` when the
   task is finished unless the user wants the lanes left running.
 - **An unused Simulator shuts down and stays yours.** By default RN Devtools
   warns after 30 idle minutes and shuts it down five minutes later. Your lane or

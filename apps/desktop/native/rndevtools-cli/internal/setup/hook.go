@@ -260,10 +260,23 @@ func firstOperand(arguments []string) string {
 // SessionEndPayload is what both agents send a SessionEnd hook on stdin. The
 // session id names whose lanes and claims to release; cwd, the session's
 // working directory, lets the desktop also release what that session holds
-// under an MCP identity it shares with other sessions.
+// under an MCP identity it shares with other sessions. Reason is why it ended.
 type SessionEndPayload struct {
 	SessionID string `json:"session_id"`
 	Cwd       string `json:"cwd"`
+	Reason    string `json:"reason"`
+}
+
+// Resumable reports whether the session only paused. An application that runs
+// Claude Code through the Agent SDK ends the process between turns and resumes
+// the same session at the next message; the SDK marks its processes with
+// CLAUDE_AGENT_SDK_VERSION. A process stopped from outside reports the reason
+// "other", while a person leaving, clearing or switching a session, or logging
+// out, reports a reason of its own and is final.
+func (payload SessionEndPayload) Resumable(getenv func(string) string) bool {
+	return payload.SessionID != "" &&
+		payload.Reason == "other" &&
+		getenv("CLAUDE_AGENT_SDK_VERSION") != ""
 }
 
 // ReadSessionEnd parses a SessionEnd payload. Unparseable input yields an

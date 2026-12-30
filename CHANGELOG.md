@@ -12,6 +12,10 @@
   screen. RN Devtools blocks input meant for the old screen during restart.
   Background screen previews and `capture --wake=false` leave the Simulator
   and its idle timer alone. MCP tools that can wake it now disclose that.
+- Keep a lane when an app that runs Claude Code through the Agent SDK closes
+  its process between replies. The session's lanes, claims and local Supabase
+  stay held until it resumes, or for an hour, including across a desktop
+  restart. Its Simulator still shuts down when idle.
 - Search **Clean up** by name, runtime, UDID or paired device. Review disk
   estimates, sort by size and filter by 30, 60 or 90 days of inactivity.
   Suggestions exclude paired devices. Deletion requires confirmation and

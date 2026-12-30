@@ -337,6 +337,9 @@ Planning never invokes a provider's download or cleanup hook.
 
 ### Share a Simulator with an embedded viewer
 
+See [T3 Code, Claude Code and Codex](../../docs/AGENT_SIMULATOR_VIEWERS.md)
+for each client's device picker, agent settings and a live handoff test.
+
 Use the CLI bundled with the running desktop. In `rndevtools doctor`, check
 `result.laneFeatures.status` and `result.laneFeatures.worktreeConfig`. Use the
 0.3.0 desktop and its bundled CLI. The original 0.2.1 preview needs a manual
@@ -519,7 +522,8 @@ and [CLI v3 migration guide](https://supabase.com/docs/guides/local-development/
   becomes a request you approve.
 - **Holds and cleanup.** Stacks are held by lanes, agent sessions and your pins,
   like Simulators. One stops 60 s after its last holder releases it, 10 min after
-  a Claude Code holder's process has exited, or at once when its worktree is
+  a Claude Code holder's process has exited (a session an application runs through
+  the Agent SDK first gets an hour to resume), or at once when its worktree is
   deleted. A Codex holder keeps its hold until it releases it or its session-end
   hook runs, because an idle Codex chat is no proof that the session ended, and
   so does a holder known only by `RNDEVTOOLS_AGENT_SESSION_ID`, whose end RN
