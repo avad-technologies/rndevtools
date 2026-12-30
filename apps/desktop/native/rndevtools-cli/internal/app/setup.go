@@ -256,7 +256,10 @@ JSON payload on stdin.
                  pool at once; without it a Claude Code session's holds go
                  10 minutes after its process exits, and those of a Codex
                  session, or of one known only by RNDEVTOOLS_AGENT_SESSION_ID,
-                 stay until it releases them.
+                 stay until it releases them. A Claude Code session run by an
+                 application through the Agent SDK, which ends the process
+                 between turns, keeps everything until it resumes, or for an
+                 hour if it does not.
 
 Any other event exits 0 with a note on stderr: only a block exits 2.
 `
@@ -267,13 +270,15 @@ const maxSessionCwdLength = 1024
 // sessionEndReleaseCommand is release --all, plus the ending session's working
 // directory when the payload carries an absolute one. The desktop uses it to
 // release what the session holds under an MCP identity shared with other
-// sessions (Codex over MCP), matching those holds by directory.
-func sessionEndReleaseCommand(cwd string) json.RawMessage {
+// sessions (Codex over MCP), matching those holds by directory. For a session
+// that can resume, the desktop keeps the holds for a grace period instead.
+func sessionEndReleaseCommand(cwd string, resumable bool) json.RawMessage {
 	command := struct {
 		Kind       string `json:"kind"`
 		All        bool   `json:"all"`
 		SessionCwd string `json:"sessionCwd,omitempty"`
-	}{Kind: "release", All: true}
+		Resumable  bool   `json:"resumable,omitempty"`
+	}{Kind: "release", All: true, Resumable: resumable}
 	if filepath.IsAbs(cwd) && len(cwd) <= maxSessionCwdLength && !strings.ContainsRune(cwd, 0) {
 		command.SessionCwd = filepath.Clean(cwd)
 	}
@@ -284,7 +289,8 @@ func sessionEndReleaseCommand(cwd string) json.RawMessage {
 	return encoded
 }
 
-// runSessionEndHook releases the ending session's lanes and claims. The
+// runSessionEndHook releases the ending session's lanes and claims, or parks
+// them when the session can resume. The
 // session id comes from the payload (both agents send one); the environment
 // variables are a fallback. Nothing is fatal here: a hook that fails loudly on
 // exit helps nobody, so problems go to stderr and the exit status stays 0.
@@ -303,6 +309,7 @@ func runSessionEndHook(config Config) int {
 		}
 		agent = map[string]any{"kind": kind, "sessionId": payload.SessionID}
 	}
+	resumable := agent != nil && agent["kind"] == "claude" && payload.Resumable(getenv)
 	if agent == nil {
 		fmt.Fprintln(config.Stderr, "rndevtools hook session-end: no session id in the payload or environment; nothing to release")
 		return ExitSuccess
@@ -329,7 +336,7 @@ func runSessionEndHook(config Config) int {
 	response, err := localClient.Do(context.Background(), protocol.Request{
 		Protocol: protocol.Name,
 		ID:       requestID,
-		Command:  sessionEndReleaseCommand(payload.Cwd),
+		Command:  sessionEndReleaseCommand(payload.Cwd, resumable),
 		Agent:    agent,
 	})
 	if err != nil {

@@ -104,6 +104,10 @@ recovery message instead of misreading it, and an older CLI never sends it.
   only with `all: true`. The session-end hook sends the ending session's
   working directory so the desktop can release lanes and claims held under a
   shared MCP identity (Codex over MCP) by directory.
+- `release.resumable`: `true`, accepted only with `all: true`. The session-end
+  hook sends it for a Claude Code session whose host ended the process between
+  turns and can resume it; the desktop keeps the session's holds until it
+  resumes or an hour passes. The receipt then carries `parkedUntil`.
 - The `supabase` command kind: `{"kind":"supabase","operation":"up"|"down"|
   "ls"|"status"|"env"|"reset"|"log"|"destroy"}` with the optional fields
   `worktreePath` (absolute, 2..1024 bytes, no control characters), `stackId`

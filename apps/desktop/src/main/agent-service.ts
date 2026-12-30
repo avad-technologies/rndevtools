@@ -24,6 +24,7 @@ import {
 	type HolderLivenessInputs,
 	holderClockKey,
 	isSyntheticHolder,
+	PARKED_SESSION_GRACE_MS,
 	resolveDeviceHolds,
 	resolveHolderLiveness,
 	UNCONFIRMED_HOLD_IDLE_MS,
@@ -45,6 +46,7 @@ const HIDDEN_POLL_INTERVAL_MS = 60_000;
 const MAX_CLAIMS = 200;
 const MAX_TOUCHES = 1_000;
 const MAX_ACTIVITY = 1_000;
+const MAX_PARKED = 200;
 /**
  * How often recorded activity may reach the disk. The idle window it feeds
  * is a day long, so a minute's worth lost to a crash changes nothing.
@@ -69,6 +71,11 @@ function unseenKinds(
 	if (discovery.claude === 'unavailable') kinds.add('claude');
 	if (discovery.codex === 'unavailable') kinds.add('codex');
 	return kinds;
+}
+
+/** Only Claude sessions park. */
+function parkedKey(sessionId: string): string {
+	return agentSessionKey({ kind: 'claude', sessionId });
 }
 
 function errorText(error: unknown): string {
@@ -185,6 +192,52 @@ class AgentActivityStore {
 	}
 }
 
+const parkedSessionSchema = z.strictObject({
+	sessionId: z.string().min(1).max(128),
+	/** Where the session worked, which its final release is matched by. */
+	cwd: z.string().max(1_024).optional(),
+	parkedAt: z.number().int().nonnegative(),
+});
+type ParkedSession = z.infer<typeof parkedSessionSchema>;
+
+const storedParkedSchema = z.strictObject({
+	version: z.literal(1),
+	sessions: z.array(parkedSessionSchema).max(MAX_PARKED),
+});
+
+/**
+ * Claude sessions whose host ended their process between turns. Kept on disk
+ * so a desktop restart does not cut their grace period short.
+ */
+class ParkedSessionStore {
+	readonly #file: string;
+	#writeQueue: Promise<void> = Promise.resolve();
+
+	constructor(directory: string) {
+		this.#file = path.join(directory, 'parked.json');
+	}
+
+	async load(): Promise<ParkedSession[]> {
+		try {
+			const parsed = storedParkedSchema.safeParse(
+				JSON.parse(await readFile(this.#file, 'utf8'))
+			);
+			return parsed.success ? parsed.data.sessions : [];
+		} catch {
+			return [];
+		}
+	}
+
+	async save(sessions: readonly ParkedSession[]): Promise<void> {
+		const snapshot = `${JSON.stringify({ version: 1, sessions }, null, '\t')}\n`;
+		const write = this.#writeQueue.then(() =>
+			writeFileAtomic(this.#file, snapshot, 'parked')
+		);
+		this.#writeQueue = write.catch(() => undefined);
+		await write;
+	}
+}
+
 export type AgentLaneSource = () => readonly {
 	id: string;
 	simulatorUdid: string;
@@ -216,6 +269,12 @@ type AgentHolderSource = () => readonly {
 	holder: DeviceHolder;
 	directory?: string | undefined;
 }[];
+
+/** Releases everything a parked session holds once its grace period ends. */
+type ParkedSessionRelease = (
+	holder: DeviceHolder,
+	cwd: string | undefined
+) => Promise<unknown>;
 
 type AgentListener = (state: AgentState) => void;
 
@@ -254,6 +313,10 @@ export class AgentService {
 		string,
 		AgentSession & { updatedAt: number }
 	>();
+	readonly #parkedStore: ParkedSessionStore;
+	/** Parked sessions by `kind:sessionId`, oldest first. */
+	readonly #parked = new Map<string, ParkedSession>();
+	#releaseParked: ParkedSessionRelease | undefined;
 	/**
 	 * Abandonment clocks by `holderClockKey`: when each holder that a lane, a
 	 * claim, or another resource names was first noticed missing. In memory
@@ -294,6 +357,7 @@ export class AgentService {
 	}) {
 		this.#store = new AgentClaimStore(directory);
 		this.#activityStore = new AgentActivityStore(directory);
+		this.#parkedStore = new ParkedSessionStore(directory);
 		this.#lanes = lanes;
 		this.#holders = holders;
 		this.#discover = discover;
@@ -305,6 +369,9 @@ export class AgentService {
 	async start(): Promise<void> {
 		await this.#store.start();
 		this.#activity = await this.#activityStore.load();
+		for (const session of await this.#parkedStore.load()) {
+			this.#parked.set(parkedKey(session.sessionId), session);
+		}
 		await this.refresh();
 		// A quit that arrived while starting must not leave a poll behind.
 		if (this.#stopped) return;
@@ -440,12 +507,98 @@ export class AgentService {
 		this.#touch();
 	}
 
+	/** What releases a parked session's holds; none expires until it is set. */
+	onParkedSessionExpired(release: ParkedSessionRelease): void {
+		this.#releaseParked = release;
+	}
+
+	/**
+	 * Keeps everything a Claude session holds although its process is ending:
+	 * its host unloaded it between turns and can resume the same session.
+	 * Returns when the holds end if it does not come back.
+	 */
+	async parkSession(agent: DeviceHolder, cwd?: string): Promise<number> {
+		const key = agentSessionKey(agent);
+		const parkedAt = this.#now();
+		// Re-inserted, so insertion order stays oldest first for the bound.
+		this.#parked.delete(key);
+		this.#parked.set(key, {
+			sessionId: agent.sessionId,
+			...(cwd === undefined ? {} : { cwd }),
+			parkedAt,
+		});
+		if (this.#parked.size > MAX_PARKED) {
+			const oldest = this.#parked.keys().next().value;
+			if (oldest !== undefined) this.#parked.delete(oldest);
+		}
+		this.#touch();
+		await this.#parkedStore.save([...this.#parked.values()]);
+		return parkedAt + PARKED_SESSION_GRACE_MS;
+	}
+
+	/**
+	 * Forgets parked sessions that resumed, and releases what the others hold
+	 * once their grace period ends. A session's old process can still be listed
+	 * just after it parked, so only a process started later counts as resumed.
+	 * Nothing expires while Claude sessions cannot be seen.
+	 */
+	async #settleParkedSessions(): Promise<void> {
+		if (!this.#parked.size || this.#discovery.claude === 'unavailable') return;
+		const now = this.#now();
+		const expired: ParkedSession[] = [];
+		let changed = false;
+		for (const [key, parked] of this.#parked) {
+			const session = this.#sessions.find(
+				(candidate) => agentSessionKey(candidate) === key
+			);
+			const resumed =
+				session?.startedAt !== undefined && session.startedAt > parked.parkedAt;
+			const over = now - parked.parkedAt >= PARKED_SESSION_GRACE_MS;
+			if (!resumed && !over) continue;
+			// A resumed session without a registered process is known by its calls.
+			const active = session !== undefined || this.#recentClaude.has(key);
+			if (!resumed && !active) {
+				if (!this.#releaseParked) continue;
+				expired.push(parked);
+			}
+			this.#parked.delete(key);
+			changed = true;
+		}
+		if (!changed) return;
+		await this.#parkedStore.save([...this.#parked.values()]);
+		for (const { sessionId, cwd } of expired) {
+			// Not awaited: a lane's stop waits for its Metro to exit, and one slow
+			// to go must not hold up discovery. What it leaves behind falls to the
+			// session's abandonment clock.
+			void this.#releaseParked?.({ kind: 'claude', sessionId }, cwd).catch(
+				() => undefined
+			);
+		}
+	}
+
+	/** Live sessions, plus Claude ones known only by recent calls or parked. */
 	#activeSessions(now: number): AgentSession[] {
-		if (!this.#recentClaude.size) return this.#sessions;
+		if (!this.#recentClaude.size && !this.#parked.size) return this.#sessions;
 		const sessions = [...this.#sessions];
-		for (const session of this.#recentClaude.values()) {
-			if (now - session.updatedAt < DEVICE_HOLD_GRACE_MS)
+		const listed = new Set(sessions.map(agentSessionKey));
+		for (const [key, session] of this.#recentClaude) {
+			if (now - session.updatedAt < DEVICE_HOLD_GRACE_MS) {
 				sessions.push(session);
+				listed.add(key);
+			}
+		}
+		for (const [key, { sessionId, parkedAt }] of this.#parked) {
+			if (listed.has(key) || now - parkedAt >= PARKED_SESSION_GRACE_MS)
+				continue;
+			// Without its directory: a parked session keeps what it holds, but
+			// does not keep a local database running by having worked there.
+			sessions.push({
+				kind: 'claude',
+				sessionId,
+				title: `claude ${sessionId.slice(0, 8)}`,
+				status: 'parked',
+				updatedAt: parkedAt,
+			});
 		}
 		return sessions;
 	}
@@ -573,6 +726,7 @@ export class AgentService {
 			}
 			this.#discovered = true;
 			this.#runHolderClocks(unseenKinds(result));
+			await this.#settleParkedSessions();
 			await this.#expireAbandonedClaims();
 			this.#pruneTouches();
 			await this.#saveActivity(false);
@@ -708,7 +862,8 @@ export class AgentService {
 			return false;
 		}
 		try {
-			return this.#namedHolders().length > 0;
+			// A parked session may hold only what is not named here.
+			return this.#parked.size > 0 || this.#namedHolders().length > 0;
 		} catch {
 			// This runs on the timer, outside the refresh's own catch: a holder
 			// source that throws must not escape it. Poll anyway, at this slow

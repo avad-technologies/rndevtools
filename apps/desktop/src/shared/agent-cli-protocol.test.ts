@@ -312,6 +312,15 @@ describe('agent CLI protocol', () => {
 		expect(message?.join(' ')).not.toMatch(/worktreePath and udid/);
 	});
 
+	it('accepts a resumable release only as true and with all', () => {
+		const release = (fields: Record<string, unknown>) =>
+			agentCliRequestSchema.safeParse(request({ kind: 'release', ...fields }))
+				.success;
+		expect(release({ all: true, resumable: true })).toBe(true);
+		expect(release({ all: true, resumable: false })).toBe(false);
+		expect(release({ udid: UDID, resumable: true })).toBe(false);
+	});
+
 	it('accepts a release sessionCwd only with all, absolute and bounded', () => {
 		const release = (fields: Record<string, unknown>) =>
 			agentCliRequestSchema.safeParse(request({ kind: 'release', ...fields }))

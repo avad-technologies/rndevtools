@@ -3294,6 +3294,42 @@ describe('agent command router', () => {
 			return { port, stops };
 		}
 
+		it('a resumable release --all parks a Claude session and releases nothing', async () => {
+			const { dependencies } = fixture();
+			const { port, operations } = agentsPort();
+			const me = { kind: 'claude' as const, sessionId: 'claude-1' };
+			port
+				.getState()
+				.claims.push({ simulatorUdid: UDID, ...me, claimedAt: now });
+			const parkSession = vi.fn(async () => now + 1);
+			const handler = createAgentCommandRouter({
+				...dependencies,
+				agents: { ...port, parkSession },
+			});
+			const command = {
+				kind: 'release',
+				all: true,
+				sessionCwd: '/Users/dev/app',
+				resumable: true,
+			} as const;
+			expect(await handler(command, { ...context, agent: me })).toMatchObject({
+				releasedClaims: [],
+				stoppedLanes: [],
+				parkedUntil: now + 1,
+			});
+			expect(parkSession).toHaveBeenCalledWith(me, '/Users/dev/app');
+			expect(operations).toEqual([]);
+
+			// Another kind of agent, or a shared identity, releases as before.
+			for (const agent of [
+				{ kind: 'codex' as const, sessionId: 'codex-1' },
+				{ kind: 'claude' as const, sessionId: 'mcp-shared' },
+			]) {
+				await handler(command, { ...context, agent });
+			}
+			expect(parkSession).toHaveBeenCalledTimes(1);
+		});
+
 		it('release --all reports failed stops as errors and slow ones as pending, within 2 s and detached from the request', async () => {
 			const { dependencies } = fixture();
 			const { port, operations } = agentsPort();

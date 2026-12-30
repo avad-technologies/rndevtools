@@ -340,12 +340,22 @@ const agentCliCommandSchema = z.discriminatedUnion('kind', [
 			 * only by this directory lying inside them, never by the id alone.
 			 */
 			sessionCwd: absolutePathSchema.optional(),
+			/**
+			 * Sent with `all` by the session-end hook when a host application
+			 * ended the agent's process but can resume the same session. The
+			 * session is parked: it keeps what it holds until it resumes, or until
+			 * the parked grace period ends and everything is released.
+			 */
+			resumable: z.literal(true).optional(),
 		})
 		.refine((value) => Boolean(value.udid) !== Boolean(value.all), {
 			message: 'release takes exactly one of udid or all.',
 		})
 		.refine((value) => value.sessionCwd === undefined || value.all === true, {
 			message: 'release takes sessionCwd only with all.',
+		})
+		.refine((value) => value.resumable === undefined || value.all === true, {
+			message: 'release takes resumable only with all.',
 		}),
 	z
 		.strictObject({
@@ -561,6 +571,8 @@ export type AgentReleaseAllResult = {
 	/** Stacks whose hold this release dropped, when local Supabase is available. */
 	releasedStacks?: string[];
 	pendingStops?: string[];
+	/** The session is parked, nothing was released, and its holds end then. */
+	parkedUntil?: number;
 	errors: string[];
 	next?: string;
 };

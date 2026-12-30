@@ -15,7 +15,9 @@ import type { Lane } from './lane-protocol';
  * device, not states of their own: a lane whose Metro died still holds it. A
  * hold whose holder has gone away (its agent session exited) is **abandoned**
  * and still enforced until its releaseAt, {@link DEVICE_HOLD_GRACE_MS} after
- * a confirmed exit, when the desktop releases it. Codex recency is not
+ * a confirmed exit, when the desktop releases it. A session whose host only
+ * unloaded it between turns is **parked**: it counts as live for
+ * {@link PARKED_SESSION_GRACE_MS}, or until it resumes. Codex recency is not
  * exit evidence, and nothing can see a holder of kind other at all, so such
  * a holder is **unconfirmed** rather than gone: its hold stays while the
  * session keeps showing activity, and releases
@@ -30,6 +32,16 @@ import type { Lane } from './lane-protocol';
 
 /** How long an abandoned hold survives before the desktop releases it. */
 export const DEVICE_HOLD_GRACE_MS = 10 * 60 * 1_000;
+
+/**
+ * How long everything a parked session holds is kept. A host application that
+ * runs Claude Code through the Agent SDK ends its process between turns and
+ * resumes the same session at the next message, so that exit is not the end of
+ * the session. Longer than the default idle Simulator shutdown, which already
+ * turns off a device nobody uses, and short enough that a finished
+ * conversation does not keep a device out of the pool.
+ */
+export const PARKED_SESSION_GRACE_MS = 60 * 60 * 1_000;
 
 /**
  * How long a hold whose session nothing can confirm (Codex, other) survives

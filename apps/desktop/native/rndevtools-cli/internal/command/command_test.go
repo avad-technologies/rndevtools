@@ -103,6 +103,8 @@ func TestReleaseAcceptsSessionCwdOnlyWithAll(t *testing.T) {
 		`{"kind":"release","all":true,"sessionCwd":"/Users/dev/app"}`,
 		`{"kind":"release","all":true,"sessionCwd":"/` + strings.Repeat("a", 1023) + `"}`,
 		`{"kind":"release","all":true}`,
+		`{"kind":"release","all":true,"resumable":true}`,
+		`{"kind":"release","all":true,"sessionCwd":"/Users/dev/app","resumable":true}`,
 	} {
 		if err := Validate(json.RawMessage(accepted), protocol.CommandRelease); err != nil {
 			t.Fatalf("%s: %v", accepted, err)
@@ -113,6 +115,9 @@ func TestReleaseAcceptsSessionCwdOnlyWithAll(t *testing.T) {
 		encoded string
 	}{
 		{protocol.CommandRelease, `{"kind":"release","sessionCwd":"/Users/dev/app"}`},
+		{protocol.CommandRelease, `{"kind":"release","all":true,"resumable":false}`},
+		{protocol.CommandRelease, `{"kind":"release","udid":"` + testUDID + `","resumable":true}`},
+		{protocol.CommandClaim, `{"kind":"claim","udid":"` + testUDID + `","resumable":true}`},
 		{protocol.CommandRelease, `{"kind":"release","udid":"` + testUDID + `","sessionCwd":"/Users/dev/app"}`},
 		{protocol.CommandRelease, `{"kind":"release","udid":"` + testUDID + `","all":true,"sessionCwd":"/Users/dev/app"}`},
 		{protocol.CommandRelease, `{"kind":"release","all":false,"sessionCwd":"/Users/dev/app"}`},

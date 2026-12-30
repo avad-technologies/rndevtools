@@ -85,6 +85,9 @@ or establish which tools an already-running Claude/Codex chat has loaded.
 
 ## Embedded Simulator viewers
 
+See [T3 Code, Claude Code and Codex](AGENT_SIMULATOR_VIEWERS.md) for the
+viewer settings, device identifiers and a prompt to use with a running lane.
+
 To install MCP, skills and guidance without changing shell hooks or command
 rules, run `rndevtools setup --agents codex,claude --no-hook`. An existing
 disabled registration stays disabled. Use **Repair Codex connection** in

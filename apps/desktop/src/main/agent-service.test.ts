@@ -6,6 +6,7 @@ import type { AgentSession } from '../shared/agent-protocol';
 import {
 	DEVICE_HOLD_GRACE_MS,
 	type DeviceHolder,
+	PARKED_SESSION_GRACE_MS,
 	UNCONFIRMED_HOLD_IDLE_MS,
 } from '../shared/device-hold';
 import type { Lane } from '../shared/lane-protocol';
@@ -326,6 +327,84 @@ describe('AgentService', () => {
 		service.noteSessionActivity({ ...holder, sessionId: 'somebody-else' });
 		await service.refresh();
 		expect(service.getState().claims).toEqual([]);
+	});
+
+	describe('a session its host ended between turns', () => {
+		const holder = { kind: 'claude', sessionId: 'claude-1' } as const;
+		let released: [DeviceHolder, string | undefined][];
+		beforeEach(async () => {
+			released = [];
+			service.onParkedSessionExpired(async (agent, cwd) => {
+				released.push([agent, cwd]);
+			});
+			await service.runOperation({
+				kind: 'agent.claim',
+				simulatorUdid: B,
+				agent: holder,
+			});
+		});
+
+		it('keeps its holds past the exit grace period and then releases once', async () => {
+			expect(await service.parkSession(holder, '/Users/dev/app')).toBe(
+				clock + PARKED_SESSION_GRACE_MS
+			);
+			// The process is still listed for a moment after its hook ran.
+			await service.refresh();
+			sessions = [];
+			await service.refresh();
+			clock += PARKED_SESSION_GRACE_MS - 1;
+			await service.refresh();
+			expect(service.holds().get(B)).toMatchObject({ holderLive: true });
+			expect(service.getState().sessions).toEqual([
+				expect.objectContaining({ ...holder, status: 'parked' }),
+			]);
+			expect(released).toEqual([]);
+			clock += 1;
+			await service.refresh();
+			await service.refresh();
+			expect(released).toEqual([[holder, '/Users/dev/app']]);
+			expect(service.getState().claims).toEqual([]);
+		});
+
+		it('forgets the pause when the session resumes, so a later exit counts afresh', async () => {
+			await service.parkSession(holder);
+			sessions = [];
+			await service.refresh();
+			clock += PARKED_SESSION_GRACE_MS / 2;
+			sessions = [{ ...holder, title: 'back', pid: 43, startedAt: clock }];
+			await service.refresh();
+			clock += PARKED_SESSION_GRACE_MS;
+			await service.refresh();
+			expect(released).toEqual([]);
+			sessions = [];
+			await service.refresh();
+			expect(service.holds().get(B)).toMatchObject({
+				holderLive: false,
+				releaseAt: clock + DEVICE_HOLD_GRACE_MS,
+			});
+		});
+
+		it('keeps the pause across a desktop restart', async () => {
+			await service.parkSession(holder, '/Users/dev/app');
+			sessions = [];
+			await service.stop();
+			clock += PARKED_SESSION_GRACE_MS - 1;
+			service = new AgentService({
+				directory: root,
+				lanes: () => [],
+				discover: async () => ({ sessions, claude: 'ok', codex: 'ok' }),
+				pollIntervalMs: 60_000,
+				now: () => clock,
+			});
+			service.onParkedSessionExpired(async (agent, cwd) => {
+				released.push([agent, cwd]);
+			});
+			await service.start();
+			expect(service.holds().get(B)).toMatchObject({ holderLive: true });
+			clock += 1;
+			await service.refresh();
+			expect(released).toEqual([[holder, '/Users/dev/app']]);
+		});
 	});
 
 	it('lets PID discovery take over a previously unlisted caller without duplicating it', async () => {
