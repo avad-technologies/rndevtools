@@ -384,7 +384,7 @@ describe('createNetworkPlugin', () => {
 		expect(methodGetter).toHaveBeenCalledTimes(1);
 		expect(diagnostics.getEvents()[0]).toEqual(
 			expect.objectContaining({
-				method: 'GET',
+				method: 'Unknown',
 				requestProjectionComplete: false,
 				simulationProfileId: 'none',
 			}),
@@ -576,7 +576,7 @@ describe('createNetworkPlugin', () => {
 		expect(trapCalls).toEqual(['get:method']);
 		expect(diagnostics.getEvents()[0]).toEqual(
 			expect.objectContaining({
-				method: 'GET',
+				method: 'Unknown',
 				requestProjectionComplete: false,
 			}),
 		);
@@ -3419,7 +3419,7 @@ describe('network presentation model', () => {
 				networkEvent({ state: 'aborted', status: undefined }),
 				'errors',
 			),
-		).toBe(true);
+		).toBe(false);
 		expect(matchesNetworkSegment(networkEvent(), 'errors')).toBe(false);
 		expect(
 			matchesNetworkSegment(networkEvent({ durationMs: 1200 }), 'slow'),

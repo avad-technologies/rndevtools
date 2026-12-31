@@ -134,6 +134,8 @@ export {
 	type NetworkEvent,
 	type NetworkEventState,
 	type NetworkFetchInstrumentationOptions,
+	type NetworkObservation,
+	type NetworkOutcome,
 	type NetworkPlugin,
 	type NetworkPluginOptions,
 	type NetworkSimulationState,

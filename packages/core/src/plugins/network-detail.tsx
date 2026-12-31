@@ -78,6 +78,108 @@ function HeaderRows({
 	);
 }
 
+// The same immutable projection supplies both the disclosure and the share
+// sheet. No event object, private identifiers or transport input crosses it.
+export function ObservedRequestDetail({
+	event,
+	listTitle,
+	onBack,
+	canShare,
+	actions,
+	pluginId,
+}: {
+	event: NetworkEvent;
+	listTitle: string;
+	onBack: () => void;
+	canShare: () => boolean;
+	actions: DevToolsActionServices;
+	pluginId: string;
+}) {
+	const status = networkStatusPresentation(event);
+	const fields = {
+		Operation: networkEventLabel(event).label,
+		Method: event.method,
+		Status: detailStatusText(event),
+		...(event.observation?.attempt
+			? { Attempt: String(event.observation.attempt) }
+			: {}),
+		...(event.error ? { Failure: event.error } : {}),
+		...(event.state === 'pending'
+			? {}
+			: { Duration: formatNetworkDuration(event.durationMs) }),
+	};
+	const preview = () => {
+		const message = Object.entries(fields)
+			.map(([name, value]) => `${name}: ${value}`)
+			.join('\n');
+		void actions.run({
+			pluginId,
+			label: 'Share request summary',
+			confirmation: {
+				title: 'Share these fields?',
+				message,
+				confirmLabel: 'Share',
+			},
+			action: () => {
+				if (canShare()) shareDiagnosticContent({ message });
+			},
+		});
+	};
+	const note =
+		'Only the fields above can be shared. URLs, headers, bodies and error messages are excluded.';
+	const header = `Started ${formatNetworkClock(event.startedAt)}`;
+	return (
+		<PanelShell onBack={onBack} backLabel={listTitle} title="Request">
+			{Platform.OS === 'ios' ? (
+				<Host style={{ flex: 1 }}>
+					<List modifiers={[listStyle('insetGrouped')]}>
+						<Section title={header} footer={<UIText>{note}</UIText>}>
+							{Object.entries(fields).map(([key, value]) => (
+								<LabeledContent key={key} label={key}>
+									<UIText
+										modifiers={
+											key === 'Status'
+												? [foregroundStyle(statusColor(status.tone))]
+												: []
+										}
+									>
+										{value}
+									</UIText>
+								</LabeledContent>
+							))}
+						</Section>
+						<Section>
+							<Button
+								label="Preview share"
+								onPress={preview}
+								testID="devtools-network-preview"
+							/>
+						</Section>
+					</List>
+				</Host>
+			) : (
+				<AndroidPanelScroll>
+					<AndroidPanelSection title={header} footer={note}>
+						{Object.entries(fields).map(([key, value]) => (
+							<AndroidPanelRow
+								key={key}
+								label={key}
+								value={value}
+								tone={
+									key === 'Status' && status.tone !== 'info'
+										? status.tone
+										: 'default'
+								}
+							/>
+						))}
+					</AndroidPanelSection>
+					<AndroidPanelRow label="Preview share" onPress={preview} />
+				</AndroidPanelScroll>
+			)}
+		</PanelShell>
+	);
+}
+
 export function NetworkEventDetail({
 	actions,
 	captureReplaySession,

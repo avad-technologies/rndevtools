@@ -33,7 +33,7 @@ import {
 	presentationDragIndicator,
 	scrollContentBackground,
 } from '@expo/ui/swift-ui/modifiers';
-import { useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import {
 	type ColorValue,
 	Modal,
@@ -146,7 +146,15 @@ export function ToolsSheet({
 			),
 		}))
 		.filter((section) => section.plugins.length > 0);
+	const nestedBack = useRef<(() => void) | null>(null);
+	const registerBackHandler = useCallback((handler: () => void) => {
+		nestedBack.current = handler;
+		return () => {
+			if (nestedBack.current === handler) nestedBack.current = null;
+		};
+	}, []);
 	const panelProps = {
+		registerBackHandler,
 		onBack,
 		onClose,
 		presentationMode: 'sheet' as const,
@@ -166,7 +174,9 @@ export function ToolsSheet({
 		return (
 			<Modal
 				animationType="slide"
-				onRequestClose={onClose}
+				onRequestClose={() =>
+					selectedPlugin ? (nestedBack.current ?? onBack)() : onClose()
+				}
 				presentationStyle="overFullScreen"
 				statusBarTranslucent
 				transparent

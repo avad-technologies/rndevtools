@@ -361,8 +361,7 @@ describe('NetworkPanel', () => {
 		const { diagnostics, dispose } = await seededDiagnostics();
 		await render(<diagnostics.plugin.Panel {...panelProps(createActions())} />);
 
-		// The native search field does not survive the detail round trip, so the
-		// list must come back unfiltered rather than behind an empty search box.
+		// The native field stays mounted across detail navigation.
 		await fireEvent.changeText(
 			screen.getByTestId('devtools-network-search'),
 			'items',
@@ -376,6 +375,12 @@ describe('NetworkPanel', () => {
 
 		await fireEvent.press(screen.getByTestId('devtools-panel-back'));
 		expect(screen.getByTestId('devtools-network-search')).toBeOnTheScreen();
+		expect(screen.queryByTestId('devtools-network-row-2')).toBeNull();
+		expect(screen.queryByTestId('devtools-network-hide-system')).toBeNull();
+		await fireEvent.changeText(
+			screen.getByTestId('devtools-network-search'),
+			'',
+		);
 		await fireEvent.press(screen.getByTestId('devtools-network-hide-system'));
 		expect(screen.getByTestId('devtools-network-row-2')).toBeOnTheScreen();
 
@@ -487,7 +492,7 @@ describe('NetworkPanel', () => {
 			within(screen.getByTestId('devtools-network-clear')).getByRole('button'),
 		);
 
-		expect(await screen.findByText('No requests')).toBeOnTheScreen();
+		expect(await screen.findByText('Requests cleared')).toBeOnTheScreen();
 		expect(actions.run).toHaveBeenCalledWith(
 			expect.objectContaining({
 				pluginId: 'network',

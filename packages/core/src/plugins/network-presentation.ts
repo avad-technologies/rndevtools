@@ -14,7 +14,7 @@ import {
 	parseNetworkUrl,
 } from './network-capture';
 
-export type NetworkSegment = 'all' | 'supabase' | 'errors' | 'slow';
+export type NetworkSegment = 'all' | 'supabase' | 'errors' | 'slow' | 'unknown';
 
 /**
  * The fields request classification actually needs. The on-device `NetworkEvent`
@@ -104,6 +104,8 @@ export function networkEventLabel(event: NetworkEvent): {
 	label: string;
 	sourceKind?: 'rest' | 'edge function' | 'storage' | 'auth';
 } {
+	if (event.observation)
+		return { label: event.observation.operation ?? 'Other request' };
 	const parsed = parseNetworkUrl(event.url);
 	const segments = parsed.pathname.split('/').filter(Boolean);
 	const last = segments.at(-1);
@@ -144,11 +146,40 @@ export function isSupabaseNetworkEvent(
 	);
 }
 
+function hasUnknownStatus(event: ClassifiableNetworkRequest): boolean {
+	return (
+		event.state === 'success' &&
+		(event.status === undefined ||
+			!Number.isInteger(event.status) ||
+			event.status < 100 ||
+			event.status > 599)
+	);
+}
+
+function groupingKey(event: NetworkEvent): string | undefined {
+	if (event.method === 'Unknown' || hasUnknownStatus(event)) return;
+	if (event.observation) {
+		if (!event.observation.operation || event.observation.attempt !== undefined)
+			return;
+		return `${event.method}\0${event.observation.operation}`;
+	}
+	if (
+		!event.url ||
+		event.url.startsWith('[') ||
+		UNSAFE_REPLAY_MARKER.test(event.url) ||
+		parseNetworkUrl(event.url).host.endsWith('.invalid') ||
+		isSystemNetworkEvent(event)
+	)
+		return;
+	return `${event.method}\0${event.url}`;
+}
+
 function isFailedNetworkEvent(event: ClassifiableNetworkRequest): boolean {
 	return (
 		event.state === 'error' ||
-		event.state === 'aborted' ||
-		(event.status ?? 0) >= 400
+		(event.state === 'success' &&
+			!hasUnknownStatus(event) &&
+			(event.status ?? 0) >= 400)
 	);
 }
 
@@ -208,7 +239,8 @@ export function summarizeNetworkInsights(
 	const insights: NetworkInsight[] = [];
 	const duplicateCounts = new Map<string, number>();
 	for (const event of completed) {
-		const key = `${event.method}\0${event.url}`;
+		const key = groupingKey(event);
+		if (!key) continue;
 		duplicateCounts.set(key, (duplicateCounts.get(key) ?? 0) + 1);
 	}
 	const duplicateCount = [...duplicateCounts.values()].reduce(
@@ -282,7 +314,11 @@ export function summarizeNetworkInsights(
 export function networkReplayBlockReason(
 	event: NetworkEvent,
 ): string | undefined {
-	if (event.requestProjectionComplete !== true) {
+	if (
+		event.observation ||
+		event.method === 'Unknown' ||
+		event.requestProjectionComplete !== true
+	) {
 		return 'The complete original request was not retained, so this request cannot be re-sent safely.';
 	}
 	if (event.captureTransport !== 'global-fetch') {
@@ -364,6 +400,7 @@ export function matchesNetworkSegment(
 	segment: NetworkSegment,
 ): boolean {
 	if (segment === 'supabase') return isSupabaseNetworkEvent(event);
+	if (segment === 'unknown') return hasUnknownStatus(event);
 	if (segment === 'errors') return isFailedNetworkEvent(event);
 	if (segment === 'slow') {
 		return (
@@ -394,8 +431,8 @@ export function collapseNetworkEvents(
 		const previous = collapsed.at(-1);
 		if (
 			previous &&
-			previous.event.method === event.method &&
-			previous.event.url === event.url &&
+			groupingKey(event) !== undefined &&
+			groupingKey(previous.event) === groupingKey(event) &&
 			previous.event.status === event.status &&
 			previous.event.state === event.state
 		) {
@@ -420,6 +457,8 @@ export function summarizeNetworkEvents(
 	const window =
 		minutes < 60 ? `Last ${minutes} min` : `Last ${Math.ceil(minutes / 60)} hr`;
 	const failed = events.filter(isFailedNetworkEvent).length;
+	const unknown = events.filter(hasUnknownStatus).length;
+	const cancelled = events.filter((event) => event.state === 'aborted').length;
 	const bytes = events.reduce(
 		(total, event) =>
 			total + (event.requestSizeBytes ?? 0) + (event.responseSizeBytes ?? 0),
@@ -430,6 +469,8 @@ export function summarizeNetworkEvents(
 		`${events.length} request${events.length === 1 ? '' : 's'}`,
 	];
 	if (failed > 0) parts.push(`${failed} failed`);
+	if (unknown > 0) parts.push(`${String(unknown)} unknown`);
+	if (cancelled > 0) parts.push(`${String(cancelled)} cancelled`);
 	if (bytes > 0) parts.push(formatNetworkBytes(bytes));
 	return parts.join(' · ');
 }
@@ -451,10 +492,11 @@ export function networkStatusPresentation(event: NetworkEvent): {
 			tone: 'danger',
 		};
 	}
+	if (hasUnknownStatus(event)) return { text: 'Unknown', tone: 'info' };
 	const status = event.status ?? 0;
 	if (status >= 500) return { text: String(status), tone: 'danger' };
 	if (status >= 400) return { text: String(status), tone: 'warning' };
-	return { text: event.status ? String(event.status) : 'OK', tone: 'success' };
+	return { text: String(status), tone: 'success' };
 }
 
 function hostToken(host: string): string | undefined {
@@ -469,10 +511,11 @@ export { formatNetworkDuration };
 
 export function networkRowSubtitle(event: NetworkEvent): string {
 	const parsed = parseNetworkUrl(event.url);
-	const source =
-		networkEventLabel(event).sourceKind ??
-		hostToken(parsed.host) ??
-		event.source;
+	const source = event.observation
+		? event.source
+		: (networkEventLabel(event).sourceKind ??
+			hostToken(parsed.host) ??
+			event.source);
 	const tokens = [source];
 	if (event.state === 'pending') {
 		tokens.push('pending');
@@ -519,7 +562,7 @@ export function prettyNetworkBody(body: string): string {
 export function detailStatusText(event: NetworkEvent): string {
 	if (event.state === 'pending') return 'Pending…';
 	if (event.state === 'aborted') return 'Aborted';
-	if (event.status === undefined) {
+	if (hasUnknownStatus(event) || event.status === undefined) {
 		return event.state === 'error' ? 'Failed' : 'Unknown';
 	}
 	return event.status === 200 ? '200 OK' : String(event.status);
@@ -577,6 +620,8 @@ function projectCurlHeaders(
 }
 
 export function buildCurlCommand(event: NetworkEvent): string {
+	if (event.observation || event.method === 'Unknown')
+		return 'Original request unavailable';
 	const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 	let omitted = 0;
 	const boundedMethod =

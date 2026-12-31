@@ -82,6 +82,8 @@ export type DevToolsPillQuickAction = {
 };
 
 export type DevToolsPanelProps = {
+	/** Panels with nested navigation may consume Android Back before returning home. */
+	registerBackHandler?: (handler: () => void) => () => void;
 	onBack: () => void;
 	onClose: () => void;
 	presentationMode: DevToolsPresentationMode;
