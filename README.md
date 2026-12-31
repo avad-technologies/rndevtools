@@ -4,22 +4,22 @@
 
 A desktop workspace for React Native diagnostics, iOS Simulators, Android emulators, and parallel development across git worktrees.
 
-**[Download the macOS preview](https://github.com/avad-technologies/rndevtools/releases/download/desktop-v0.3.1/RN-Devtools-0.3.1-arm64.dmg)** · Apple silicon · Version 0.3.1
+**[Download the macOS preview](https://github.com/avad-technologies/rndevtools/releases/download/desktop-v0.4.0/RN-Devtools-0.4.0-arm64.dmg)** · Apple silicon · Version 0.4.0
 
-Signed and notarized. No HeroUI account or license is needed to run the app. [Release notes and checksums](https://github.com/avad-technologies/rndevtools/releases/tag/desktop-v0.3.1).
+Signed and notarized. No HeroUI account or license is needed to run the app. [Release notes and checksums](https://github.com/avad-technologies/rndevtools/releases/tag/desktop-v0.4.0).
 
 ![RN Devtools Simulator fleet and worktree lanes](docs/images/simulator-fleet.png)
 
 ## Features
 
-The 0.3.0 desktop adds Android and in-app updates. If you have the original
+Version 0.3.0 added Android and in-app updates. If you have the original
 0.2.1 preview, install a new DMG manually to get the updater.
 
 - **Android emulators.** Start a local virtual device, install a development APK, and control it from the desktop, CLI or MCP. Each worktree has its own emulator and Metro port.
 - **Desktop updates.** Click **Update available** at the bottom left to verify and install a new release.
 - **Parallel Simulator lanes.** Give each worktree its own Simulator and Metro port. Reuse native builds when fingerprints match.
 - **Simulators return to the pool.** By default, releasing the last lane or claim shuts the Simulator down after 30 seconds. Holds from sessions that have gone quiet for a day are released.
-- **Simulator management in the next preview.** RN Devtools warns after 30 idle minutes and shuts the Simulator down five minutes later. The lane stays available. Keep a device awake for an hour or indefinitely. [Clean up](apps/desktop/README.md#managing-your-simulator-pool) finds old Simulators for review and lets you protect the ones you want to keep.
+- **Idle warnings and safer cleanup.** RN Devtools warns after 30 idle minutes and shuts the Simulator down five minutes later. The lane stays available. Keep a device awake for an hour or indefinitely. [Clean up](apps/desktop/README.md#managing-your-simulator-pool) finds old Simulators for review and lets you protect the ones you want to keep.
 - **Local Supabase per worktree.** Run Postgres, REST, Auth, Storage, Realtime, and Functions locally without Docker. Inspect services, logs, and migrations. This integration is alpha.
 - **Connected app diagnostics.** Inspect network requests, console output, storage, React Query, Zustand, navigation, performance, environment, and components.
 - **Simulator automation.** Control apps, deep links, and permissions; capture screenshots and recordings; run recipes through the desktop app, bundled CLI, or MCP.

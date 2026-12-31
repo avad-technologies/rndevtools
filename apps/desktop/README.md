@@ -341,8 +341,8 @@ See [T3 Code, Claude Code and Codex](../../docs/AGENT_SIMULATOR_VIEWERS.md)
 for each client's device picker, agent settings and a live handoff test.
 
 Use the CLI bundled with the running desktop. In `rndevtools doctor`, check
-`result.laneFeatures.status` and `result.laneFeatures.worktreeConfig`. Use the
-0.3.0 desktop and its bundled CLI. The original 0.2.1 preview needs a manual
+`result.laneFeatures.status` and `result.laneFeatures.worktreeConfig`. Use
+version 0.3.0 or later and its bundled CLI. The original 0.2.1 preview needs a manual
 DMG upgrade before the desktop can offer updates.
 
 1. Run `rndevtools agents` and `rndevtools lane --operation ls`. To observe an

@@ -9,7 +9,7 @@ checkout of this repository. You can also run it from Terminal.
 bash scripts/setup-macos.sh
 ```
 
-The script downloads the 0.3.1 GitHub preview, checks the app version and
+The script downloads the 0.4.0 GitHub preview, checks the app version and
 publisher’s signature, and confirms Gatekeeper acceptance. It installs a new
 copy in `~/Applications` or upgrades an older publisher-signed copy in its
 existing location. It reuses a copy at the same or a newer version. Use
@@ -115,7 +115,7 @@ and sign in to Codex CLI with ChatGPT or Claude Code with Claude.ai to use the
 ## Prove two independent lanes
 
 The 0.2.1 preview predates worktree settings and read-only lane status.
-Use the 0.3.0 desktop and its bundled CLI for the workflow below. Confirm
+Use version 0.3.0 or later and its bundled CLI for the workflow below. Confirm
 `result.laneFeatures` in `rndevtools doctor`. See the
 [lane setup guide](../apps/desktop/README.md#app-configuration-for-lanes)
 for dynamic Expo projects and sharing a Simulator with an embedded viewer.
