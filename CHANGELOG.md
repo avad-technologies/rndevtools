@@ -1,6 +1,6 @@
 # Changelog
 
-## Desktop, unreleased
+## Desktop 0.4.0 preview
 
 - By default, RN Devtools warns after 30 minutes of inactivity and shuts
   the Simulator down five minutes later. The lane, Metro and claim stay
