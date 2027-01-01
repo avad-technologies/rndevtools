@@ -1,6 +1,6 @@
 import type { Image } from '@expo/ui/swift-ui';
 import type { ComponentProps, ComponentType } from 'react';
-import type { ColorValue } from 'react-native';
+import type { ColorValue, ImageSourcePropType } from 'react-native';
 
 export type DevToolsPresentationMode = 'sheet' | 'window' | 'pill';
 
@@ -93,7 +93,19 @@ export type DevToolsPanelProps = {
 	actions: DevToolsActionServices;
 };
 
+export type DevToolsRecording = {
+	/** A stable timer string while active, null when idle. */
+	getSnapshot: () => string | null;
+	subscribe: (listener: () => void) => () => void;
+	stop: () => void;
+};
+
 export type DevToolsPluginMetadata = {
+	recording?: DevToolsRecording;
+	/** Additional search terms for the sheet and window. */
+	aliases?: readonly string[];
+	/** Compact, host-projected value for this row (for example, a failure count). */
+	status?: string;
 	id: string;
 	title: string;
 	description: string;
@@ -132,6 +144,7 @@ export type DevToolsPluginWithPillQuickAction = DevToolsPlugin & {
 };
 
 export type DevToolsHomeStatusRow = {
+	featured?: boolean;
 	id: string;
 	label: string;
 	value: string;
@@ -143,9 +156,24 @@ export type DevToolsHomeStatusRow = {
 	onPressPluginId?: string;
 };
 
+export type DevToolsBranding = {
+	/** Optional local artwork. Hosts that omit it get the neutral tool symbol. */
+	logo?: ImageSourcePropType;
+	name?: string;
+	/** Short, already sanitized build / screen description. */
+	subtitle?: string;
+	accent?: ColorValue;
+	launcherIcon?: DevToolsSystemImage;
+};
+
 export type InternalToolsProps = {
+	branding?: DevToolsBranding;
+	/** Keep an installed action accessible without scrolling. */
+	primaryActionId?: string;
 	enabled: boolean;
 	visible?: boolean;
+	/** Hides only the idle launcher. The stop button remains available. */
+	launcherHidden?: boolean;
 	plugins: readonly DevToolsPlugin[];
 	/** Glanceable rows pinned above the tool list (backend, build, data …). */
 	homeStatus?: readonly DevToolsHomeStatusRow[];

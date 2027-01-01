@@ -66,6 +66,19 @@ export function hasPillQuickAction(
 	return plugin.pillQuickAction !== undefined;
 }
 
+export function matchesTool(
+	plugin: DevToolsPlugin,
+	query: string,
+	includeDescription = false,
+) {
+	if (!query) return true;
+	return [
+		plugin.title,
+		includeDescription ? plugin.description : '',
+		...(plugin.aliases ?? []),
+	].some((term) => term.toLowerCase().includes(query));
+}
+
 export function groupPlugins(
 	plugins: readonly DevToolsPlugin[],
 ): readonly DevToolsPluginSection[] {

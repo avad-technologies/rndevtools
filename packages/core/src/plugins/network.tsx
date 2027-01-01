@@ -4193,6 +4193,7 @@ export function createNetworkPlugin(
 				: 'Requests made through explicit fetch clients'),
 		systemImage: options.systemImage ?? 'network',
 		section: options.section,
+		aliases: ['requests', 'http', 'api', 'errors', 'traffic'],
 		Panel: NetworkPanel,
 		install,
 	};

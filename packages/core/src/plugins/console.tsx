@@ -918,6 +918,7 @@ export function createConsolePlugin(
 		systemImage: options.systemImage ?? 'terminal.fill',
 		tint: Platform.OS === 'ios' ? PlatformColor('systemGrayColor') : '#8E8E93',
 		section: options.section,
+		aliases: ['logs', 'warnings', 'errors'],
 		Panel: ConsolePanel,
 		install,
 	};

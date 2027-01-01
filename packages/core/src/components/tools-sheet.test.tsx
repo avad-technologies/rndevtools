@@ -167,6 +167,46 @@ async function renderSheet(overrides: Record<string, unknown> = {}) {
 }
 
 describe('ToolsSheet', () => {
+	it('uses host artwork, build context, aliases and a pinned action without changing other hosts', async () => {
+		const hostAction = {
+			kind: 'action',
+			id: 'report',
+			title: 'Send feedback',
+			description: 'Contact the team',
+			systemImage: 'paperplane',
+			onPress: jest.fn(),
+			aliases: ['issue'],
+		};
+		const handlers = await renderSheet({
+			title: 'ExampleApp tools',
+			branding: { logo: 1, subtitle: 'Preview · 2.1' },
+			primaryActionId: 'report',
+			plugins: [
+				{ ...plugin, aliases: ['requests'], status: '1 failed' },
+				hostAction,
+			],
+		});
+		expect(screen.getByText('ExampleApp tools')).toBeOnTheScreen();
+		expect(screen.getByTestId('devtools-brand-logo')).toBeOnTheScreen();
+		expect(screen.getByText('Preview · 2.1')).toBeOnTheScreen();
+		expect(screen.getByText('1 failed')).toBeOnTheScreen();
+		await fireEvent.press(screen.getByText('Send feedback'));
+		expect(handlers.onSelectPlugin).toHaveBeenCalledWith(hostAction);
+		await fireEvent.changeText(
+			screen.getByLabelText('Search tools'),
+			'ReQuEsTs',
+		);
+		expect(screen.getByTestId('devtools-tool-row-example')).toBeOnTheScreen();
+		expect(screen.queryByText('Send feedback')).toBeNull();
+		await fireEvent.changeText(
+			screen.getByLabelText('Search tools'),
+			'missing',
+		);
+		expect(screen.getByText('No tools found')).toBeOnTheScreen();
+		await fireEvent.press(screen.getByLabelText('Clear search'));
+		expect(screen.getByTestId('devtools-tool-row-example')).toBeOnTheScreen();
+	});
+
 	it('selects a tool, switches presentation from the menu, and handles native dismissal', async () => {
 		const handlers = await renderSheet();
 

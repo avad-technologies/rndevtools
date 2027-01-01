@@ -1,4 +1,4 @@
-import { Platform, PlatformColor } from 'react-native';
+import { Platform, PlatformColor, useColorScheme } from 'react-native';
 
 const nativeColor = (iosName: string, androidColor: string) =>
 	Platform.OS === 'ios' ? PlatformColor(iosName) : androidColor;
@@ -24,3 +24,33 @@ export const colors = {
 	onAccent: '#FFFFFF',
 	shadow: nativeColor('blackColor', '#000000'),
 };
+
+const night: typeof colors = {
+	...colors,
+	background: '#121318',
+	card: '#202228',
+	label: '#F4F4F6',
+	secondaryLabel: '#BFC2CC',
+	separator: '#41424C',
+	fill: '#353640',
+	groupedFill: '#27282E',
+	blue: '#BEB1FF',
+	green: '#74D58A',
+	orange: '#FFB870',
+	red: '#FF8E8D',
+	onAccent: '#181426',
+};
+
+/** Both themes are built once. SwiftUI uses dynamic platform colors. */
+export function createPanelStyles<T>(build: (palette: typeof colors) => T) {
+	const light = { colors, styles: build(colors) };
+	const dark = { colors: night, styles: build(night) };
+	return { light, dark };
+}
+
+export function usePanelStyles<T>(themes: { light: T; dark: T }) {
+	const mode = useColorScheme();
+	return Platform.OS === 'android' && mode === 'dark'
+		? themes.dark
+		: themes.light;
+}

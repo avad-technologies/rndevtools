@@ -5,7 +5,37 @@ import {
 	summarizePerformanceSamples,
 } from './performance';
 
+import { cadenceBuckets } from './performance-chart';
+
 describe('summarizePerformanceSamples', () => {
+	it('projects an actual bounded active-time chart with gaps and weighted bars', () => {
+		const sample = {
+			at: 10,
+			durationMs: 200000,
+			frameCount: 10000,
+			slowFrameCount: 0,
+			frozenFrameCount: 0,
+			longestFrameMs: 20,
+			worstEventLoopDelayMs: 0,
+		};
+		const { length, bars } = cadenceBuckets([
+			sample,
+			{
+				...sample,
+				durationMs: 10000,
+				frameCount: 250,
+				gapBefore: true,
+				frozenFrameCount: 1,
+			},
+		]);
+		expect(length).toBe(120000);
+		expect(bars).toHaveLength(36);
+		expect(bars[0]?.fps).toBe(50);
+		expect(bars.at(-1)).toMatchObject({ fps: 25, stall: true });
+		expect(bars.filter((b) => b.gap)).toHaveLength(1);
+		expect(cadenceBuckets([])).toEqual({ length: 0, bars: [] });
+	});
+
 	it('grades a responsive JS review as healthy', () => {
 		const summary = summarizePerformanceSamples([
 			{
@@ -46,6 +76,141 @@ describe('summarizePerformanceSamples', () => {
 });
 
 describe('createPerformancePlugin', () => {
+	it('keeps five active minutes after eviction, including both early and late stalls', () => {
+		const plugin = createPerformancePlugin({ maxSamples: 120 });
+		let durationMs = 0;
+		for (let i = 0; i < 300; i++) {
+			const duration = i % 2 === 0 ? 750 : 1250;
+			const stall = i === 0 || i === 299 ? 1 : 0;
+			durationMs += duration;
+			plugin.recordSample({
+				at: durationMs,
+				durationMs: duration,
+				frameCount: i % 2 === 0 ? 30 : 75,
+				slowFrameCount: stall,
+				frozenFrameCount: stall,
+				longestFrameMs: i === 0 ? 880 : stall ? 110 : 20,
+				worstEventLoopDelayMs: i === 0 ? 560 : 2,
+			});
+			expect(plugin.getSnapshot().summary.durationMs).toBe(durationMs);
+		}
+		expect(plugin.getSnapshot().samples).toHaveLength(120);
+		expect(plugin.getSnapshot().droppedSampleCount).toBe(180);
+		expect(plugin.getSnapshot().summary).toMatchObject({
+			grade: 'critical',
+			durationMs: 300000,
+			frameCount: 15750,
+			slowFrameCount: 2,
+			sampleCount: 300,
+			averageJsFps: 52.5,
+			frozenFrameCount: 2,
+			longestFrameMs: 880,
+			worstEventLoopDelayMs: 560,
+		});
+	});
+
+	it('discards warmup, auto-stops timed comparisons and drops the baseline on teardown', () => {
+		let now = 0;
+		let tick = () => {};
+		const scheduler: PerformanceScheduler = {
+			now: () => now,
+			requestFrame: () => 0,
+			cancelFrame: () => {},
+			setTimer: (callback, delay) => {
+				if (delay === 1000) tick = callback;
+				return 0;
+			},
+			clearTimer: () => {},
+		};
+		const diagnostics = createPerformancePlugin({
+			scheduler,
+			benchmark: { durationMs: 2000, warmupMs: 1000 },
+			appState: { getCurrentState: () => 'active', subscribe: () => () => {} },
+		});
+		const dispose = diagnostics.plugin.install?.();
+		diagnostics.startBenchmark();
+		expect(diagnostics.plugin.recording?.getSnapshot()).toBe('In 1s');
+		now = 1000;
+		tick();
+		expect(diagnostics.getSnapshot().samples).toHaveLength(0);
+		now = 2000;
+		tick();
+		expect(diagnostics.plugin.recording?.getSnapshot()).toBe('0:01');
+		now = 3000;
+		tick();
+		expect(diagnostics.getSnapshot()).toMatchObject({
+			status: 'stopped',
+			summary: { durationMs: 2000, sampleCount: 2 },
+		});
+		expect(diagnostics.plugin.recording?.getSnapshot()).toBeNull();
+		diagnostics.startBenchmark();
+		expect(diagnostics.getSnapshot().benchmark?.previous?.durationMs).toBe(
+			2000,
+		);
+		dispose?.();
+		expect(diagnostics.getSnapshot()).toMatchObject({
+			samples: [],
+			summary: { durationMs: 0 },
+		});
+		expect(diagnostics.getSnapshot().benchmark).toBeUndefined();
+	});
+
+	it('captures a frame across sample boundaries and excludes background time, even on Stop', () => {
+		let now = 0;
+		let frame = (_at: number) => {};
+		let tick = () => {};
+		let transition = (_value: string) => {};
+		const scheduler: PerformanceScheduler = {
+			now: () => now,
+			requestFrame: (next) => {
+				frame = next;
+				return 1;
+			},
+			cancelFrame: () => {},
+			setTimer: (callback, delay) => {
+				if (delay === 1000) tick = callback;
+				return 2;
+			},
+			clearTimer: () => {},
+		};
+		const diagnostics = createPerformancePlugin({
+			scheduler,
+			appState: {
+				getCurrentState: () => 'active',
+				subscribe: (listener) => {
+					transition = listener;
+					return () => {};
+				},
+			},
+		});
+		const dispose = diagnostics.plugin.install?.();
+		diagnostics.startReview();
+		frame(975);
+		now = 1000;
+		tick();
+		frame(1125);
+		now = 1300;
+		transition('background');
+		expect(diagnostics.plugin.recording?.getSnapshot()).toBe('Paused');
+		now = 62000;
+		transition('active');
+		frame(62015);
+		frame(62031);
+		now = 62700;
+		transition('background');
+		now = 188000;
+		diagnostics.plugin.recording?.stop();
+		const review = diagnostics.getSnapshot();
+		expect(review.summary).toMatchObject({
+			durationMs: 2000,
+			longestFrameMs: 150,
+			frozenFrameCount: 1,
+		});
+		expect(review.samples.at(-1)?.gapBefore).toBe(true);
+		expect(review.gapCount).toBe(2);
+		dispose?.();
+	});
+
 	it('starts only while installed and stops sampling on disposal', () => {
 		let now = 0;
 		const cancelled = new Set<unknown>();
