@@ -125,6 +125,7 @@ jest.mock('@expo/ui/swift-ui/modifiers', () => ({
 	presentationDetents: jest.fn((value: unknown) => value),
 	presentationDragIndicator: (value: unknown) => value,
 	scrollContentBackground: (value: unknown) => value,
+	tint: jest.fn((value: unknown) => value),
 }));
 
 const plugin: DevToolsPanelPlugin = {
@@ -179,7 +180,7 @@ describe('ToolsSheet', () => {
 		};
 		const handlers = await renderSheet({
 			title: 'ExampleApp tools',
-			branding: { logo: 1, subtitle: 'Preview · 2.1' },
+			branding: { logo: 1, subtitle: 'Preview · 2.1', accent: '#10785b' },
 			primaryActionId: 'report',
 			plugins: [
 				{ ...plugin, aliases: ['requests'], status: '1 failed' },
@@ -188,6 +189,9 @@ describe('ToolsSheet', () => {
 		});
 		expect(screen.getByText('ExampleApp tools')).toBeOnTheScreen();
 		expect(screen.getByTestId('devtools-brand-logo')).toBeOnTheScreen();
+		expect(
+			jest.requireMock('@expo/ui/swift-ui/modifiers').tint,
+		).toHaveBeenCalledWith('#10785b');
 		expect(screen.getByText('Preview · 2.1')).toBeOnTheScreen();
 		expect(screen.getByText('1 failed')).toBeOnTheScreen();
 		await fireEvent.press(screen.getByText('Send feedback'));

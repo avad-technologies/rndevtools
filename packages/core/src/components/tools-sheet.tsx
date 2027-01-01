@@ -32,8 +32,9 @@ import {
 	presentationDetents,
 	presentationDragIndicator,
 	scrollContentBackground,
+	tint,
 } from '@expo/ui/swift-ui/modifiers';
-import { useCallback, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
 	type ColorValue,
 	Modal,
@@ -57,6 +58,7 @@ import type {
 	DevToolsPlugin,
 	DevToolsPresentationMode,
 } from '../types';
+import { usePanelBack } from './panel-back';
 import { createPanelStyles, usePanelStyles } from './panel-ui';
 import { PluginPanelRenderer } from './plugin-panel-renderer';
 import { SystemIcon } from './system-icon';
@@ -165,13 +167,12 @@ export function ToolsSheet({
 			),
 		}))
 		.filter((section) => section.plugins.length > 0);
-	const nestedBack = useRef<(() => void) | null>(null);
-	const registerBackHandler = useCallback((handler: () => void) => {
-		nestedBack.current = handler;
-		return () => {
-			if (nestedBack.current === handler) nestedBack.current = null;
-		};
-	}, []);
+	const { back, registerBackHandler } = usePanelBack(
+		'sheet',
+		!!selectedPlugin,
+		onBack,
+		onClose,
+	);
 	const panelProps = {
 		initialInteractionId,
 		registerBackHandler,
@@ -197,9 +198,9 @@ export function ToolsSheet({
 		return (
 			<Modal
 				animationType="slide"
-				onRequestClose={() =>
-					selectedPlugin ? (nestedBack.current ?? onBack)() : onClose()
-				}
+				onRequestClose={() => {
+					back();
+				}}
 				presentationStyle="overFullScreen"
 				statusBarTranslucent
 				transparent
@@ -609,7 +610,10 @@ export function ToolsSheet({
 								>
 									<Button
 										onPress={() => selectPlugin(primary)}
-										modifiers={[buttonStyle('borderedProminent')]}
+										modifiers={[
+											buttonStyle('borderedProminent'),
+											...(branding?.accent ? [tint(branding.accent)] : []),
+										]}
 									>
 										<HStack
 											spacing={8}

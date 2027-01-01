@@ -30,6 +30,7 @@ import type {
 	DevToolsPresentationMode,
 	DevToolsSize,
 } from '../types';
+import { usePanelBack } from './panel-back';
 import { createPanelStyles, usePanelStyles } from './panel-ui';
 import { PluginPanelRenderer } from './plugin-panel-renderer';
 import { PresentationSwitcher } from './presentation-switcher';
@@ -293,7 +294,14 @@ export function FloatingWindow({
 		width: windowWidth.value,
 	}));
 
+	const { registerBackHandler } = usePanelBack(
+		'window',
+		!!selectedPlugin,
+		onBack,
+		onClose,
+	);
 	const panelProps = {
+		registerBackHandler,
 		initialInteractionId,
 		onBack,
 		onClose,
