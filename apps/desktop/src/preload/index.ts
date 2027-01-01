@@ -54,6 +54,10 @@ import {
 	desktopActionResultSchema,
 	desktopActionSchema,
 	desktopBootstrapSchema,
+	desktopInterestSchema,
+	sourceResultSchema,
+	sourceSelectionSchema,
+	timestampSchema,
 } from '../shared/protocol';
 import {
 	type RecipeBridge,
@@ -281,17 +285,46 @@ const bridge: DesktopBridge &
 		desktopBootstrapSchema.parse(
 			await ipcRenderer.invoke(IPC_CHANNELS.getBootstrap)
 		) as DesktopBootstrap,
-	subscribe: (listener: (state: DesktopState) => void) =>
-		subscribeToState(
+	openComponentSource: async (request) =>
+		sourceResultSchema.parse(
+			await ipcRenderer.invoke(
+				IPC_CHANNELS.openComponentSource,
+				sourceSelectionSchema.parse(request)
+			)
+		),
+	setRecipeDirty: async (dirty) => {
+		if (typeof dirty !== 'boolean') throw new TypeError('Invalid draft state');
+		await ipcRenderer.invoke(IPC_CHANNELS.setRecipeDirty, dirty);
+	},
+	setDesktopInterest: async (interest) => {
+		await ipcRenderer.invoke(
+			IPC_CHANNELS.setDesktopInterest,
+			desktopInterestSchema.parse(interest)
+		);
+	},
+	subscribe: (listener: (state: DesktopState) => void) => {
+		const parse = createDesktopStateParser();
+		return subscribeToState(
 			IPC_CHANNELS.stateChanged,
 			'Desktop state',
-			createDesktopStateParser(),
+			(raw: unknown) => {
+				const start = performance.now();
+				const result = parse(raw);
+				if (result.success && result.data.stream)
+					result.data.stream.parseMs = performance.now() - start;
+				return result;
+			},
 			listener
-		),
-	runAction: async (action: DesktopAction) => {
+		);
+	},
+	runAction: async (action: DesktopAction, connectedAt: number) => {
 		const validatedAction = desktopActionSchema.parse(action);
 		return desktopActionResultSchema.parse(
-			await ipcRenderer.invoke(IPC_CHANNELS.runAction, validatedAction)
+			await ipcRenderer.invoke(
+				IPC_CHANNELS.runAction,
+				validatedAction,
+				timestampSchema.parse(connectedAt)
+			)
 		) as DesktopActionResult;
 	},
 	getAppearance: async () =>

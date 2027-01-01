@@ -25,10 +25,13 @@ import {
 } from '../shared/android-protocol';
 import { IPC_CHANNELS } from '../shared/ipc';
 import {
+	createEmptyDeviceTools,
 	DEFAULT_BROKER_HOST,
 	DEFAULT_BROKER_PORT,
 	type DesktopBootstrap,
 	desktopActionSchema,
+	desktopInterestSchema,
+	sourceSelectionSchema,
 } from '../shared/protocol';
 import type {
 	RecipeDefinition,
@@ -91,9 +94,11 @@ import { DesktopBroker } from './broker';
 import { createBuildInsightsIpcHandlers } from './build-insights-ipc';
 import { BuildInsightsService } from './build-insights-service';
 import { BuildInsightsStore } from './build-insights-store';
+import { componentSource } from './component-source';
 import { desktopActionConfirmationCopy } from './desktop-action-confirmation';
 import { installationDirectory } from './desktop-install';
 import { DesktopSettingsStore } from './desktop-settings-store';
+import { DesktopStream } from './desktop-stream';
 import { DesktopUpdater } from './desktop-updater';
 import { FailureHandoff, handoffOpens } from './failure-handoff';
 import { createFailureIpcHandlers } from './failure-ipc';
@@ -201,6 +206,20 @@ const broker = new DesktopBroker({
 	includeDemoDevice: process.env.RNDEVTOOLS_DEMO === 'true',
 });
 const windows = new Set<BrowserWindow>();
+const dirtyEditors = new Set<number>();
+function discardDrafts(window: BrowserWindow) {
+	return (
+		dialog.showMessageBoxSync(window, {
+			type: 'warning',
+			message: 'Discard unsaved automation recipes?',
+			detail: 'Closing or reloading this window will lose these drafts.',
+			buttons: ['Keep editing', 'Discard drafts'],
+			defaultId: 0,
+			cancelId: 0,
+		}) === 1
+	);
+}
+const streams = new Map<number, DesktopStream>();
 const updater = new DesktopUpdater(app.getVersion(), (state) =>
 	broadcast(IPC_CHANNELS.updateStateChanged, state)
 );
@@ -1071,6 +1090,57 @@ function registerIpc(
 		IPC_CHANNELS.markSimulatorInUse,
 		idleShutdownHandlers.markInUse
 	);
+	ipcMain.handle(
+		IPC_CHANNELS.openComponentSource,
+		async (event, value: unknown) => {
+			assertTrustedRenderer(event);
+			const selection = sourceSelectionSchema.parse(value);
+			const resolve = (confirmedUri?: string) =>
+				componentSource(
+					selection,
+					broker.getState().devices,
+					lanes.getState(),
+					confirmedUri
+				);
+			try {
+				const target = await resolve();
+				if (!target) return 'unavailable';
+				const result = await showMessageBox(ownerWindow(event), {
+					type: 'question',
+					message: 'Open this source file in VS Code?',
+					detail: `${target.branch} · ${target.file}`,
+					buttons: ['Cancel', 'Open in VS Code'],
+					defaultId: 0,
+					cancelId: 0,
+				});
+				if (result.response !== 1) return 'cancelled';
+				if ((await resolve(target.uri))?.uri !== target.uri)
+					return 'unavailable';
+				await shell.openExternal(target.uri);
+				return 'opened';
+			} catch {
+				return 'unavailable';
+			}
+		}
+	);
+	ipcMain.handle(IPC_CHANNELS.setRecipeDirty, (event, dirty: unknown) => {
+		assertTrustedRenderer(event);
+		if (typeof dirty !== 'boolean') throw new TypeError('Invalid draft state');
+		if (dirty) dirtyEditors.add(event.sender.id);
+		else dirtyEditors.delete(event.sender.id);
+	});
+	ipcMain.handle(IPC_CHANNELS.setDesktopInterest, (event, raw: unknown) => {
+		assertTrustedRenderer(event);
+		const interest = desktopInterestSchema.parse(raw);
+		const id = event.sender.id;
+		const stream =
+			streams.get(id) ?? new DesktopStream(interest, createEmptyDeviceTools());
+		streams.set(id, stream);
+		stream.interest = interest;
+		stream.send(broker.getState(), (frame) =>
+			event.sender.send(IPC_CHANNELS.stateChanged, frame)
+		);
+	});
 	ipcMain.handle(IPC_CHANNELS.getBootstrap, (event): DesktopBootstrap => {
 		assertTrustedRenderer(event);
 		return {
@@ -1084,37 +1154,52 @@ function registerIpc(
 			},
 		};
 	});
-	ipcMain.handle(IPC_CHANNELS.runAction, async (event, value: unknown) => {
-		assertTrustedRenderer(event);
-		const action = desktopActionSchema.parse(value);
-		const confirmation = desktopActionConfirmationCopy(action);
-		if (confirmation) {
-			const result = await showMessageBox(ownerWindow(event), {
-				type: confirmation.destructive ? 'warning' : 'question',
-				title: confirmation.title,
-				message: confirmation.message,
-				detail: confirmation.detail,
-				buttons: ['Cancel', confirmation.confirmLabel],
-				defaultId: 0,
-				cancelId: 0,
-				noLink: true,
-			});
-			if (result.response !== 1) {
+	ipcMain.handle(
+		IPC_CHANNELS.runAction,
+		async (event, value: unknown, generation: unknown) => {
+			assertTrustedRenderer(event);
+			const action = desktopActionSchema.parse(value);
+			const confirmation = desktopActionConfirmationCopy(action);
+			if (confirmation) {
+				const result = await showMessageBox(ownerWindow(event), {
+					type: confirmation.destructive ? 'warning' : 'question',
+					title: confirmation.title,
+					message: confirmation.message,
+					detail: confirmation.detail,
+					buttons: ['Cancel', confirmation.confirmLabel],
+					defaultId: 0,
+					cancelId: 0,
+					noLink: true,
+				});
+				if (result.response !== 1) {
+					return {
+						actionId: action.actionId,
+						ok: false,
+						error: 'Action cancelled by the desktop operator.',
+					};
+				}
+			}
+			const targetDevice = broker
+				.getState()
+				.devices.find((candidate) => candidate.info.id === action.deviceId);
+			if (
+				!targetDevice ||
+				targetDevice.connectedAt !== generation ||
+				targetDevice.status === 'offline'
+			) {
 				return {
 					actionId: action.actionId,
 					ok: false,
-					error: 'Action cancelled by the desktop operator.',
+					error:
+						'The selected session changed. Review the target and try again.',
 				};
 			}
+			if (targetDevice.info.simulatorUdid) {
+				idleShutdown.recordActivity(targetDevice.info.simulatorUdid);
+			}
+			return broker.dispatchAction(action);
 		}
-		const targetDevice = broker
-			.getState()
-			.devices.find((candidate) => candidate.info.id === action.deviceId);
-		if (targetDevice?.info.simulatorUdid) {
-			idleShutdown.recordActivity(targetDevice.info.simulatorUdid);
-		}
-		return broker.dispatchAction(action);
-	});
+	);
 	ipcMain.handle(IPC_CHANNELS.getSimulatorState, (event): SimulatorState => {
 		assertTrustedRenderer(event);
 		return simulator.getState();
@@ -1650,6 +1735,8 @@ function createWindow(): BrowserWindow {
 	windows.add(window);
 	window.on('closed', () => {
 		windows.delete(window);
+		streams.delete(senderId);
+		dirtyEditors.delete(senderId);
 		updateSimulatorPolling();
 	});
 	window.on('show', updateSimulatorPolling);
@@ -1670,6 +1757,11 @@ function createWindow(): BrowserWindow {
 		);
 	updateSupabaseInterest();
 	window.on('show', updateSupabaseInterest);
+	window.on('focus', updateSupabaseInterest);
+	window.webContents.on('did-navigate', () => dirtyEditors.delete(senderId));
+	window.webContents.on('will-prevent-unload', (event) => {
+		if (shutdownStarted || discardDrafts(window)) event.preventDefault();
+	});
 	window.on('hide', updateSupabaseInterest);
 	window.on('minimize', updateSupabaseInterest);
 	window.on('restore', updateSupabaseInterest);
@@ -1678,7 +1770,13 @@ function createWindow(): BrowserWindow {
 		void stagedCertificateStore?.revokeSender(senderId);
 		supabaseInterest.drop(supabaseKey);
 	});
-	window.once('ready-to-show', () => window.show());
+	window.once('ready-to-show', () => {
+		window.show();
+		// On macOS, isVisible() can still be false during the first show event.
+		setImmediate(() => {
+			if (!window.isDestroyed()) updateSupabaseInterest();
+		});
+	});
 	window.webContents.session.setPermissionRequestHandler(
 		(webContents, permission, callback, details) => {
 			callback(
@@ -2113,7 +2211,21 @@ if (!app.requestSingleInstanceLock()) {
 				settings
 			);
 			registerSupabaseIpc(supabaseService);
-			broker.subscribe((state) => broadcast(IPC_CHANNELS.stateChanged, state));
+			broker.subscribe((state) => {
+				for (const window of windows) {
+					const wc = window.webContents;
+					if (wc.isDestroyed()) continue;
+					try {
+						const stream = streams.get(wc.id);
+						const send = (frame: typeof state) =>
+							wc.send(IPC_CHANNELS.stateChanged, frame);
+						if (stream) stream.send(state, send);
+						else send(state);
+					} catch {
+						// Window closed during dispatch. The next revision is a full projection.
+					}
+				}
+			});
 			simulatorService.subscribe((state) => {
 				failureService?.observeSimulator(state);
 				broadcast(IPC_CHANNELS.simulatorStateChanged, state);
@@ -2239,6 +2351,15 @@ app.on('before-quit', (event) => {
 	if (brokerStopped) return;
 	event.preventDefault();
 	if (shutdownStarted) return;
+	// A cancelled quit must leave the running services and approvals intact.
+	for (const window of windows) {
+		if (
+			!window.isDestroyed() &&
+			dirtyEditors.has(window.webContents.id) &&
+			!discardDrafts(window)
+		)
+			return;
+	}
 	shutdownStarted = true;
 	updater.stop();
 	supabaseStatePublisher.dispose();
