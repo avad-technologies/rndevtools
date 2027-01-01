@@ -3,7 +3,7 @@ import {
 	electronViteConfig,
 	WS_OPTIONAL_NATIVE_PEERS,
 } from './electron.vite.config';
-import vitestConfig from './vitest.config';
+import vitestConfig from './vitest.config.mjs';
 
 describe('Electron Vite configuration', () => {
 	it('preserves ws optional-native-peer fallbacks in the main bundle', () => {
