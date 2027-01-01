@@ -1065,7 +1065,8 @@ export type NetworkOutcome = Readonly<{
 }>;
 export type NetworkObservation = Readonly<{
 	resourceId: string;
-	finish: (outcome: NetworkOutcome) => void;
+	/** False if this observation has already finished, expired or been cleared. */
+	finish: (outcome: NetworkOutcome) => boolean;
 }>;
 
 const observedMethods = new Set([
@@ -2318,7 +2319,7 @@ export function createNetworkPlugin(
 		return {
 			resourceId,
 			finish: ({ status, failure }) => {
-				if (settled) return;
+				if (settled) return false;
 				settled = true;
 				if (
 					!collectorActive ||
@@ -2326,7 +2327,7 @@ export function createNetworkPlugin(
 					generation !== collectorGeneration ||
 					!retainedNetworkEvent(resourceId)
 				)
-					return;
+					return false;
 				const durationMs = Math.max(0, Math.round(monotonicNow() - start));
 				const error =
 					failure === undefined
@@ -2353,6 +2354,7 @@ export function createNetworkPlugin(
 						totalMs: durationMs,
 					}),
 				});
+				return true;
 			},
 		};
 	};
