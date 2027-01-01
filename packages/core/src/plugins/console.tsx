@@ -510,8 +510,9 @@ export function createConsolePlugin(
 		Object.freeze([]),
 	);
 	const reconcileBookmarks = (): void => {
-		const retained = new Set(eventStore.getSnapshot().map((event) => event.id));
 		const current = bookmarksStore.getSnapshot();
+		if (!current.length) return;
+		const retained = new Set(eventStore.getSnapshot().map((event) => event.id));
 		const next = current.filter((eventId) => retained.has(eventId));
 		if (next.length !== current.length) bookmarksStore.set(Object.freeze(next));
 	};

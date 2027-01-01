@@ -332,6 +332,11 @@ describe('NetworkPanel', () => {
 			/>,
 		);
 		expect(screen.getByText('503')).toBeOnTheScreen();
+		expect(
+			screen.queryByTestId('devtools-network-row-1', {
+				includeHiddenElements: true,
+			}),
+		).toBeNull();
 		expect(screen.queryByTestId('devtools-network-copy-curl')).toBeNull();
 		await fireEvent.press(screen.getByTestId('devtools-network-preview'));
 		const message = actions.run.mock.calls[0]?.[0].confirmation.message;
@@ -345,6 +350,25 @@ describe('NetworkPanel', () => {
 		await disposeDiagnostics(dispose);
 	});
 
+	it('renders a first page, yet searches and filters all retained observations', async () => {
+		const network = createNetworkPluginBase({ operations: ['sync'] });
+		const dispose = network.plugin.install?.();
+		for (let attempt = 1; attempt <= 35; attempt++)
+			network
+				.observe('sync', 'POST', attempt)
+				?.finish({ status: attempt === 2 ? 503 : 200 });
+		await render(<network.plugin.Panel {...panelProps(createActions())} />);
+		expect(screen.getAllByTestId(/^devtools-network-row-/)).toHaveLength(10);
+		expect(screen.queryByTestId('devtools-network-row-2')).toBeNull();
+		await fireEvent.press(screen.getByLabelText('network-filter-errors'));
+		expect(screen.getByTestId('devtools-network-row-2')).toBeOnTheScreen();
+		await fireEvent.press(screen.getByLabelText('network-filter-all'));
+		await fireEvent.press(screen.getByText('Show more requests'));
+		expect(screen.getAllByTestId(/^devtools-network-row-/)).toHaveLength(30);
+		await fireEvent.press(screen.getByText('Show more requests'));
+		expect(screen.getAllByTestId(/^devtools-network-row-/)).toHaveLength(35);
+		await disposeDiagnostics(dispose);
+	});
 	it('lists requests, hides system traffic by default, and filters segments', async () => {
 		const { diagnostics, dispose } = await seededDiagnostics();
 		await render(<diagnostics.plugin.Panel {...panelProps(createActions())} />);

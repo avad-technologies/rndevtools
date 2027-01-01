@@ -1377,8 +1377,12 @@ export function createNetworkPlugin(
 	const store = new BoundedEventStore<NetworkEvent>({
 		maxEvents,
 		maxBytes: maxStoreBytes,
+		// Observations are immutable, closed projections of primitive fields. They
+		// never contain host headers, bodies, URLs or arbitrary error objects.
 		estimateBytes: (event) =>
-			serializeValue(event, Number.MAX_SAFE_INTEGER).estimatedBytes,
+			event.observation
+				? utf8ByteLength(JSON.stringify(event, null, 2))
+				: serializeValue(event, Number.MAX_SAFE_INTEGER).estimatedBytes,
 	});
 	type ActiveBodyCapture = Readonly<{
 		controller: AbortController;
@@ -1405,6 +1409,7 @@ export function createNetworkPlugin(
 		for (const key of [...activeBodyCaptures.keys()]) cancelBodyCapture(key);
 	};
 	const cancelUnretainedBodyCaptures = (): void => {
+		if (!activeBodyCaptures.size) return;
 		const retainedResourceIds = new Set(
 			store.getSnapshot().map(networkEventResourceId),
 		);
@@ -1506,16 +1511,9 @@ export function createNetworkPlugin(
 				: {}),
 			...(event.timing ? { timing: Object.freeze({ ...event.timing }) } : {}),
 		});
-	let exposedEventSource: readonly NetworkEvent[] | undefined;
-	let exposedEvents: readonly NetworkEvent[] = Object.freeze([]);
-	const getExposedEvents = (): readonly NetworkEvent[] => {
-		const sourceEvents = store.getSnapshot();
-		if (sourceEvents !== exposedEventSource) {
-			exposedEventSource = sourceEvents;
-			exposedEvents = Object.freeze([...sourceEvents]);
-		}
-		return exposedEvents;
-	};
+	// BoundedEventStore publishes a new array for each mutation. Freeze that
+	// snapshot on demand instead of keeping a second history alive after clear.
+	const getExposedEvents = () => Object.freeze(store.getSnapshot());
 	const pausedStore = new ExternalStore(false);
 	const noSimulationProfile: NetworkSimulationProfile = Object.freeze(
 		getNetworkSimulationProfile('none'),
@@ -2233,21 +2231,17 @@ export function createNetworkPlugin(
 			resetCaptureSession(nextAuthority);
 		}, CAPTURE_AUTHORITY_POLL_INTERVAL_MS);
 	};
-	const replaceAndPublish = (event: NetworkEvent): void => {
+	const replaceAndPublish = (event: NetworkEvent): boolean => {
 		const retainedEvent = immutableEvent(event);
-		const resourceId = networkEventResourceId(retainedEvent);
-		if (
+		const kept =
 			store.replace(
-				(candidate) => networkEventResourceId(candidate) === resourceId,
+				(candidate) =>
+					candidate.id === event.id && candidate.sessionId === event.sessionId,
 				retainedEvent,
-			) &&
-			store
-				.getSnapshot()
-				.some((candidate) => networkEventResourceId(candidate) === resourceId)
-		) {
-			publishTimelineEvent(retainedEvent);
-		}
+			) && store.getSnapshot().includes(retainedEvent);
+		if (kept) publishTimelineEvent(retainedEvent);
 		cancelUnretainedBodyCaptures();
+		return kept;
 	};
 	const replaceRetainedDetail = (event: NetworkEvent): void => {
 		if (
@@ -2314,7 +2308,7 @@ export function createNetworkPlugin(
 		cancelUnretainedBodyCaptures();
 		pruneTimelineEvents();
 		const resourceId = networkEventResourceId(pending);
-		if (!retainedNetworkEvent(resourceId)) return;
+		if (!store.getSnapshot().includes(pending)) return;
 		let settled = false;
 		return {
 			resourceId,
@@ -2325,7 +2319,7 @@ export function createNetworkPlugin(
 					!collectorActive ||
 					!synchronizeCaptureAuthority() ||
 					generation !== collectorGeneration ||
-					!retainedNetworkEvent(resourceId)
+					!store.getSnapshot().includes(pending)
 				)
 					return false;
 				const durationMs = Math.max(0, Math.round(monotonicNow() - start));
@@ -2336,7 +2330,7 @@ export function createNetworkPlugin(
 								Object.hasOwn(failureCategories, failure)
 							? failureCategories[failure]
 							: failureCategories.transport;
-				replaceAndPublish({
+				return replaceAndPublish({
 					...pending,
 					state:
 						failure === 'cancelled' ? 'aborted' : error ? 'error' : 'success',
@@ -2354,7 +2348,6 @@ export function createNetworkPlugin(
 						totalMs: durationMs,
 					}),
 				});
-				return true;
 			},
 		};
 	};
@@ -3582,7 +3575,11 @@ export function createNetworkPlugin(
 			readSelected,
 		);
 		const [expired, setExpired] = useState(false);
+		// A deep link shouldn't have to render a hidden list. Once visited,
+		// preserve the mounted list and its scroll offset while reading a detail.
+		const [hasVisitedList, setHasVisitedList] = useState(!selected);
 		useLayoutEffect(() => {
+			if (!selected) setHasVisitedList(true);
 			if (selectedId && !selected) {
 				setExpired(true);
 				selection.set(null);
@@ -3600,12 +3597,14 @@ export function createNetworkPlugin(
 					accessibilityElementsHidden={!!selected}
 					importantForAccessibility={selected ? 'no-hide-descendants' : 'auto'}
 				>
-					<NetworkList
-						actions={actions}
-						onBack={onBack}
-						suspended={!!selected}
-						expired={expired}
-					/>
+					{!selected || hasVisitedList ? (
+						<NetworkList
+							actions={actions}
+							onBack={onBack}
+							suspended={!!selected}
+							expired={expired}
+						/>
+					) : null}
 				</View>
 				{selected ? (
 					<Detail selectedEvent={selected} actions={actions} />
@@ -3721,6 +3720,90 @@ export function createNetworkPlugin(
 		);
 	}
 
+	const RequestRow = memo(function RequestRow({
+		event,
+		count,
+	}: {
+		event: NetworkEvent;
+		count: number;
+	}) {
+		const status = networkStatusPresentation(event);
+		const onPress = () => selection.set(networkEventResourceId(event));
+		if (Platform.OS !== 'ios') {
+			return (
+				<AndroidPanelRow
+					label={
+						event.method === 'Unknown'
+							? networkEventLabel(event).label
+							: `${event.method} ${networkEventLabel(event).label}`
+					}
+					detail={networkRowSubtitle(event)}
+					onPress={onPress}
+					tone={status.tone === 'info' ? 'default' : status.tone}
+					value={`${status.text}${count > 1 ? ` ×${count}` : ''}`}
+				/>
+			);
+		}
+		const rowModifiers =
+			count > 1
+				? [buttonStyle('plain'), badge(`×${count}`)]
+				: [buttonStyle('plain')];
+		return (
+			<Button
+				modifiers={rowModifiers}
+				onPress={onPress}
+				testID={`devtools-network-row-${event.id}`}
+			>
+				<HStack alignment="center" spacing={12}>
+					<UIText
+						modifiers={[
+							font({
+								design: 'monospaced',
+								size: 13,
+								weight: 'semibold',
+							}),
+							foregroundStyle(statusColor(status.tone)),
+							frame({ minWidth: 36, alignment: 'leading' }),
+						]}
+					>
+						{status.text}
+					</UIText>
+					<VStack alignment="leading" spacing={2}>
+						<HStack alignment="firstTextBaseline" spacing={5}>
+							{event.method !== 'Unknown' ? (
+								<UIText
+									modifiers={[
+										font({
+											design: 'monospaced',
+											size: 15,
+											weight: 'bold',
+										}),
+										foregroundStyle(PlatformColor('labelColor')),
+									]}
+								>
+									{event.method}
+								</UIText>
+							) : null}
+							<UIText
+								modifiers={[foregroundStyle(PlatformColor('labelColor'))]}
+							>
+								{networkEventLabel(event).label}
+							</UIText>
+						</HStack>
+						<UIText modifiers={secondarySmall()}>
+							{networkRowSubtitle(event)}
+						</UIText>
+					</VStack>
+					<Spacer />
+					<Image
+						color={PlatformColor('tertiaryLabelColor')}
+						size={12}
+						systemName="chevron.right"
+					/>
+				</HStack>
+			</Button>
+		);
+	});
 	const NetworkList = memo(function NetworkList({
 		actions,
 		onBack,
@@ -3754,7 +3837,7 @@ export function createNetworkPlugin(
 			getSimulationState,
 			getSimulationState,
 		);
-		const [visibleCount, setVisibleCount] = useState(30);
+		const [visibleCount, setVisibleCount] = useState(10);
 		const [cleared, setCleared] = useState(false);
 		const [search, setSearch] = useState('');
 		const [segment, setSegment] = useState<NetworkSegment | 'unknown'>('all');
@@ -3799,10 +3882,8 @@ export function createNetworkPlugin(
 			};
 		}, [events, search, segment, hideSystemTraffic]);
 
-		const openEvent = (event: NetworkEvent) =>
-			selection.set(networkEventResourceId(event));
 		const rows = allRows.slice(0, visibleCount);
-		const more = () => setVisibleCount((count) => count + 30);
+		const more = () => setVisibleCount((count) => count + 20);
 		const emptyTitle = events.length
 			? 'No matches'
 			: cleared
@@ -3982,73 +4063,13 @@ export function createNetworkPlugin(
 								</Section>
 							) : (
 								<Section title={headerText}>
-									{rows.map(({ event, count }) => {
-										const status = networkStatusPresentation(event);
-										const rowModifiers =
-											count > 1
-												? [buttonStyle('plain'), badge(`×${count}`)]
-												: [buttonStyle('plain')];
-										return (
-											<Button
-												key={networkEventResourceId(event)}
-												modifiers={rowModifiers}
-												onPress={() => openEvent(event)}
-												testID={`devtools-network-row-${event.id}`}
-											>
-												<HStack alignment="center" spacing={12}>
-													<UIText
-														modifiers={[
-															font({
-																design: 'monospaced',
-																size: 13,
-																weight: 'semibold',
-															}),
-															foregroundStyle(statusColor(status.tone)),
-															frame({ minWidth: 36, alignment: 'leading' }),
-														]}
-													>
-														{status.text}
-													</UIText>
-													<VStack alignment="leading" spacing={2}>
-														<HStack alignment="firstTextBaseline" spacing={5}>
-															{event.method !== 'Unknown' ? (
-																<UIText
-																	modifiers={[
-																		font({
-																			design: 'monospaced',
-																			size: 15,
-																			weight: 'bold',
-																		}),
-																		foregroundStyle(
-																			PlatformColor('labelColor'),
-																		),
-																	]}
-																>
-																	{event.method}
-																</UIText>
-															) : null}
-															<UIText
-																modifiers={[
-																	foregroundStyle(PlatformColor('labelColor')),
-																]}
-															>
-																{networkEventLabel(event).label}
-															</UIText>
-														</HStack>
-														<UIText modifiers={secondarySmall()}>
-															{networkRowSubtitle(event)}
-														</UIText>
-													</VStack>
-													<Spacer />
-													<Image
-														color={PlatformColor('tertiaryLabelColor')}
-														size={12}
-														systemName="chevron.right"
-													/>
-												</HStack>
-											</Button>
-										);
-									})}
+									{rows.map(({ event, count }) => (
+										<RequestRow
+											key={networkEventResourceId(event)}
+											event={event}
+											count={count}
+										/>
+									))}
 								</Section>
 							)}
 							{rows.length < allRows.length ? (
@@ -4151,23 +4172,13 @@ export function createNetworkPlugin(
 							{rows.length === 0 ? (
 								<AndroidPanelRow label={emptyTitle} detail={emptyText} />
 							) : (
-								rows.map(({ event, count }) => {
-									const status = networkStatusPresentation(event);
-									return (
-										<AndroidPanelRow
-											key={networkEventResourceId(event)}
-											label={
-												event.method === 'Unknown'
-													? networkEventLabel(event).label
-													: `${event.method} ${networkEventLabel(event).label}`
-											}
-											detail={networkRowSubtitle(event)}
-											onPress={() => openEvent(event)}
-											tone={status.tone === 'info' ? 'default' : status.tone}
-											value={`${status.text}${count > 1 ? ` ×${count}` : ''}`}
-										/>
-									);
-								})
+								rows.map(({ event, count }) => (
+									<RequestRow
+										key={networkEventResourceId(event)}
+										event={event}
+										count={count}
+									/>
+								))
 							)}
 						</AndroidPanelSection>
 						{rows.length < allRows.length ? (
