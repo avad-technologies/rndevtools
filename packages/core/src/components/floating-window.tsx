@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+	Image,
 	Pressable,
 	StyleSheet,
 	Text,
@@ -21,6 +22,7 @@ import { scheduleOnRN } from 'react-native-worklets';
 import { matchesTool } from '../core/plugins';
 import type {
 	DevToolsActionServices,
+	DevToolsBranding,
 	DevToolsHomeStatusRow,
 	DevToolsPanelPlugin,
 	DevToolsPlugin,
@@ -40,6 +42,7 @@ const MINIMUM_WINDOW_HEIGHT = 360;
 const RESIZE_STEP = 40;
 
 type FloatingWindowProps = {
+	branding?: DevToolsBranding;
 	title: string;
 	plugins: readonly DevToolsPlugin[];
 	selectedPlugin?: DevToolsPanelPlugin;
@@ -65,6 +68,7 @@ function clamp(value: number, minimum: number, maximum: number): number {
 }
 
 export function FloatingWindow({
+	branding,
 	title,
 	plugins,
 	selectedPlugin,
@@ -314,10 +318,23 @@ export function FloatingWindow({
 							accessibilityLabel={title}
 							style={styles.dragArea}
 						>
+							{branding?.logo ? (
+								<Image
+									source={branding.logo}
+									resizeMode="contain"
+									accessible={false}
+									style={styles.logo}
+								/>
+							) : null}
 							<View style={styles.headerCopy}>
 								<Text numberOfLines={1} style={styles.headerTitle}>
 									{title}
 								</Text>
+								{branding?.subtitle ? (
+									<Text numberOfLines={1} style={styles.subtitle}>
+										{branding.subtitle}
+									</Text>
+								) : null}
 							</View>
 						</Animated.View>
 					</GestureDetector>
@@ -365,19 +382,30 @@ export function FloatingWindow({
 									value={query}
 								/>
 							</View>
-							{homeStatus.length > 0 ? (
+							{homeStatus.length > 0 && (!normalizedQuery || !branding) ? (
 								<View style={styles.statusGroup}>
 									{homeStatus.map((row) => {
 										const content = (
 											<>
 												<Text style={styles.statusLabel}>{row.label}</Text>
-												<View style={styles.statusValueWrap}>
+												<View
+													style={[
+														styles.statusValueWrap,
+														row.featured && styles.featuredValue,
+													]}
+												>
 													{row.badge ? (
 														<Text style={styles.statusBadge}>
 															{row.badge.label}
 														</Text>
 													) : null}
-													<Text numberOfLines={1} style={styles.statusValue}>
+													<Text
+														numberOfLines={1}
+														style={[
+															styles.statusValue,
+															row.featured && { maxWidth: '100%' },
+														]}
+													>
 														{row.value}
 													</Text>
 												</View>
@@ -390,12 +418,21 @@ export function FloatingWindow({
 													setQuery('');
 													onOpenPlugin(row.onPressPluginId ?? '');
 												}}
-												style={styles.statusRow}
+												style={[
+													styles.statusRow,
+													row.featured && styles.featured,
+												]}
 											>
 												{content}
 											</Pressable>
 										) : (
-											<View key={row.id} style={styles.statusRow}>
+											<View
+												key={row.id}
+												style={[
+													styles.statusRow,
+													row.featured && styles.featured,
+												]}
+											>
 												{content}
 											</View>
 										);
@@ -477,6 +514,15 @@ const themes = createPanelStyles((colors) =>
 			flexDirection: 'row',
 			height: '100%',
 		},
+		logo: { width: 32, height: 32, marginRight: 8, borderRadius: 8 },
+		subtitle: { fontSize: 12, color: colors.secondaryLabel },
+		featured: {
+			flexDirection: 'column',
+			alignItems: 'flex-start',
+			gap: 2,
+			paddingVertical: 6,
+		},
+		featuredValue: { flex: 0, justifyContent: 'flex-start' },
 		headerCopy: {
 			flex: 1,
 		},

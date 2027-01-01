@@ -44,6 +44,7 @@ export type VisualChecks = {
 			) => void;
 		} | null,
 	) => void;
+	isHighlighting: () => boolean;
 	setHighlighting: (active: boolean) => void;
 	reset: () => void;
 };
@@ -343,6 +344,7 @@ export function createVisualChecks(options: VisualChecksOptions): VisualChecks {
 			title,
 			description: 'Render highlights and a local reference image',
 			aliases: ['renders', 'highlight', 'reference', 'image', 'overlay'],
+			preferredSheetSize: 'large',
 			systemImage: 'square.on.square',
 			section: options.section,
 			Panel,
@@ -350,6 +352,7 @@ export function createVisualChecks(options: VisualChecksOptions): VisualChecks {
 		},
 		Overlay,
 		rendered,
+		isHighlighting: enabled.getSnapshot,
 		setHighlighting,
 		reset,
 	};

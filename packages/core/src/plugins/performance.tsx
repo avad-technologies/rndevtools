@@ -1084,6 +1084,7 @@ export function createPerformancePlugin(
 		id,
 		title,
 		description: options.description ?? 'JS cadence, stalls and comparisons',
+		preferredSheetSize: 'large',
 		systemImage: options.systemImage ?? 'timer',
 		tint:
 			Platform.OS === 'ios' ? PlatformColor('systemOrangeColor') : '#FF9500',

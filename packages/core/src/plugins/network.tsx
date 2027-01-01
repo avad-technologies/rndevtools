@@ -3587,7 +3587,10 @@ export function createNetworkPlugin(
 				setExpired(true);
 				selection.set(null);
 			}
-			if (selected) return registerBackHandler?.(closeDetail);
+			if (selected) {
+				setExpired(false);
+				return registerBackHandler?.(closeDetail);
+			}
 		}, [selected, selectedId, registerBackHandler]);
 		useLayoutEffect(() => () => selection.set(null), []);
 		return (
@@ -4008,18 +4011,22 @@ export function createNetworkPlugin(
 													</UIText>
 													<VStack alignment="leading" spacing={2}>
 														<HStack alignment="firstTextBaseline" spacing={5}>
-															<UIText
-																modifiers={[
-																	font({
-																		design: 'monospaced',
-																		size: 15,
-																		weight: 'bold',
-																	}),
-																	foregroundStyle(PlatformColor('labelColor')),
-																]}
-															>
-																{event.method}
-															</UIText>
+															{event.method !== 'Unknown' ? (
+																<UIText
+																	modifiers={[
+																		font({
+																			design: 'monospaced',
+																			size: 15,
+																			weight: 'bold',
+																		}),
+																		foregroundStyle(
+																			PlatformColor('labelColor'),
+																		),
+																	]}
+																>
+																	{event.method}
+																</UIText>
+															) : null}
 															<UIText
 																modifiers={[
 																	foregroundStyle(PlatformColor('labelColor')),
@@ -4149,7 +4156,11 @@ export function createNetworkPlugin(
 									return (
 										<AndroidPanelRow
 											key={networkEventResourceId(event)}
-											label={`${event.method} ${networkEventLabel(event).label}`}
+											label={
+												event.method === 'Unknown'
+													? networkEventLabel(event).label
+													: `${event.method} ${networkEventLabel(event).label}`
+											}
 											detail={networkRowSubtitle(event)}
 											onPress={() => openEvent(event)}
 											tone={status.tone === 'info' ? 'default' : status.tone}
@@ -4196,6 +4207,7 @@ export function createNetworkPlugin(
 		systemImage: options.systemImage ?? 'network',
 		section: options.section,
 		aliases: ['requests', 'http', 'api', 'errors', 'traffic'],
+		preferredSheetSize: 'large',
 		Panel: NetworkPanel,
 		install,
 	};

@@ -312,6 +312,7 @@ export function createTimelinePlugin(
 		id,
 		title,
 		description: 'Local activity across instrumented sources',
+		preferredSheetSize: 'large',
 		systemImage: 'clock.arrow.circlepath',
 		section: options.section,
 		aliases: options.aliases ?? ['events', 'trace', 'activity'],

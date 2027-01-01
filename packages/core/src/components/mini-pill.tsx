@@ -15,6 +15,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 import type {
 	DevToolsActionServices,
+	DevToolsBranding,
 	DevToolsPluginWithPillQuickAction,
 	DevToolsPosition,
 } from '../types';
@@ -28,6 +29,7 @@ const HEIGHT = 48;
 const EDGE_MARGIN = 10;
 
 type MiniPillProps = {
+	branding?: DevToolsBranding;
 	label: string;
 	onRestore: () => void;
 	initialPosition?: DevToolsPosition;
@@ -45,6 +47,7 @@ function clamp(value: number, minimum: number, maximum: number): number {
 }
 
 export function MiniPill({
+	branding,
 	label,
 	onRestore,
 	initialPosition,
@@ -167,8 +170,10 @@ export function MiniPill({
 					>
 						<View style={styles.iconSurface}>
 							<SystemIcon
-								color={colors.blue}
-								systemName="wrench.and.screwdriver.fill"
+								color={branding?.accent ?? colors.blue}
+								systemName={
+									branding?.launcherIcon ?? 'wrench.and.screwdriver.fill'
+								}
 								size={15}
 							/>
 						</View>

@@ -101,6 +101,8 @@ export type DevToolsRecording = {
 };
 
 export type DevToolsPluginMetadata = {
+	/** Initial iOS detent for a panel. The user may still resize it. */
+	preferredSheetSize?: 'medium' | 'large';
 	recording?: DevToolsRecording;
 	/** Additional search terms for the sheet and window. */
 	aliases?: readonly string[];

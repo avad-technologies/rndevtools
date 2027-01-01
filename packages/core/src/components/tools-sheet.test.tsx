@@ -122,7 +122,7 @@ jest.mock('@expo/ui/swift-ui/modifiers', () => ({
 	listSectionSpacing: (value: unknown) => value,
 	padding: (value: unknown) => value,
 	presentationBackground: (value: unknown) => value,
-	presentationDetents: (value: unknown) => value,
+	presentationDetents: jest.fn((value: unknown) => value),
 	presentationDragIndicator: (value: unknown) => value,
 	scrollContentBackground: (value: unknown) => value,
 }));
@@ -303,7 +303,12 @@ describe('ToolsSheet', () => {
 	});
 
 	it('hosts a selected React Native panel in sheet mode', async () => {
-		await renderSheet({ selectedPlugin: plugin });
+		await renderSheet({
+			selectedPlugin: { ...plugin, preferredSheetSize: 'large' },
+		});
+		expect(
+			jest.requireMock('@expo/ui/swift-ui/modifiers').presentationDetents,
+		).toHaveBeenCalledWith(['medium', 'large'], { selection: 'large' });
 		expect(screen.getByText('Panel in sheet · top 59')).toBeOnTheScreen();
 	});
 });

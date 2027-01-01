@@ -107,6 +107,7 @@ type ToolsSheetProps = {
 	pinnedPillQuickActionIds: readonly string[];
 	onQuickActionPinnedChange: (pluginId: string, isPinned: boolean) => void;
 	safeAreaTop: number;
+	safeAreaBottom?: number;
 	homeStatus?: readonly DevToolsHomeStatusRow[];
 	onOpenPlugin?: (pluginId: string) => void;
 };
@@ -127,6 +128,7 @@ export function ToolsSheet({
 	pinnedPillQuickActionIds,
 	onQuickActionPinnedChange,
 	safeAreaTop,
+	safeAreaBottom = 0,
 	homeStatus = [],
 	onOpenPlugin,
 }: ToolsSheetProps) {
@@ -185,7 +187,10 @@ export function ToolsSheet({
 	};
 	if (Platform.OS !== 'ios') {
 		const visiblePlugins = sections.flatMap((section) => section.plugins);
-		const sheetHeight = Math.max(360, window.height - safeAreaTop - 24);
+		const sheetHeight = Math.min(
+			window.height,
+			Math.max(360, window.height - safeAreaTop - 24),
+		);
 		return (
 			<Modal
 				animationType="slide"
@@ -199,7 +204,13 @@ export function ToolsSheet({
 			>
 				<View style={styles.androidBackdrop}>
 					<View
-						style={[styles.androidSheet, { height: sheetHeight }]}
+						style={[
+							styles.androidSheet,
+							{
+								height: sheetHeight,
+								paddingBottom: Math.max(8, safeAreaBottom),
+							},
+						]}
 						testID="devtools-sheet"
 					>
 						<View style={styles.androidDragIndicator} />
@@ -390,7 +401,9 @@ export function ToolsSheet({
 			>
 				<Group
 					modifiers={[
-						presentationDetents(['medium', 'large']),
+						presentationDetents(['medium', 'large'], {
+							selection: selectedPlugin?.preferredSheetSize,
+						}),
 						presentationDragIndicator('visible'),
 					]}
 				>
@@ -496,7 +509,7 @@ export function ToolsSheet({
 							    scroll it filters, and free of the grouped list's top inset
 							    that pushed it away from the title. */}
 							<HStack
-								modifiers={[padding({ leading: 20, trailing: 16, bottom: 12 })]}
+								modifiers={[padding({ leading: 20, trailing: 16, bottom: 0 })]}
 								spacing={0}
 							>
 								<HStack
@@ -591,7 +604,9 @@ export function ToolsSheet({
 									>
 										<HStack
 											spacing={8}
-											modifiers={[frame({ maxWidth: Infinity, minHeight: 36 })]}
+											modifiers={[
+												frame({ maxWidth: window.width, minHeight: 36 }),
+											]}
 										>
 											<Image systemName={primary.systemImage} size={17} />
 											<UIText modifiers={[font({ textStyle: 'headline' })]}>

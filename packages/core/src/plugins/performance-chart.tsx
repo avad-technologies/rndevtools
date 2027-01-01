@@ -118,7 +118,7 @@ export function PerformanceChart({
 				</View>
 			) : null}
 			<Text style={[styles.caption, secondary]}>
-				{`${summary.sampleCount} samples · ${review.samples.length} retained${review.droppedSampleCount ? ` · ${review.droppedSampleCount} expired` : ''}`}
+				{`${summary.sampleCount} sample${summary.sampleCount === 1 ? '' : 's'} · ${review.samples.length} retained${review.droppedSampleCount ? ` · ${review.droppedSampleCount} expired` : ''}`}
 				{gapCount
 					? `\n${gapCount} background pause${gapCount === 1 ? '' : 's'} excluded. Lines mark returns.`
 					: ''}

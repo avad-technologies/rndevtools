@@ -413,6 +413,7 @@ export const InternalTools = forwardRef<
 					primaryActionId={primaryActionId}
 					isPresented
 					safeAreaTop={safeAreaInsets.top}
+					safeAreaBottom={safeAreaInsets.bottom}
 					onBack={() => setSelectedPluginId(null)}
 					onClose={close}
 					onPresentationModeChange={setPresentationMode}
@@ -430,6 +431,7 @@ export const InternalTools = forwardRef<
 			) : null}
 			{isPresented && presentationMode === 'window' ? (
 				<FloatingWindow
+					branding={branding}
 					initialPosition={windowPosition}
 					initialSize={windowSize}
 					onBack={() => setSelectedPluginId(null)}
@@ -453,6 +455,7 @@ export const InternalTools = forwardRef<
 			) : null}
 			{isPresented && presentationMode === 'pill' && !active ? (
 				<MiniPill
+					branding={branding}
 					initialPosition={pillPosition}
 					label={selectedPlugin?.title ?? pillLabel ?? title}
 					actions={actionServices}

@@ -22,7 +22,9 @@ it('never measures disabled or unknown views, coalesces commits and drops late c
 	const node = { measureInWindow };
 	await render(<checks.Overlay />);
 	checks.rendered('Card', node);
+	expect(checks.isHighlighting()).toBe(false);
 	checks.setHighlighting(true);
+	expect(checks.isHighlighting()).toBe(true);
 	checks.rendered('Other', node);
 	expect(measureInWindow).not.toHaveBeenCalled();
 	checks.rendered('Card', node);
@@ -40,6 +42,7 @@ it('never measures disabled or unknown views, coalesces commits and drops late c
 		screen.queryByText('Card · 2', { includeHiddenElements: true }),
 	).toBeNull();
 	await act(() => off?.());
+	expect(checks.isHighlighting()).toBe(false);
 	checks.setHighlighting(true);
 	checks.rendered('Card', node);
 	expect(measureInWindow).toHaveBeenCalledTimes(1);
