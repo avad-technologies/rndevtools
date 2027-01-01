@@ -14,7 +14,7 @@ import {
 	parseNetworkUrl,
 } from './network-capture';
 
-export type NetworkSegment = 'all' | 'supabase' | 'errors' | 'slow' | 'unknown';
+export type NetworkSegment = 'all' | 'supabase' | 'errors' | 'slow';
 
 /**
  * The fields request classification actually needs. The on-device `NetworkEvent`
@@ -397,7 +397,7 @@ export function isSystemNetworkEvent(
 
 export function matchesNetworkSegment(
 	event: ClassifiableNetworkRequest,
-	segment: NetworkSegment,
+	segment: NetworkSegment | 'unknown',
 ): boolean {
 	if (segment === 'supabase') return isSupabaseNetworkEvent(event);
 	if (segment === 'unknown') return hasUnknownStatus(event);

@@ -3752,7 +3752,7 @@ export function createNetworkPlugin(
 		const [visibleCount, setVisibleCount] = useState(30);
 		const [cleared, setCleared] = useState(false);
 		const [search, setSearch] = useState('');
-		const [segment, setSegment] = useState<NetworkSegment>('all');
+		const [segment, setSegment] = useState<NetworkSegment | 'unknown'>('all');
 		const [hideSystemTraffic, setHideSystemTraffic] = useState(true);
 
 		// URL parsing per event is the hot path here; recompute only when the
