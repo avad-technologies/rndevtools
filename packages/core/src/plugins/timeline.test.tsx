@@ -54,3 +54,30 @@ it('focuses one interaction, filters sources and recovers when request detail ex
 	await fireEvent.press(screen.getByText('Clear filters'));
 	expect(screen.getByText('Save')).toBeOnTheScreen();
 });
+
+it('opens a linked event without changing future direct visits', async () => {
+	const store = new DevtoolsEventStore({ maxEvents: 20, maxBytes: 10000 });
+	store.append({ at: 100, source: 'Startup', kind: 'phase', title: 'Ready' });
+	store.append({
+		at: 200,
+		source: 'Action',
+		kind: 'local',
+		title: 'Save',
+		correlationId: 'one',
+	});
+	const { Panel } = createTimelinePlugin({ store });
+	const props = {
+		actions: { run: jest.fn() },
+		presentationMode: 'sheet' as const,
+		onPresentationModeChange: jest.fn(),
+		onBack: jest.fn(),
+		onClose: jest.fn(),
+	};
+	const linked = await render(<Panel {...props} initialInteractionId="one" />);
+	expect(screen.queryByText('Ready')).toBeNull();
+	expect(screen.getByText('1 event')).toBeOnTheScreen();
+	await linked.unmount();
+	await render(<Panel {...props} />);
+	expect(screen.getByText('Ready')).toBeOnTheScreen();
+	expect(screen.queryByText('Show all')).toBeNull();
+});

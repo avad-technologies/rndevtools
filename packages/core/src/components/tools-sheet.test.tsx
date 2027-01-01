@@ -280,7 +280,7 @@ describe('ToolsSheet', () => {
 		);
 		await fireEvent.press(screen.getByText('Backend'));
 
-		expect(handlers.onOpenPlugin).toHaveBeenCalledWith('example');
+		expect(handlers.onOpenPlugin).toHaveBeenCalledWith('example', undefined);
 		expect(screen.getByTestId('devtools-tool-row-other')).toBeOnTheScreen();
 	});
 
@@ -292,6 +292,7 @@ describe('ToolsSheet', () => {
 					label: 'Backend',
 					value: 'Remote',
 					badge: { label: 'PREVIEW', tone: 'info' },
+					interactionId: 'selected-event',
 					onPressPluginId: 'example',
 				},
 			],
@@ -299,7 +300,10 @@ describe('ToolsSheet', () => {
 		expect(screen.getByText('Backend')).toBeOnTheScreen();
 		expect(screen.getByText('PREVIEW')).toBeOnTheScreen();
 		await fireEvent.press(screen.getByText('Backend'));
-		expect(handlers.onOpenPlugin).toHaveBeenCalledWith('example');
+		expect(handlers.onOpenPlugin).toHaveBeenCalledWith(
+			'example',
+			'selected-event',
+		);
 	});
 
 	it('hosts a selected React Native panel in sheet mode', async () => {

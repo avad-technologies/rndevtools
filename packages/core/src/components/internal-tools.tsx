@@ -104,7 +104,11 @@ export const InternalTools = forwardRef<
 	if (installerRegistry.current === null) {
 		installerRegistry.current = new PluginInstallerRegistry();
 	}
-	const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+	const [selection, setSelection] = useState<{
+		id: string;
+		interactionId?: string;
+	} | null>(null);
+	const selectedPluginId = selection?.id;
 	const [uncontrolledPresentationMode, setUncontrolledPresentationMode] =
 		useState<DevToolsPresentationMode>(defaultPresentationMode);
 	const presentationMode =
@@ -252,7 +256,7 @@ export const InternalTools = forwardRef<
 
 	useEffect(() => {
 		if (selectedPluginId && !selectedPluginCandidate) {
-			setSelectedPluginId(null);
+			setSelection(null);
 		}
 	}, [selectedPluginCandidate, selectedPluginId]);
 
@@ -298,7 +302,7 @@ export const InternalTools = forwardRef<
 
 	const close = useCallback(() => {
 		setIsPresented(false);
-		setSelectedPluginId(null);
+		setSelection(null);
 	}, []);
 
 	const open = useCallback(() => {
@@ -313,9 +317,9 @@ export const InternalTools = forwardRef<
 	}, [restoreMode, setPresentationMode]);
 
 	const selectPlugin = useCallback(
-		(plugin: DevToolsPlugin) => {
+		(plugin: DevToolsPlugin, interactionId?: string) => {
 			if (isPanelPlugin(plugin)) {
-				setSelectedPluginId(plugin.id);
+				setSelection({ id: plugin.id, interactionId });
 				return;
 			}
 			void actionServices.run({
@@ -334,12 +338,12 @@ export const InternalTools = forwardRef<
 	);
 
 	const openPlugin = useCallback(
-		(pluginId: string) => {
+		(pluginId: string, interactionId?: string) => {
 			const plugin = validatedPlugins.find((entry) => entry.id === pluginId);
 			if (!plugin) return;
 			if (presentationMode === 'pill') setPresentationMode(restoreMode);
 			setIsPresented(true);
-			selectPlugin(plugin);
+			selectPlugin(plugin, interactionId);
 		},
 		[
 			presentationMode,
@@ -414,7 +418,7 @@ export const InternalTools = forwardRef<
 					isPresented
 					safeAreaTop={safeAreaInsets.top}
 					safeAreaBottom={safeAreaInsets.bottom}
-					onBack={() => setSelectedPluginId(null)}
+					onBack={() => setSelection(null)}
 					onClose={close}
 					onPresentationModeChange={setPresentationMode}
 					onSelectPlugin={selectPlugin}
@@ -426,6 +430,7 @@ export const InternalTools = forwardRef<
 					onPluginError={handlePluginError}
 					actions={actionServices}
 					homeStatus={homeStatus}
+					initialInteractionId={selection?.interactionId}
 					onOpenPlugin={openPlugin}
 				/>
 			) : null}
@@ -434,7 +439,7 @@ export const InternalTools = forwardRef<
 					branding={branding}
 					initialPosition={windowPosition}
 					initialSize={windowSize}
-					onBack={() => setSelectedPluginId(null)}
+					onBack={() => setSelection(null)}
 					onClose={close}
 					onPresentationModeChange={setPresentationMode}
 					onSelectPlugin={selectPlugin}
@@ -450,6 +455,7 @@ export const InternalTools = forwardRef<
 					onSizeChange={setPersistedSize}
 					actions={actionServices}
 					homeStatus={homeStatus}
+					initialInteractionId={selection?.interactionId}
 					onOpenPlugin={openPlugin}
 				/>
 			) : null}

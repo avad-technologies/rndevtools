@@ -59,7 +59,8 @@ type FloatingWindowProps = {
 	pinnedPillQuickActionIds?: readonly string[];
 	onQuickActionPinnedChange?: (pluginId: string, isPinned: boolean) => void;
 	homeStatus?: readonly DevToolsHomeStatusRow[];
-	onOpenPlugin?: (pluginId: string) => void;
+	initialInteractionId?: string;
+	onOpenPlugin?: (pluginId: string, interactionId?: string) => void;
 };
 
 function clamp(value: number, minimum: number, maximum: number): number {
@@ -85,6 +86,7 @@ export function FloatingWindow({
 	pinnedPillQuickActionIds = [],
 	onQuickActionPinnedChange,
 	homeStatus = [],
+	initialInteractionId,
 	onOpenPlugin,
 }: FloatingWindowProps) {
 	const { styles, colors } = usePanelStyles(themes);
@@ -292,6 +294,7 @@ export function FloatingWindow({
 	}));
 
 	const panelProps = {
+		initialInteractionId,
 		onBack,
 		onClose,
 		presentationMode: 'window' as const,
@@ -416,7 +419,10 @@ export function FloatingWindow({
 												key={row.id}
 												onPress={() => {
 													setQuery('');
-													onOpenPlugin(row.onPressPluginId ?? '');
+													onOpenPlugin(
+														row.onPressPluginId ?? '',
+														row.interactionId,
+													);
 												}}
 												style={[
 													styles.statusRow,

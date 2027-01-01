@@ -41,6 +41,7 @@ export function createTimelinePlugin(
 	const title = options.title ?? 'Timeline';
 	const id = options.id ?? 'timeline';
 	function Timeline({
+		initialInteractionId,
 		onBack,
 		registerBackHandler,
 		actions,
@@ -54,7 +55,9 @@ export function createTimelinePlugin(
 		);
 		const [query, setQuery] = useState('');
 		const [source, setSource] = useState<string>();
-		const [focus, setFocus] = useState(options.initialInteraction);
+		const [focus, setFocus] = useState(
+			() => initialInteractionId ?? options.initialInteraction?.(),
+		);
 		const [detail, setDetail] = useState<DevtoolsEvent['id']>();
 		const [notice, setNotice] = useState('');
 		const current = events.find((event) => event.id === detail);
@@ -200,8 +203,9 @@ export function createTimelinePlugin(
 							<View style={styles.grow}>
 								<Text style={styles.copy}>{base.at(-1)?.title}</Text>
 								<Text style={styles.small}>
-									{formatDuration((base.at(-1)?.at ?? start) - start)} ·{' '}
-									{base.length} events
+									{base.length === 1
+										? '1 event'
+										: `${formatDuration((base.at(-1)?.at ?? start) - start)} · ${base.length} events`}
 								</Text>
 							</View>
 							<Text style={styles.action}>Show all</Text>
@@ -355,7 +359,7 @@ const themes = createPanelStyles((colors) =>
 		},
 		row: {
 			flexDirection: 'row',
-			paddingVertical: 14,
+			paddingVertical: 10,
 			paddingHorizontal: 12,
 			gap: 10,
 			alignItems: 'center',

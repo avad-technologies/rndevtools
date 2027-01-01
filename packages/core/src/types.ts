@@ -82,6 +82,8 @@ export type DevToolsPillQuickAction = {
 };
 
 export type DevToolsPanelProps = {
+	/** Correlation to focus when opening from a linked status row. */
+	initialInteractionId?: string;
 	/** Panels with nested navigation may consume Android Back before returning home. */
 	registerBackHandler?: (handler: () => void) => () => void;
 	onBack: () => void;
@@ -156,6 +158,8 @@ export type DevToolsHomeStatusRow = {
 	};
 	/** Opens this plugin's panel when the row is tapped. */
 	onPressPluginId?: string;
+	/** Optional, local correlation ID supplied to the destination panel. */
+	interactionId?: string;
 };
 
 export type DevToolsBranding = {

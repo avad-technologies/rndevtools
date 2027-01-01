@@ -109,7 +109,8 @@ type ToolsSheetProps = {
 	safeAreaTop: number;
 	safeAreaBottom?: number;
 	homeStatus?: readonly DevToolsHomeStatusRow[];
-	onOpenPlugin?: (pluginId: string) => void;
+	initialInteractionId?: string;
+	onOpenPlugin?: (pluginId: string, interactionId?: string) => void;
 };
 
 export function ToolsSheet({
@@ -130,6 +131,7 @@ export function ToolsSheet({
 	safeAreaTop,
 	safeAreaBottom = 0,
 	homeStatus = [],
+	initialInteractionId,
 	onOpenPlugin,
 }: ToolsSheetProps) {
 	const { styles, colors } = usePanelStyles(themes);
@@ -171,6 +173,7 @@ export function ToolsSheet({
 		};
 	}, []);
 	const panelProps = {
+		initialInteractionId,
 		registerBackHandler,
 		onBack,
 		onClose,
@@ -339,7 +342,10 @@ export function ToolsSheet({
 													key={row.id}
 													onPress={() => {
 														setQuery('');
-														onOpenPlugin(row.onPressPluginId ?? '');
+														onOpenPlugin(
+															row.onPressPluginId ?? '',
+															row.interactionId,
+														);
 													}}
 													style={[
 														styles.androidStatusRow,
@@ -553,7 +559,10 @@ export function ToolsSheet({
 													modifiers={[buttonStyle('plain')]}
 													onPress={() => {
 														setQuery('');
-														onOpenPlugin(row.onPressPluginId ?? '');
+														onOpenPlugin(
+															row.onPressPluginId ?? '',
+															row.interactionId,
+														);
 													}}
 												>
 													<HomeStatusRowContent row={row} />
