@@ -402,7 +402,7 @@ into `node_modules/electron/dist`; every later run reuses it. `package` and
 `make` never use that copy: electron-builder downloads the same zip through its
 own `@electron/get`, reuses one already in Electron's cache
 (`~/Library/Caches/electron` on macOS), and still fetches `SHASUMS256.txt` on
-every run. Packaging offline therefore needs a seeded `SHASUMS256.txt-45.6.1`
+every run. Packaging offline therefore needs a seeded `SHASUMS256.txt-45.8.2`
 (named for the pinned version) in that cache root, or electron-builder's
 `electronDist` option. On an offline machine or behind a proxy, set
 `ELECTRON_MIRROR` before the first run; it applies to both downloads.
