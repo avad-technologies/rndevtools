@@ -310,6 +310,41 @@ async function seededDiagnostics() {
 }
 
 describe('NetworkPanel', () => {
+	it('opens a linked observation, previews only public metadata and handles nested Back', async () => {
+		const network = createNetworkPluginBase({ operations: ['save'] });
+		const dispose = network.plugin.install?.();
+		const call = network.observe('save', 'POST', 1);
+		call?.finish({ status: 503 });
+		expect(network.selectRequest(call?.resourceId ?? '')).toBe(true);
+		const share = jest.spyOn(Share, 'share').mockResolvedValue({
+			action: 'dismissedAction',
+			activityType: undefined,
+		});
+		const actions = createActions();
+		let back = () => {};
+		await render(
+			<network.plugin.Panel
+				{...panelProps(actions)}
+				registerBackHandler={(handler) => {
+					back = handler;
+					return () => {};
+				}}
+			/>,
+		);
+		expect(screen.getByText('503')).toBeOnTheScreen();
+		expect(screen.queryByTestId('devtools-network-copy-curl')).toBeNull();
+		await fireEvent.press(screen.getByTestId('devtools-network-preview'));
+		const message = actions.run.mock.calls[0]?.[0].confirmation.message;
+		expect(message).toMatch(/Operation: save/);
+		expect(message).not.toMatch(/URL|session|headers|resource|cause|body/i);
+		expect(share).toHaveBeenCalledWith({ message });
+		await act(() => back());
+		expect(screen.getByTestId('devtools-network-row-1')).toBeOnTheScreen();
+		expect(screen.queryByText('Network conditions')).toBeNull();
+		share.mockRestore();
+		await disposeDiagnostics(dispose);
+	});
+
 	it('lists requests, hides system traffic by default, and filters segments', async () => {
 		const { diagnostics, dispose } = await seededDiagnostics();
 		await render(<diagnostics.plugin.Panel {...panelProps(createActions())} />);

@@ -22,14 +22,17 @@ jest.mock('./tools-sheet', () => {
 	return {
 		ToolsSheet: ({
 			selectedPlugin,
+			title,
 			onPresentationModeChange,
 			onQuickActionPinnedChange,
 		}: {
 			selectedPlugin?: DevToolsPlugin;
+			title: string;
 			onPresentationModeChange: InternalToolsProps['onPresentationModeChange'];
 			onQuickActionPinnedChange: (pluginId: string, isPinned: boolean) => void;
 		}) => (
 			<View testID="sheet">
+				<Text>{title}</Text>
 				<Text>{selectedPlugin?.id ?? 'list'}</Text>
 				<Pressable
 					onPress={() => onPresentationModeChange?.('window')}
@@ -105,6 +108,67 @@ const quickActionPlugin: DevToolsPlugin = {
 describe('InternalTools', () => {
 	afterEach(() => {
 		jest.restoreAllMocks();
+	});
+
+	it('uses neutral defaults and updates host identity without a collector restart', async () => {
+		const ref = createRef<InternalToolsHandle>();
+		const install = jest.fn(() => jest.fn());
+		const tools = [{ ...plugin, install }];
+		const view = await render(
+			<InternalTools enabled plugins={tools} ref={ref} />,
+		);
+		await act(() => ref.current?.open());
+		expect(screen.getByText('Developer Tools')).toBeOnTheScreen();
+		await view.rerender(
+			<InternalTools
+				enabled
+				plugins={tools}
+				ref={ref}
+				branding={{ name: 'ExampleApp' }}
+			/>,
+		);
+		expect(screen.getByText('ExampleApp tools')).toBeOnTheScreen();
+		await view.rerender(
+			<InternalTools
+				enabled
+				plugins={tools}
+				ref={ref}
+				title="Diagnostics"
+				branding={{ name: 'ExampleApp' }}
+			/>,
+		);
+		expect(screen.getByText('Diagnostics')).toBeOnTheScreen();
+		expect(install).toHaveBeenCalledTimes(1);
+	});
+	it('keeps the recording control available when the idle launcher is hidden', async () => {
+		let time: string | null = null;
+		let notify = () => {};
+		const recording = {
+			subscribe: (listener: () => void) => {
+				notify = listener;
+				return () => {};
+			},
+			getSnapshot: () => time,
+			stop: jest.fn(),
+		};
+		await render(
+			<InternalTools
+				enabled
+				launcherHidden
+				plugins={[{ ...plugin, recording }]}
+			/>,
+		);
+		expect(screen.queryByTestId('launcher')).toBeNull();
+		await act(() => {
+			time = '0:01';
+			notify();
+		});
+		expect(screen.getByTestId('launcher')).toBeOnTheScreen();
+		await act(() => {
+			time = null;
+			notify();
+		});
+		expect(screen.queryByTestId('launcher')).toBeNull();
 	});
 
 	it('opens plugins imperatively and preserves selection across presentations', async () => {
