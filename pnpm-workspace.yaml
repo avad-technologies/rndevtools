@@ -38,8 +38,8 @@ catalog:
   "@heroui-pro/react": 1.0.1
   "@heroui/react": 3.2.8
   "@heroui/styles": 3.2.8
-  "@hugeicons/core-free-icons": 4.4.0
-  "@hugeicons/react-native": 1.0.17
+  "@hugeicons/core-free-icons": 4.5.1
+  "@hugeicons/react-native": 1.0.18
   "@playwright/test": 1.65.2
   "@react-aria/ssr": 3.10.1
   "@react-aria/utils": 3.34.1

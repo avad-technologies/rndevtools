@@ -50,6 +50,8 @@ export type NetworkEvent = {
 	startedAt: number;
 	method: string;
 	url: string;
+	/** Static host operation from a metadata-only source. No URL or headers were read. */
+	observation?: Readonly<{ operation?: string; attempt?: number }>;
 	state: NetworkEventState;
 	status?: number;
 	durationMs: number;

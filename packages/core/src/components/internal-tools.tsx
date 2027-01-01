@@ -6,6 +6,7 @@ import {
 	useMemo,
 	useRef,
 	useState,
+	useSyncExternalStore,
 } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -43,9 +44,14 @@ export const InternalTools = forwardRef<
 	{
 		enabled,
 		visible = enabled,
+		launcherHidden = false,
+		branding,
+		primaryActionId,
 		plugins,
 		homeStatus,
-		title = 'Developer Tools',
+		title = branding?.name?.trim()
+			? `${branding.name.trim()} tools`
+			: 'Developer Tools',
 		launcherLabel = 'Open developer tools',
 		pillLabel,
 		defaultPresentationMode = 'sheet',
@@ -98,7 +104,11 @@ export const InternalTools = forwardRef<
 	if (installerRegistry.current === null) {
 		installerRegistry.current = new PluginInstallerRegistry();
 	}
-	const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+	const [selection, setSelection] = useState<{
+		id: string;
+		interactionId?: string;
+	} | null>(null);
+	const selectedPluginId = selection?.id;
 	const [uncontrolledPresentationMode, setUncontrolledPresentationMode] =
 		useState<DevToolsPresentationMode>(defaultPresentationMode);
 	const presentationMode =
@@ -246,7 +256,7 @@ export const InternalTools = forwardRef<
 
 	useEffect(() => {
 		if (selectedPluginId && !selectedPluginCandidate) {
-			setSelectedPluginId(null);
+			setSelection(null);
 		}
 	}, [selectedPluginCandidate, selectedPluginId]);
 
@@ -292,7 +302,7 @@ export const InternalTools = forwardRef<
 
 	const close = useCallback(() => {
 		setIsPresented(false);
-		setSelectedPluginId(null);
+		setSelection(null);
 	}, []);
 
 	const open = useCallback(() => {
@@ -307,9 +317,9 @@ export const InternalTools = forwardRef<
 	}, [restoreMode, setPresentationMode]);
 
 	const selectPlugin = useCallback(
-		(plugin: DevToolsPlugin) => {
+		(plugin: DevToolsPlugin, interactionId?: string) => {
 			if (isPanelPlugin(plugin)) {
-				setSelectedPluginId(plugin.id);
+				setSelection({ id: plugin.id, interactionId });
 				return;
 			}
 			void actionServices.run({
@@ -328,12 +338,12 @@ export const InternalTools = forwardRef<
 	);
 
 	const openPlugin = useCallback(
-		(pluginId: string) => {
+		(pluginId: string, interactionId?: string) => {
 			const plugin = validatedPlugins.find((entry) => entry.id === pluginId);
 			if (!plugin) return;
 			if (presentationMode === 'pill') setPresentationMode(restoreMode);
 			setIsPresented(true);
-			selectPlugin(plugin);
+			selectPlugin(plugin, interactionId);
 		},
 		[
 			presentationMode,
@@ -357,12 +367,41 @@ export const InternalTools = forwardRef<
 		[reportRuntimeError],
 	);
 
+	const recordings = useMemo(
+		() =>
+			enabled ? validatedPlugins.filter((plugin) => plugin.recording) : [],
+		[enabled, validatedPlugins],
+	);
+	const subscribeRecording = useCallback(
+		(listener: () => void) => {
+			const cleanups = recordings.map((plugin) =>
+				plugin.recording?.subscribe(listener),
+			);
+			return () => {
+				for (const unsubscribe of cleanups) unsubscribe?.();
+			};
+		},
+		[recordings],
+	);
+	const readRecording = () =>
+		recordings.find((plugin) => plugin.recording?.getSnapshot() != null);
+	const active = useSyncExternalStore(
+		subscribeRecording,
+		readRecording,
+		readRecording,
+	);
 	if (!enabled || !visible) return null;
+	const showLauncher =
+		(!isPresented && (!launcherHidden || active)) ||
+		(isPresented && presentationMode === 'pill' && active);
 
 	return (
 		<View pointerEvents="box-none" style={styles.overlay}>
-			{isPresented ? null : (
+			{!showLauncher ? null : (
 				<FloatingLauncher
+					branding={branding}
+					recording={active?.recording}
+					onOpenRecording={active ? () => openPlugin(active.id) : undefined}
 					initialPosition={launcherPosition}
 					label={launcherLabel}
 					onOpen={open}
@@ -374,9 +413,12 @@ export const InternalTools = forwardRef<
 			)}
 			{isPresented && presentationMode === 'sheet' ? (
 				<ToolsSheet
+					branding={branding}
+					primaryActionId={primaryActionId}
 					isPresented
 					safeAreaTop={safeAreaInsets.top}
-					onBack={() => setSelectedPluginId(null)}
+					safeAreaBottom={safeAreaInsets.bottom}
+					onBack={() => setSelection(null)}
 					onClose={close}
 					onPresentationModeChange={setPresentationMode}
 					onSelectPlugin={selectPlugin}
@@ -388,14 +430,16 @@ export const InternalTools = forwardRef<
 					onPluginError={handlePluginError}
 					actions={actionServices}
 					homeStatus={homeStatus}
+					initialInteractionId={selection?.interactionId}
 					onOpenPlugin={openPlugin}
 				/>
 			) : null}
 			{isPresented && presentationMode === 'window' ? (
 				<FloatingWindow
+					branding={branding}
 					initialPosition={windowPosition}
 					initialSize={windowSize}
-					onBack={() => setSelectedPluginId(null)}
+					onBack={() => setSelection(null)}
 					onClose={close}
 					onPresentationModeChange={setPresentationMode}
 					onSelectPlugin={selectPlugin}
@@ -411,11 +455,13 @@ export const InternalTools = forwardRef<
 					onSizeChange={setPersistedSize}
 					actions={actionServices}
 					homeStatus={homeStatus}
+					initialInteractionId={selection?.interactionId}
 					onOpenPlugin={openPlugin}
 				/>
 			) : null}
-			{isPresented && presentationMode === 'pill' ? (
+			{isPresented && presentationMode === 'pill' && !active ? (
 				<MiniPill
+					branding={branding}
 					initialPosition={pillPosition}
 					label={selectedPlugin?.title ?? pillLabel ?? title}
 					actions={actionServices}

@@ -6,6 +6,7 @@ import {
 	Label,
 	LabeledContent,
 	List,
+	RNHostView,
 	Section,
 	Text as UIText,
 } from '@expo/ui/swift-ui';
@@ -33,7 +34,10 @@ import type {
 	DevToolsSystemImage,
 } from '../types';
 
+import { PerformanceChart, reviewClock } from './performance-chart';
+
 export type PerformanceSample = {
+	gapBefore?: boolean;
 	at: number;
 	durationMs: number;
 	frameCount: number;
@@ -51,6 +55,8 @@ export type PerformanceReviewGrade =
 
 export type PerformanceReviewSummary = {
 	grade: PerformanceReviewGrade;
+	frameCount: number;
+	slowFrameCount: number;
 	durationMs: number;
 	averageJsFps: number;
 	slowFrameRatio: number;
@@ -67,6 +73,13 @@ export type PerformanceReviewSnapshot = {
 	samples: readonly PerformanceSample[];
 	summary: PerformanceReviewSummary;
 	droppedSampleCount: number;
+	gapCount: number;
+	paused: boolean;
+	benchmark?: Readonly<{
+		warmupRemainingMs: number;
+		targetMs: number;
+		previous?: PerformanceReviewSummary;
+	}>;
 	error?: string;
 };
 
@@ -85,6 +98,8 @@ export type PerformanceAppStateSource = {
 
 export type PerformancePluginOptions = {
 	sampleIntervalMs?: number;
+	/** Repeatable active-time run with a discarded warmup. Set false to hide. */
+	benchmark?: false | { warmupMs: number; durationMs: number };
 	eventLoopIntervalMs?: number;
 	slowFrameThresholdMs?: number;
 	frozenFrameThresholdMs?: number;
@@ -102,6 +117,8 @@ export type PerformancePluginOptions = {
 export type PerformancePlugin = {
 	plugin: DevToolsPanelPlugin;
 	startReview: () => void;
+	startBenchmark: () => void;
+	subscribe: (listener: () => void) => () => void;
 	stopReview: () => PerformanceReviewSummary;
 	recordSample: (sample: PerformanceSample) => void;
 	getSnapshot: () => PerformanceReviewSnapshot;
@@ -154,41 +171,61 @@ function defaultAppStateSource(): PerformanceAppStateSource {
 	};
 }
 
+function emptyTotals() {
+	return {
+		durationMs: 0,
+		frameCount: 0,
+		slowFrameCount: 0,
+		frozenFrameCount: 0,
+		longestFrameMs: 0,
+		worstEventLoopDelayMs: 0,
+		sampleCount: 0,
+	};
+}
+
+function nonNegative(n: number) {
+	return Number.isFinite(n) ? Math.max(0, n) : 0;
+}
+
+function accumulate(
+	totals: ReturnType<typeof emptyTotals>,
+	sample: PerformanceSample,
+) {
+	totals.durationMs += nonNegative(sample.durationMs);
+	totals.frameCount += nonNegative(sample.frameCount);
+	totals.slowFrameCount += nonNegative(sample.slowFrameCount);
+	totals.frozenFrameCount += nonNegative(sample.frozenFrameCount);
+	totals.longestFrameMs = Math.max(
+		totals.longestFrameMs,
+		nonNegative(sample.longestFrameMs),
+	);
+	totals.worstEventLoopDelayMs = Math.max(
+		totals.worstEventLoopDelayMs,
+		nonNegative(sample.worstEventLoopDelayMs),
+	);
+	totals.sampleCount++;
+}
+
 export function summarizePerformanceSamples(
 	samples: readonly PerformanceSample[],
 ): PerformanceReviewSummary {
-	let durationMs = 0;
-	let frameCount = 0;
-	let reportedSlowFrameCount = 0;
-	let reportedFrozenFrameCount = 0;
-	let longestFrameMs = 0;
-	let worstEventLoopDelayMs = 0;
-	for (const sample of samples) {
-		durationMs += Number.isFinite(sample.durationMs)
-			? Math.max(0, sample.durationMs)
-			: 0;
-		frameCount += Number.isFinite(sample.frameCount)
-			? Math.max(0, sample.frameCount)
-			: 0;
-		reportedSlowFrameCount += Number.isFinite(sample.slowFrameCount)
-			? Math.max(0, sample.slowFrameCount)
-			: 0;
-		reportedFrozenFrameCount += Number.isFinite(sample.frozenFrameCount)
-			? Math.max(0, sample.frozenFrameCount)
-			: 0;
-		longestFrameMs = Math.max(
-			longestFrameMs,
-			Number.isFinite(sample.longestFrameMs)
-				? Math.max(0, sample.longestFrameMs)
-				: 0,
-		);
-		worstEventLoopDelayMs = Math.max(
-			worstEventLoopDelayMs,
-			Number.isFinite(sample.worstEventLoopDelayMs)
-				? Math.max(0, sample.worstEventLoopDelayMs)
-				: 0,
-		);
-	}
+	const totals = emptyTotals();
+	for (const sample of samples) accumulate(totals, sample);
+	return summarize(totals);
+}
+
+function summarize(
+	totals: ReturnType<typeof emptyTotals>,
+): PerformanceReviewSummary {
+	const {
+		durationMs,
+		frameCount,
+		slowFrameCount: reportedSlowFrameCount,
+		frozenFrameCount: reportedFrozenFrameCount,
+		longestFrameMs,
+		worstEventLoopDelayMs,
+		sampleCount,
+	} = totals;
 	const slowFrameCount = Math.min(frameCount, reportedSlowFrameCount);
 	const frozenFrameCount = Math.min(slowFrameCount, reportedFrozenFrameCount);
 	const averageJsFps =
@@ -198,7 +235,7 @@ export function summarizePerformanceSamples(
 			? Math.round((slowFrameCount / frameCount) * 10_000) / 10_000
 			: 0;
 	let grade: PerformanceReviewGrade = 'notEnoughData';
-	if (samples.length > 0 && durationMs >= 500) {
+	if (sampleCount > 0 && durationMs >= 500) {
 		if (
 			averageJsFps < 30 ||
 			frozenFrameCount > 0 ||
@@ -223,7 +260,9 @@ export function summarizePerformanceSamples(
 		frozenFrameCount,
 		longestFrameMs: Math.round(longestFrameMs * 10) / 10,
 		worstEventLoopDelayMs: Math.round(worstEventLoopDelayMs * 10) / 10,
-		sampleCount: samples.length,
+		sampleCount,
+		frameCount,
+		slowFrameCount,
 	};
 }
 
@@ -300,6 +339,18 @@ export function createPerformancePlugin(
 			`maxSampleBytes cannot exceed ${MAX_PERFORMANCE_SAMPLE_BYTES}`,
 		);
 	}
+	const benchmark = options.benchmark ?? { warmupMs: 5000, durationMs: 30000 };
+	if (
+		benchmark &&
+		(!Number.isFinite(benchmark.warmupMs) ||
+			benchmark.warmupMs < 0 ||
+			benchmark.warmupMs > 60000 ||
+			!Number.isFinite(benchmark.durationMs) ||
+			benchmark.durationMs < 500 ||
+			benchmark.durationMs > MAX_PERFORMANCE_INTERVAL_MS)
+	) {
+		throw new Error('Invalid performance comparison timing.');
+	}
 	const scheduler = options.scheduler ?? defaultScheduler();
 	const appStateSource = options.appState ?? defaultAppStateSource();
 	const sampleStore = new BoundedEventStore<PerformanceSample>({
@@ -314,6 +365,8 @@ export function createPerformancePlugin(
 		samples: [],
 		summary: summarizePerformanceSamples([]),
 		droppedSampleCount: 0,
+		gapCount: 0,
+		paused: false,
 	});
 	let collectorActive = false;
 	let recording = false;
@@ -332,7 +385,13 @@ export function createPerformancePlugin(
 	let eventLoopHandle: unknown;
 	let sampleHandle: unknown;
 	let schedulerError: string | undefined;
-	let totalSampleCount = 0;
+	let totals = emptyTotals();
+	let gapCount = 0;
+	let gapBefore = false;
+	let comparing = false;
+	let warmupRemainingMs = 0;
+	let lastBenchmark: PerformanceReviewSummary | undefined;
+	let previous: PerformanceReviewSummary | undefined;
 	let scheduleGeneration = 0;
 
 	const publish = (status?: PerformanceReviewSnapshot['status']): void => {
@@ -344,8 +403,14 @@ export function createPerformancePlugin(
 			startedAt,
 			stoppedAt,
 			samples,
-			summary: summarizePerformanceSamples(samples),
-			droppedSampleCount: Math.max(0, totalSampleCount - samples.length),
+			summary: Object.freeze(summarize(totals)),
+			droppedSampleCount: Math.max(0, totals.sampleCount - samples.length),
+			paused: recording && currentAppState !== 'active',
+			gapCount,
+			benchmark:
+				comparing && benchmark
+					? { warmupRemainingMs, targetMs: benchmark.durationMs, previous }
+					: undefined,
 			error: schedulerError,
 		});
 	};
@@ -402,14 +467,17 @@ export function createPerformancePlugin(
 				'Performance sample counts must satisfy frozen <= slow <= total frames.',
 			);
 		}
-		sampleStore.append(detachedSample);
-		totalSampleCount += 1;
+		if (gapBefore) detachedSample.gapBefore = true;
+		gapBefore = false;
+		accumulate(totals, detachedSample);
+		sampleStore.append(Object.freeze(detachedSample));
 		publish();
 	};
 
-	const resetWindow = (at: number): void => {
+	const resetWindow = (at: number, resetFrame = false): void => {
 		windowStartedAt = at;
-		lastFrameAt = null;
+		// Sampling boundaries must not lose the frame spanning two windows.
+		if (resetFrame) lastFrameAt = null;
 		frameCount = 0;
 		slowFrameCount = 0;
 		frozenFrameCount = 0;
@@ -420,7 +488,13 @@ export function createPerformancePlugin(
 	const flushWindow = (): void => {
 		const at = scheduler.now();
 		const durationMs = Math.max(0, at - windowStartedAt);
-		if (durationMs > 0 && (frameCount > 0 || worstEventLoopDelayMs > 0)) {
+		if (warmupRemainingMs > 0) {
+			warmupRemainingMs = Math.max(0, warmupRemainingMs - durationMs);
+			resetWindow(at, true);
+			publish();
+			return;
+		}
+		if (durationMs > 0) {
 			recordSample({
 				at: Date.now(),
 				durationMs,
@@ -477,13 +551,24 @@ export function createPerformancePlugin(
 		}
 	};
 
+	const nextInterval = () => {
+		if (!comparing || !benchmark) return sampleIntervalMs;
+		const remaining =
+			warmupRemainingMs || benchmark.durationMs - totals.durationMs;
+		return Math.max(1, Math.min(sampleIntervalMs, remaining));
+	};
 	const onSampleTick = (generation: number): void => {
 		if (!isCurrentSchedule(generation)) return;
 		try {
 			flushWindow();
+			if (!isCurrentSchedule(generation)) return;
+			if (comparing && benchmark && totals.durationMs >= benchmark.durationMs) {
+				stopReview(false);
+				return;
+			}
 			sampleHandle = scheduler.setTimer(
 				() => onSampleTick(generation),
-				sampleIntervalMs,
+				nextInterval(),
 			);
 		} catch (error) {
 			failScheduler(error);
@@ -532,7 +617,7 @@ export function createPerformancePlugin(
 		const now = scheduler.now();
 		const generation = scheduleGeneration + 1;
 		scheduleGeneration = generation;
-		resetWindow(now);
+		resetWindow(now, true);
 		expectedEventLoopAt = now + eventLoopIntervalMs;
 		frameHandle = scheduler.requestFrame((timestamp) =>
 			onFrame(generation, timestamp),
@@ -543,11 +628,11 @@ export function createPerformancePlugin(
 		);
 		sampleHandle = scheduler.setTimer(
 			() => onSampleTick(generation),
-			sampleIntervalMs,
+			nextInterval(),
 		);
 	};
 
-	const startReview = (): void => {
+	const start = (compare: boolean): void => {
 		if (!collectorActive) {
 			throw new Error(
 				'Performance review is unavailable while tools are disabled.',
@@ -569,7 +654,12 @@ export function createPerformancePlugin(
 		}
 		cancelScheduledWork();
 		sampleStore.clear();
-		totalSampleCount = 0;
+		totals = emptyTotals();
+		gapCount = 0;
+		gapBefore = false;
+		comparing = compare;
+		warmupRemainingMs = compare && benchmark ? benchmark.warmupMs : 0;
+		previous = compare ? lastBenchmark : undefined;
 		schedulerError = undefined;
 		recording = true;
 		startedAt = Date.now();
@@ -590,10 +680,15 @@ export function createPerformancePlugin(
 		publish('recording');
 	};
 
-	const stopReview = (): PerformanceReviewSummary => {
+	const startReview = () => start(false);
+	const startBenchmark = () => {
+		if (!benchmark) throw new Error('Performance comparisons are disabled.');
+		start(true);
+	};
+	const stopReview = (flush = true): PerformanceReviewSummary => {
 		if (recording) {
 			try {
-				flushWindow();
+				if (flush && currentAppState === 'active') flushWindow();
 			} catch (error) {
 				failScheduler(error);
 				return reviewStore.getSnapshot().summary;
@@ -601,6 +696,8 @@ export function createPerformancePlugin(
 			recording = false;
 			stoppedAt = Date.now();
 			cancelScheduledWork();
+			if (comparing && benchmark && totals.durationMs >= benchmark.durationMs)
+				lastBenchmark = Object.freeze(summarize(totals));
 			publish('stopped');
 		}
 		return reviewStore.getSnapshot().summary;
@@ -620,10 +717,14 @@ export function createPerformancePlugin(
 			}
 			cancelScheduledWork();
 			lastFrameAt = null;
+			gapCount++;
+			gapBefore = true;
+			publish();
 			return;
 		}
 		try {
 			scheduleWork();
+			publish();
 		} catch (error) {
 			failScheduler(error);
 		}
@@ -633,7 +734,18 @@ export function createPerformancePlugin(
 		collectorActive = true;
 		addCleanup(() => {
 			collectorActive = false;
-			stopReview();
+			stopReview(false);
+			sampleStore.clear();
+			totals = emptyTotals();
+			previous = undefined;
+			lastBenchmark = undefined;
+			comparing = false;
+			gapBefore = false;
+			gapCount = 0;
+			startedAt = null;
+			stoppedAt = null;
+			schedulerError = undefined;
+			publish('stopped');
 		});
 		currentAppState = appStateSource.getCurrentState();
 		const dispose = appStateSource.subscribe(handleAppStateChange);
@@ -653,20 +765,59 @@ export function createPerformancePlugin(
 		);
 		const summary = review.summary;
 		const grade = gradePresentation(summary.grade);
+		const warmup = review.benchmark?.warmupRemainingMs;
+		const activeLabel = review.paused
+			? 'Paused in background'
+			: warmup
+				? `Warmup · ${Math.ceil(warmup / 1000)} s`
+				: review.benchmark
+					? 'Measuring comparison'
+					: 'Recording';
+		const comparisonLabel = benchmark
+			? `Compare · ${formatDuration(benchmark.durationMs)}`
+			: '';
+		const note =
+			review.status === 'recording'
+				? 'Return to the app. Tap Stop on the timer to finish.'
+				: benchmark
+					? `Comparisons discard a ${formatDuration(benchmark.warmupMs)} warmup. Repeat the same interaction on the same device. Measures JavaScript callbacks only.`
+					: 'Measures JavaScript callbacks only.';
+		const compare = () => {
+			void actions.run({
+				pluginId: id,
+				label: 'Start timed comparison',
+				action: startBenchmark,
+			});
+		};
+		const samplesLabel = `Recent samples · ${Math.min(30, review.samples.length)}`;
 		const shareReview = () => {
-			shareDiagnosticContent({
-				title,
-				message: serializeValue(
-					{
-						measurement: 'React Native runtime / JavaScript responsiveness',
-						startedAt: review.startedAt,
-						stoppedAt: review.stoppedAt,
-						error: review.error,
-						summary,
-						samples: review.samples,
-					},
-					1024 * 1024,
-				).text,
+			const message = serializeValue(
+				{
+					measurement: 'React Native runtime / JavaScript responsiveness',
+					startedAt: review.startedAt,
+					stoppedAt: review.stoppedAt,
+					summary,
+					gapCount: review.gapCount,
+					droppedSampleCount: review.droppedSampleCount,
+					retainedSamples: review.samples,
+				},
+				1024 * 1024,
+			).text;
+			void actions.run({
+				pluginId: id,
+				label: 'Share review',
+				confirmation: {
+					title: 'Share performance data?',
+					message: `Includes the run times, JS frame totals and ${review.samples.length} retained timing samples.`,
+					confirmLabel: 'Share',
+				},
+				action: () => {
+					if (
+						collectorActive &&
+						reviewStore.getSnapshot().startedAt === review.startedAt
+					)
+						shareDiagnosticContent({ title, message });
+				},
 			});
 		};
 		const startPerformanceReview = () => {
@@ -680,7 +831,7 @@ export function createPerformancePlugin(
 			void actions.run({
 				pluginId: id,
 				label: 'Stop performance review',
-				action: stopReview,
+				action: () => stopReview(),
 			});
 		};
 
@@ -689,7 +840,7 @@ export function createPerformancePlugin(
 				onBack={onBack}
 				title={title}
 				trailing={
-					review.samples.length > 0 ? (
+					summary.sampleCount > 0 ? (
 						<NavIconButton
 							accessibilityLabel="Share performance review"
 							onPress={shareReview}
@@ -702,16 +853,7 @@ export function createPerformancePlugin(
 				{Platform.OS === 'ios' ? (
 					<Host style={{ flex: 1 }}>
 						<List modifiers={[listStyle('insetGrouped')]}>
-							<Section
-								footer={
-									<UIText>
-										Measures callbacks visible to the React Native runtime. This
-										is not native UI-thread FPS, CPU, memory, or a production
-										profiler. Start, close the tools, reproduce the interaction,
-										then return and stop.
-									</UIText>
-								}
-							>
+							<Section footer={<UIText>{note}</UIText>}>
 								{review.error ? (
 									<Label
 										color={PlatformColor('systemRedColor')}
@@ -731,9 +873,7 @@ export function createPerformancePlugin(
 											: grade.image
 									}
 									title={
-										review.status === 'recording'
-											? 'Review recording'
-											: grade.label
+										review.status === 'recording' ? activeLabel : grade.label
 									}
 								/>
 								{review.status === 'recording' ? (
@@ -748,8 +888,11 @@ export function createPerformancePlugin(
 										onPress={startPerformanceReview}
 									/>
 								)}
+								{benchmark && review.status !== 'recording' ? (
+									<Button label={comparisonLabel} onPress={compare} />
+								) : null}
 							</Section>
-							{review.samples.length === 0 ? (
+							{summary.sampleCount === 0 ? (
 								<Section>
 									<ContentUnavailableView
 										description="Record a focused interaction to generate a review."
@@ -759,7 +902,12 @@ export function createPerformancePlugin(
 								</Section>
 							) : (
 								<>
-									<Section title="Review summary">
+									<Section>
+										<RNHostView matchContents={{ vertical: true }}>
+											<PerformanceChart review={review} />
+										</RNHostView>
+									</Section>
+									<Section title="Entire recording">
 										<LabeledContent label="Duration">
 											<UIText>{formatDuration(summary.durationMs)}</UIText>
 										</LabeledContent>
@@ -775,14 +923,16 @@ export function createPerformancePlugin(
 										<LabeledContent label="Worst event-loop delay">
 											<UIText>{`${summary.worstEventLoopDelayMs} ms`}</UIText>
 										</LabeledContent>
-										<LabeledContent label="100 ms+ stalls">
+										<LabeledContent
+											label={`${frozenFrameThresholdMs} ms+ stalls`}
+										>
 											<UIText>{String(summary.frozenFrameCount)}</UIText>
 										</LabeledContent>
 									</Section>
-									<Section title={`Samples · ${review.samples.length}`}>
-										{[...review.samples]
+									<Section title={samplesLabel}>
+										{review.samples
+											.slice(-30)
 											.reverse()
-											.slice(0, 30)
 											.map((sample) => {
 												const fps =
 													sample.durationMs > 0
@@ -817,10 +967,7 @@ export function createPerformancePlugin(
 					</Host>
 				) : (
 					<AndroidPanelScroll>
-						<AndroidPanelSection
-							footer="Measures React Native runtime and JavaScript responsiveness—not native UI-thread FPS, CPU, memory, or a production profiler."
-							title="Review"
-						>
+						<AndroidPanelSection footer={note} title="Review">
 							{review.error ? (
 								<AndroidPanelRow
 									detail={review.error}
@@ -830,9 +977,7 @@ export function createPerformancePlugin(
 							) : null}
 							<AndroidPanelRow
 								label={
-									review.status === 'recording'
-										? 'Review recording'
-										: grade.label
+									review.status === 'recording' ? activeLabel : grade.label
 								}
 								tone={
 									review.status === 'recording'
@@ -845,7 +990,11 @@ export function createPerformancePlugin(
 													? 'warning'
 													: 'default'
 								}
-								value={review.status === 'recording' ? 'Active' : undefined}
+								value={
+									review.status === 'recording'
+										? reviewClock(summary.durationMs)
+										: undefined
+								}
 							/>
 							<AndroidPanelRow
 								label={
@@ -861,8 +1010,11 @@ export function createPerformancePlugin(
 										: startPerformanceReview
 								}
 							/>
+							{benchmark && review.status !== 'recording' ? (
+								<AndroidPanelRow label={comparisonLabel} onPress={compare} />
+							) : null}
 						</AndroidPanelSection>
-						{review.samples.length === 0 ? (
+						{summary.sampleCount === 0 ? (
 							<AndroidPanelSection title="Results">
 								<AndroidPanelRow
 									detail="Record a focused interaction to generate a review."
@@ -871,7 +1023,10 @@ export function createPerformancePlugin(
 							</AndroidPanelSection>
 						) : (
 							<>
-								<AndroidPanelSection title="Review summary">
+								<AndroidPanelSection>
+									<PerformanceChart review={review} />
+								</AndroidPanelSection>
+								<AndroidPanelSection title="Entire recording">
 									<AndroidPanelRow
 										label="Duration"
 										value={formatDuration(summary.durationMs)}
@@ -893,16 +1048,14 @@ export function createPerformancePlugin(
 										value={`${summary.worstEventLoopDelayMs} ms`}
 									/>
 									<AndroidPanelRow
-										label="100 ms+ stalls"
+										label={`${frozenFrameThresholdMs} ms+ stalls`}
 										value={String(summary.frozenFrameCount)}
 									/>
 								</AndroidPanelSection>
-								<AndroidPanelSection
-									title={`Samples · ${review.samples.length}`}
-								>
-									{[...review.samples]
+								<AndroidPanelSection title={samplesLabel}>
+									{review.samples
+										.slice(-30)
 										.reverse()
-										.slice(0, 30)
 										.map((sample) => {
 											const fps =
 												sample.durationMs > 0
@@ -930,12 +1083,27 @@ export function createPerformancePlugin(
 	const plugin: DevToolsPanelPlugin = {
 		id,
 		title,
-		description:
-			options.description ?? 'Record an honest review of JS responsiveness',
+		description: options.description ?? 'JS cadence, stalls and comparisons',
+		preferredSheetSize: 'large',
 		systemImage: options.systemImage ?? 'timer',
 		tint:
 			Platform.OS === 'ios' ? PlatformColor('systemOrangeColor') : '#FF9500',
 		section: options.section,
+		recording: {
+			subscribe: reviewStore.subscribe,
+			getSnapshot: () => {
+				const review = reviewStore.getSnapshot();
+				if (review.status !== 'recording') return null;
+				if (review.paused) return 'Paused';
+				const warmup = review.benchmark?.warmupRemainingMs;
+				if (warmup) return `In ${Math.ceil(warmup / 1000)}s`;
+				return reviewClock(review.summary.durationMs);
+			},
+			stop: () => {
+				stopReview();
+			},
+		},
+		aliases: ['fps', 'record', 'stalls', 'jank', 'frames', 'benchmark'],
 		Panel: PerformancePanel,
 		install,
 	};
@@ -943,7 +1111,9 @@ export function createPerformancePlugin(
 	return {
 		plugin,
 		startReview,
-		stopReview,
+		startBenchmark,
+		subscribe: reviewStore.subscribe,
+		stopReview: () => stopReview(),
 		recordSample,
 		getSnapshot: reviewStore.getSnapshot,
 	};

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+	Image,
 	Pressable,
 	StyleSheet,
 	Text,
@@ -18,8 +19,10 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
+import { matchesTool } from '../core/plugins';
 import type {
 	DevToolsActionServices,
+	DevToolsBranding,
 	DevToolsHomeStatusRow,
 	DevToolsPanelPlugin,
 	DevToolsPlugin,
@@ -27,7 +30,8 @@ import type {
 	DevToolsPresentationMode,
 	DevToolsSize,
 } from '../types';
-import { colors } from './panel-ui';
+import { usePanelBack } from './panel-back';
+import { createPanelStyles, usePanelStyles } from './panel-ui';
 import { PluginPanelRenderer } from './plugin-panel-renderer';
 import { PresentationSwitcher } from './presentation-switcher';
 import { SystemIcon } from './system-icon';
@@ -39,6 +43,7 @@ const MINIMUM_WINDOW_HEIGHT = 360;
 const RESIZE_STEP = 40;
 
 type FloatingWindowProps = {
+	branding?: DevToolsBranding;
 	title: string;
 	plugins: readonly DevToolsPlugin[];
 	selectedPlugin?: DevToolsPanelPlugin;
@@ -55,7 +60,8 @@ type FloatingWindowProps = {
 	pinnedPillQuickActionIds?: readonly string[];
 	onQuickActionPinnedChange?: (pluginId: string, isPinned: boolean) => void;
 	homeStatus?: readonly DevToolsHomeStatusRow[];
-	onOpenPlugin?: (pluginId: string) => void;
+	initialInteractionId?: string;
+	onOpenPlugin?: (pluginId: string, interactionId?: string) => void;
 };
 
 function clamp(value: number, minimum: number, maximum: number): number {
@@ -64,6 +70,7 @@ function clamp(value: number, minimum: number, maximum: number): number {
 }
 
 export function FloatingWindow({
+	branding,
 	title,
 	plugins,
 	selectedPlugin,
@@ -80,8 +87,10 @@ export function FloatingWindow({
 	pinnedPillQuickActionIds = [],
 	onQuickActionPinnedChange,
 	homeStatus = [],
+	initialInteractionId,
 	onOpenPlugin,
 }: FloatingWindowProps) {
+	const { styles, colors } = usePanelStyles(themes);
 	const [query, setQuery] = useState('');
 	const { width, height } = useWindowDimensions();
 	const insets = useSafeAreaInsets();
@@ -285,7 +294,15 @@ export function FloatingWindow({
 		width: windowWidth.value,
 	}));
 
+	const { registerBackHandler } = usePanelBack(
+		'window',
+		!!selectedPlugin,
+		onBack,
+		onClose,
+	);
 	const panelProps = {
+		registerBackHandler,
+		initialInteractionId,
 		onBack,
 		onClose,
 		presentationMode: 'window' as const,
@@ -294,11 +311,8 @@ export function FloatingWindow({
 		actions,
 	};
 	const normalizedQuery = query.trim().toLowerCase();
-	const visiblePlugins = plugins.filter(
-		(plugin) =>
-			normalizedQuery.length === 0 ||
-			plugin.title.toLowerCase().includes(normalizedQuery) ||
-			plugin.description.toLowerCase().includes(normalizedQuery),
+	const visiblePlugins = plugins.filter((plugin) =>
+		matchesTool(plugin, normalizedQuery, true),
 	);
 	const selectPlugin = (plugin: DevToolsPlugin) => {
 		setQuery('');
@@ -315,10 +329,23 @@ export function FloatingWindow({
 							accessibilityLabel={title}
 							style={styles.dragArea}
 						>
+							{branding?.logo ? (
+								<Image
+									source={branding.logo}
+									resizeMode="contain"
+									accessible={false}
+									style={styles.logo}
+								/>
+							) : null}
 							<View style={styles.headerCopy}>
 								<Text numberOfLines={1} style={styles.headerTitle}>
 									{title}
 								</Text>
+								{branding?.subtitle ? (
+									<Text numberOfLines={1} style={styles.subtitle}>
+										{branding.subtitle}
+									</Text>
+								) : null}
 							</View>
 						</Animated.View>
 					</GestureDetector>
@@ -366,19 +393,30 @@ export function FloatingWindow({
 									value={query}
 								/>
 							</View>
-							{homeStatus.length > 0 ? (
+							{homeStatus.length > 0 && (!normalizedQuery || !branding) ? (
 								<View style={styles.statusGroup}>
 									{homeStatus.map((row) => {
 										const content = (
 											<>
 												<Text style={styles.statusLabel}>{row.label}</Text>
-												<View style={styles.statusValueWrap}>
+												<View
+													style={[
+														styles.statusValueWrap,
+														row.featured && styles.featuredValue,
+													]}
+												>
 													{row.badge ? (
 														<Text style={styles.statusBadge}>
 															{row.badge.label}
 														</Text>
 													) : null}
-													<Text numberOfLines={1} style={styles.statusValue}>
+													<Text
+														numberOfLines={1}
+														style={[
+															styles.statusValue,
+															row.featured && { maxWidth: '100%' },
+														]}
+													>
 														{row.value}
 													</Text>
 												</View>
@@ -389,14 +427,26 @@ export function FloatingWindow({
 												key={row.id}
 												onPress={() => {
 													setQuery('');
-													onOpenPlugin(row.onPressPluginId ?? '');
+													onOpenPlugin(
+														row.onPressPluginId ?? '',
+														row.interactionId,
+													);
 												}}
-												style={styles.statusRow}
+												style={[
+													styles.statusRow,
+													row.featured && styles.featured,
+												]}
 											>
 												{content}
 											</Pressable>
 										) : (
-											<View key={row.id} style={styles.statusRow}>
+											<View
+												key={row.id}
+												style={[
+													styles.statusRow,
+													row.featured && styles.featured,
+												]}
+											>
 												{content}
 											</View>
 										);
@@ -405,6 +455,7 @@ export function FloatingWindow({
 							) : null}
 							<View style={styles.toolList}>
 								<ToolList
+									onClearSearch={() => setQuery('')}
 									onQuickActionPinnedChange={onQuickActionPinnedChange}
 									onSelect={selectPlugin}
 									pinnedPillQuickActionIds={pinnedPillQuickActionIds}
@@ -441,146 +492,157 @@ export function FloatingWindow({
 	);
 }
 
-const styles = StyleSheet.create({
-	positioner: {
-		left: 0,
-		position: 'absolute',
-		shadowColor: colors.shadow,
-		shadowOffset: { width: 0, height: 14 },
-		shadowOpacity: 0.28,
-		shadowRadius: 30,
-		top: 0,
-		zIndex: 10_001,
-	},
-	window: {
-		backgroundColor: colors.background,
-		borderColor: colors.separator,
-		borderRadius: 22,
-		borderWidth: StyleSheet.hairlineWidth,
-		flex: 1,
-		overflow: 'hidden',
-	},
-	header: {
-		alignItems: 'center',
-		backgroundColor: colors.card,
-		borderBottomColor: colors.separator,
-		borderBottomWidth: StyleSheet.hairlineWidth,
-		flexDirection: 'row',
-		height: 52,
-		paddingLeft: 14,
-		paddingRight: 4,
-	},
-	dragArea: {
-		alignItems: 'center',
-		flex: 1,
-		flexDirection: 'row',
-		height: '100%',
-	},
-	headerCopy: {
-		flex: 1,
-	},
-	headerTitle: {
-		color: colors.label,
-		fontSize: 15,
-		fontWeight: '600',
-	},
-	closeButton: {
-		alignItems: 'center',
-		backgroundColor: colors.fill,
-		borderRadius: 22,
-		height: 44,
-		justifyContent: 'center',
-		width: 44,
-	},
-	switcher: {
-		backgroundColor: colors.card,
-		paddingBottom: 7,
-		paddingHorizontal: 12,
-	},
-	content: {
-		flex: 1,
-	},
-	home: {
-		flex: 1,
-	},
-	search: {
-		alignItems: 'center',
-		backgroundColor: colors.card,
-		borderColor: colors.separator,
-		borderRadius: 11,
-		borderWidth: StyleSheet.hairlineWidth,
-		flexDirection: 'row',
-		marginHorizontal: 12,
-		marginTop: 10,
-		paddingHorizontal: 10,
-	},
-	searchInput: {
-		color: colors.label,
-		flex: 1,
-		fontSize: 14,
-		height: 40,
-		paddingHorizontal: 8,
-	},
-	statusGroup: {
-		backgroundColor: colors.card,
-		borderRadius: 11,
-		marginHorizontal: 12,
-		marginTop: 10,
-		overflow: 'hidden',
-	},
-	statusRow: {
-		alignItems: 'center',
-		borderBottomColor: colors.separator,
-		borderBottomWidth: StyleSheet.hairlineWidth,
-		flexDirection: 'row',
-		gap: 8,
-		minHeight: 36,
-		paddingHorizontal: 11,
-	},
-	statusLabel: {
-		color: colors.secondaryLabel,
-		fontSize: 12,
-	},
-	statusValueWrap: {
-		alignItems: 'center',
-		flex: 1,
-		flexDirection: 'row',
-		gap: 6,
-		justifyContent: 'flex-end',
-	},
-	statusBadge: {
-		color: colors.orange,
-		fontSize: 10,
-		fontWeight: '700',
-	},
-	statusValue: {
-		color: colors.label,
-		fontSize: 12,
-		maxWidth: '70%',
-	},
-	toolList: {
-		flex: 1,
-	},
-	resizeHandle: {
-		alignItems: 'flex-end',
-		bottom: 0,
-		height: 44,
-		justifyContent: 'flex-end',
-		paddingBottom: 8,
-		paddingRight: 8,
-		position: 'absolute',
-		right: 0,
-		width: 44,
-		zIndex: 4,
-	},
-	resizeCurve: {
-		borderBottomColor: colors.secondaryLabel,
-		borderBottomRightRadius: 9,
-		borderBottomWidth: 2,
-		borderRightColor: colors.secondaryLabel,
-		borderRightWidth: 2,
-		height: 15,
-		opacity: 0.65,
-		width: 15,
-	},
-});
+const themes = createPanelStyles((colors) =>
+	StyleSheet.create({
+		positioner: {
+			left: 0,
+			position: 'absolute',
+			shadowColor: colors.shadow,
+			shadowOffset: { width: 0, height: 14 },
+			shadowOpacity: 0.28,
+			shadowRadius: 30,
+			top: 0,
+			zIndex: 10_001,
+		},
+		window: {
+			backgroundColor: colors.background,
+			borderColor: colors.separator,
+			borderRadius: 22,
+			borderWidth: StyleSheet.hairlineWidth,
+			flex: 1,
+			overflow: 'hidden',
+		},
+		header: {
+			alignItems: 'center',
+			backgroundColor: colors.card,
+			borderBottomColor: colors.separator,
+			borderBottomWidth: StyleSheet.hairlineWidth,
+			flexDirection: 'row',
+			height: 52,
+			paddingLeft: 14,
+			paddingRight: 4,
+		},
+		dragArea: {
+			alignItems: 'center',
+			flex: 1,
+			flexDirection: 'row',
+			height: '100%',
+		},
+		logo: { width: 32, height: 32, marginRight: 8, borderRadius: 8 },
+		subtitle: { fontSize: 12, color: colors.secondaryLabel },
+		featured: {
+			flexDirection: 'column',
+			alignItems: 'flex-start',
+			gap: 2,
+			paddingVertical: 6,
+		},
+		featuredValue: { flex: 0, justifyContent: 'flex-start' },
+		headerCopy: {
+			flex: 1,
+		},
+		headerTitle: {
+			color: colors.label,
+			fontSize: 15,
+			fontWeight: '600',
+		},
+		closeButton: {
+			alignItems: 'center',
+			backgroundColor: colors.fill,
+			borderRadius: 22,
+			height: 44,
+			justifyContent: 'center',
+			width: 44,
+		},
+		switcher: {
+			backgroundColor: colors.card,
+			paddingBottom: 7,
+			paddingHorizontal: 12,
+		},
+		content: {
+			flex: 1,
+		},
+		home: {
+			flex: 1,
+		},
+		search: {
+			alignItems: 'center',
+			backgroundColor: colors.card,
+			borderColor: colors.separator,
+			borderRadius: 11,
+			borderWidth: StyleSheet.hairlineWidth,
+			flexDirection: 'row',
+			marginHorizontal: 12,
+			marginTop: 10,
+			paddingHorizontal: 10,
+		},
+		searchInput: {
+			color: colors.label,
+			flex: 1,
+			fontSize: 14,
+			height: 40,
+			paddingHorizontal: 8,
+		},
+		statusGroup: {
+			backgroundColor: colors.card,
+			borderRadius: 11,
+			marginHorizontal: 12,
+			marginTop: 10,
+			overflow: 'hidden',
+		},
+		statusRow: {
+			alignItems: 'center',
+			borderBottomColor: colors.separator,
+			borderBottomWidth: StyleSheet.hairlineWidth,
+			flexDirection: 'row',
+			gap: 8,
+			minHeight: 36,
+			paddingHorizontal: 11,
+		},
+		statusLabel: {
+			color: colors.secondaryLabel,
+			fontSize: 12,
+		},
+		statusValueWrap: {
+			alignItems: 'center',
+			flex: 1,
+			flexDirection: 'row',
+			gap: 6,
+			justifyContent: 'flex-end',
+		},
+		statusBadge: {
+			color: colors.orange,
+			fontSize: 10,
+			fontWeight: '700',
+		},
+		statusValue: {
+			color: colors.label,
+			fontSize: 12,
+			maxWidth: '70%',
+		},
+		toolList: {
+			flex: 1,
+		},
+		resizeHandle: {
+			alignItems: 'flex-end',
+			bottom: 0,
+			height: 44,
+			justifyContent: 'flex-end',
+			paddingBottom: 8,
+			paddingRight: 8,
+			position: 'absolute',
+			right: 0,
+			width: 44,
+			zIndex: 4,
+		},
+		resizeCurve: {
+			borderBottomColor: colors.secondaryLabel,
+			borderBottomRightRadius: 9,
+			borderBottomWidth: 2,
+			borderRightColor: colors.secondaryLabel,
+			borderRightWidth: 2,
+			height: 15,
+			opacity: 0.65,
+			width: 15,
+		},
+	}),
+);

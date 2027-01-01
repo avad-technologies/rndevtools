@@ -26,6 +26,8 @@ export type ConsoleMethodSourceOptions = Readonly<{
 	development?: boolean;
 	target: ConsoleMethodTarget;
 	now?: () => number;
+	/** Only emit configured labels for recognized string prefixes. Never inspect objects or trailing arguments. */
+	categories?: Readonly<Record<string, string>>;
 }>;
 
 /**
@@ -41,6 +43,24 @@ export function createConsoleMethodSource(
 	const wrappers = new Map<ConsoleMethodName, ConsoleMethod>();
 	const active = options.enabled === true && options.development === true;
 	const now = options.now ?? Date.now;
+	const categories =
+		options.categories &&
+		Object.entries(options.categories).filter(
+			([prefix, label]) =>
+				prefix.length > 0 &&
+				prefix.length <= 160 &&
+				label.length > 0 &&
+				label.length <= 80,
+		);
+	const category = (first: unknown) => {
+		if (typeof first === 'string') {
+			const prefix = first.slice(0, 160).trimStart();
+			for (const [key, label] of categories ?? []) {
+				if (prefix.startsWith(key)) return label;
+			}
+		}
+		return 'Console message';
+	};
 	let emitting = false;
 
 	const emit = (level: ConsoleLogLevel, args: readonly unknown[]): void => {
@@ -51,12 +71,15 @@ export function createConsoleMethodSource(
 		emitting = true;
 		try {
 			const first = args[0];
-			const message =
-				typeof first === 'string'
+			const message = categories
+				? category(first)
+				: typeof first === 'string'
 					? first
 					: serializeValue(first, 4 * 1024).text;
 			const serializedArguments =
-				args.length > 1 ? serializeValue(args.slice(1), 8 * 1024) : undefined;
+				!categories && args.length > 1
+					? serializeValue(args.slice(1), 8 * 1024)
+					: undefined;
 			const event: ConsoleLogInput = {
 				at: now(),
 				level,
@@ -78,6 +101,8 @@ export function createConsoleMethodSource(
 					// A diagnostics listener must never alter console behavior.
 				}
 			}
+		} catch {
+			// A clock or serializer supplied by the host must not break logging.
 		} finally {
 			emitting = false;
 		}
@@ -110,7 +135,8 @@ export function createConsoleMethodSource(
 					...args: readonly unknown[]
 				): unknown {
 					const result = Reflect.apply(original, this, args);
-					emit(CONSOLE_METHOD_LEVELS[name], args);
+					if (wrappers.get(name) === wrapper)
+						emit(CONSOLE_METHOD_LEVELS[name], args);
 					return result;
 				};
 				originals.set(name, original);
@@ -123,6 +149,11 @@ export function createConsoleMethodSource(
 	};
 
 	return {
+		description: !active
+			? 'Console capture is disabled.'
+			: categories
+				? 'Wraps console methods in development. Only categories and levels are stored. Repeated categories are grouped.'
+				: 'Wraps console methods in development. Sensitive values are redacted before storage.',
 		subscribe: (listener) => {
 			listeners.add(listener);
 			if (listeners.size === 1) install();

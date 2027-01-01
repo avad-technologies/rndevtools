@@ -299,6 +299,7 @@ export function createEnvironmentPlugin({
 		id,
 		title,
 		description,
+		aliases: ['build', 'version', 'device', 'settings'],
 		systemImage,
 		tint,
 		section,

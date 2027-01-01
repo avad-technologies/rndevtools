@@ -122,9 +122,10 @@ jest.mock('@expo/ui/swift-ui/modifiers', () => ({
 	listSectionSpacing: (value: unknown) => value,
 	padding: (value: unknown) => value,
 	presentationBackground: (value: unknown) => value,
-	presentationDetents: (value: unknown) => value,
+	presentationDetents: jest.fn((value: unknown) => value),
 	presentationDragIndicator: (value: unknown) => value,
 	scrollContentBackground: (value: unknown) => value,
+	tint: jest.fn((value: unknown) => value),
 }));
 
 const plugin: DevToolsPanelPlugin = {
@@ -167,6 +168,49 @@ async function renderSheet(overrides: Record<string, unknown> = {}) {
 }
 
 describe('ToolsSheet', () => {
+	it('uses host artwork, build context, aliases and a pinned action without changing other hosts', async () => {
+		const hostAction = {
+			kind: 'action',
+			id: 'report',
+			title: 'Send feedback',
+			description: 'Contact the team',
+			systemImage: 'paperplane',
+			onPress: jest.fn(),
+			aliases: ['issue'],
+		};
+		const handlers = await renderSheet({
+			title: 'ExampleApp tools',
+			branding: { logo: 1, subtitle: 'Preview · 2.1', accent: '#10785b' },
+			primaryActionId: 'report',
+			plugins: [
+				{ ...plugin, aliases: ['requests'], status: '1 failed' },
+				hostAction,
+			],
+		});
+		expect(screen.getByText('ExampleApp tools')).toBeOnTheScreen();
+		expect(screen.getByTestId('devtools-brand-logo')).toBeOnTheScreen();
+		expect(
+			jest.requireMock('@expo/ui/swift-ui/modifiers').tint,
+		).toHaveBeenCalledWith('#10785b');
+		expect(screen.getByText('Preview · 2.1')).toBeOnTheScreen();
+		expect(screen.getByText('1 failed')).toBeOnTheScreen();
+		await fireEvent.press(screen.getByText('Send feedback'));
+		expect(handlers.onSelectPlugin).toHaveBeenCalledWith(hostAction);
+		await fireEvent.changeText(
+			screen.getByLabelText('Search tools'),
+			'ReQuEsTs',
+		);
+		expect(screen.getByTestId('devtools-tool-row-example')).toBeOnTheScreen();
+		expect(screen.queryByText('Send feedback')).toBeNull();
+		await fireEvent.changeText(
+			screen.getByLabelText('Search tools'),
+			'missing',
+		);
+		expect(screen.getByText('No tools found')).toBeOnTheScreen();
+		await fireEvent.press(screen.getByLabelText('Clear search'));
+		expect(screen.getByTestId('devtools-tool-row-example')).toBeOnTheScreen();
+	});
+
 	it('selects a tool, switches presentation from the menu, and handles native dismissal', async () => {
 		const handlers = await renderSheet();
 
@@ -240,7 +284,7 @@ describe('ToolsSheet', () => {
 		);
 		await fireEvent.press(screen.getByText('Backend'));
 
-		expect(handlers.onOpenPlugin).toHaveBeenCalledWith('example');
+		expect(handlers.onOpenPlugin).toHaveBeenCalledWith('example', undefined);
 		expect(screen.getByTestId('devtools-tool-row-other')).toBeOnTheScreen();
 	});
 
@@ -252,6 +296,7 @@ describe('ToolsSheet', () => {
 					label: 'Backend',
 					value: 'Remote',
 					badge: { label: 'PREVIEW', tone: 'info' },
+					interactionId: 'selected-event',
 					onPressPluginId: 'example',
 				},
 			],
@@ -259,11 +304,19 @@ describe('ToolsSheet', () => {
 		expect(screen.getByText('Backend')).toBeOnTheScreen();
 		expect(screen.getByText('PREVIEW')).toBeOnTheScreen();
 		await fireEvent.press(screen.getByText('Backend'));
-		expect(handlers.onOpenPlugin).toHaveBeenCalledWith('example');
+		expect(handlers.onOpenPlugin).toHaveBeenCalledWith(
+			'example',
+			'selected-event',
+		);
 	});
 
 	it('hosts a selected React Native panel in sheet mode', async () => {
-		await renderSheet({ selectedPlugin: plugin });
+		await renderSheet({
+			selectedPlugin: { ...plugin, preferredSheetSize: 'large' },
+		});
+		expect(
+			jest.requireMock('@expo/ui/swift-ui/modifiers').presentationDetents,
+		).toHaveBeenCalledWith(['medium', 'large'], { selection: 'large' });
 		expect(screen.getByText('Panel in sheet · top 59')).toBeOnTheScreen();
 	});
 });

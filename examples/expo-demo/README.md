@@ -5,6 +5,12 @@ A minimal Expo app wired to `@rndevtools/core` and
 app typechecks and exports cleanly, a consumer outside this repo can do the
 same.
 
+The demo uses the default **Developer Tools** title. To supply your app’s name,
+logo or build label, pass [branding](../../packages/core/README.md#a-host-configured-inspector)
+to `InternalTools` in [the host](src/devtools/host.tsx). For authorization,
+import `@rndevtools/react-native/authorization`. This keeps the camera provider
+and its optional `expo-image-picker` types out of apps like this one.
+
 ## What it shows
 
 | File | Demonstrates |

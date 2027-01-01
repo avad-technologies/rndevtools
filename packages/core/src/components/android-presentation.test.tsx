@@ -205,6 +205,28 @@ const plugin: DevToolsPanelPlugin = {
 const actions = { run: jest.fn(async () => true) };
 
 describe('Android presentation boundary', () => {
+	it('shows a recording timer with an independent one-tap stop', async () => {
+		const stop = jest.fn();
+		const onOpen = jest.fn();
+		await render(
+			<FloatingLauncher
+				label="Tools"
+				onOpen={jest.fn()}
+				onOpenRecording={onOpen}
+				recording={{
+					getSnapshot: () => '2:34',
+					subscribe: () => () => {},
+					stop,
+				}}
+			/>,
+		);
+		await fireEvent.press(screen.getByLabelText('Open recording, 2:34'));
+		expect(onOpen).toHaveBeenCalledTimes(1);
+		await fireEvent.press(screen.getByLabelText('Stop recording'));
+		expect(stop).toHaveBeenCalledTimes(1);
+		expect(onOpen).toHaveBeenCalledTimes(1);
+	});
+
 	it('renders and opens the launcher without mounting SwiftUI', async () => {
 		const onOpen = jest.fn();
 		await render(<FloatingLauncher label="Open diagnostics" onOpen={onOpen} />);

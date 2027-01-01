@@ -213,6 +213,7 @@ jest.mock('@expo/ui/swift-ui', () => {
 });
 
 jest.mock('@expo/ui/swift-ui/modifiers', () => ({
+	accessibilityLabel: (value: unknown) => value,
 	autocorrectionDisabled: () => 'autocorrectionDisabled',
 	badge: (value: unknown) => ({ badge: value }),
 	buttonStyle: (value: unknown) => value,
@@ -309,6 +310,65 @@ async function seededDiagnostics() {
 }
 
 describe('NetworkPanel', () => {
+	it('opens a linked observation, previews only public metadata and handles nested Back', async () => {
+		const network = createNetworkPluginBase({ operations: ['save'] });
+		const dispose = network.plugin.install?.();
+		const call = network.observe('save', 'POST', 1);
+		call?.finish({ status: 503 });
+		expect(network.selectRequest(call?.resourceId ?? '')).toBe(true);
+		const share = jest.spyOn(Share, 'share').mockResolvedValue({
+			action: 'dismissedAction',
+			activityType: undefined,
+		});
+		const actions = createActions();
+		let back = () => {};
+		await render(
+			<network.plugin.Panel
+				{...panelProps(actions)}
+				registerBackHandler={(handler) => {
+					back = handler;
+					return () => {};
+				}}
+			/>,
+		);
+		expect(screen.getByText('503')).toBeOnTheScreen();
+		expect(
+			screen.queryByTestId('devtools-network-row-1', {
+				includeHiddenElements: true,
+			}),
+		).toBeNull();
+		expect(screen.queryByTestId('devtools-network-copy-curl')).toBeNull();
+		await fireEvent.press(screen.getByTestId('devtools-network-preview'));
+		const message = actions.run.mock.calls[0]?.[0].confirmation.message;
+		expect(message).toMatch(/Operation: save/);
+		expect(message).not.toMatch(/URL|session|headers|resource|cause|body/i);
+		expect(share).toHaveBeenCalledWith({ message });
+		await act(() => back());
+		expect(screen.getByTestId('devtools-network-row-1')).toBeOnTheScreen();
+		expect(screen.queryByText('Network conditions')).toBeNull();
+		share.mockRestore();
+		await disposeDiagnostics(dispose);
+	});
+
+	it('renders a first page, yet searches and filters all retained observations', async () => {
+		const network = createNetworkPluginBase({ operations: ['sync'] });
+		const dispose = network.plugin.install?.();
+		for (let attempt = 1; attempt <= 35; attempt++)
+			network
+				.observe('sync', 'POST', attempt)
+				?.finish({ status: attempt === 2 ? 503 : 200 });
+		await render(<network.plugin.Panel {...panelProps(createActions())} />);
+		expect(screen.getAllByTestId(/^devtools-network-row-/)).toHaveLength(10);
+		expect(screen.queryByTestId('devtools-network-row-2')).toBeNull();
+		await fireEvent.press(screen.getByLabelText('network-filter-errors'));
+		expect(screen.getByTestId('devtools-network-row-2')).toBeOnTheScreen();
+		await fireEvent.press(screen.getByLabelText('network-filter-all'));
+		await fireEvent.press(screen.getByText('Show more requests'));
+		expect(screen.getAllByTestId(/^devtools-network-row-/)).toHaveLength(30);
+		await fireEvent.press(screen.getByText('Show more requests'));
+		expect(screen.getAllByTestId(/^devtools-network-row-/)).toHaveLength(35);
+		await disposeDiagnostics(dispose);
+	});
 	it('lists requests, hides system traffic by default, and filters segments', async () => {
 		const { diagnostics, dispose } = await seededDiagnostics();
 		await render(<diagnostics.plugin.Panel {...panelProps(createActions())} />);
@@ -361,8 +421,7 @@ describe('NetworkPanel', () => {
 		const { diagnostics, dispose } = await seededDiagnostics();
 		await render(<diagnostics.plugin.Panel {...panelProps(createActions())} />);
 
-		// The native search field does not survive the detail round trip, so the
-		// list must come back unfiltered rather than behind an empty search box.
+		// The native field stays mounted across detail navigation.
 		await fireEvent.changeText(
 			screen.getByTestId('devtools-network-search'),
 			'items',
@@ -376,6 +435,12 @@ describe('NetworkPanel', () => {
 
 		await fireEvent.press(screen.getByTestId('devtools-panel-back'));
 		expect(screen.getByTestId('devtools-network-search')).toBeOnTheScreen();
+		expect(screen.queryByTestId('devtools-network-row-2')).toBeNull();
+		expect(screen.queryByTestId('devtools-network-hide-system')).toBeNull();
+		await fireEvent.changeText(
+			screen.getByTestId('devtools-network-search'),
+			'',
+		);
 		await fireEvent.press(screen.getByTestId('devtools-network-hide-system'));
 		expect(screen.getByTestId('devtools-network-row-2')).toBeOnTheScreen();
 
@@ -487,7 +552,7 @@ describe('NetworkPanel', () => {
 			within(screen.getByTestId('devtools-network-clear')).getByRole('button'),
 		);
 
-		expect(await screen.findByText('No requests')).toBeOnTheScreen();
+		expect(await screen.findByText('Requests cleared')).toBeOnTheScreen();
 		expect(actions.run).toHaveBeenCalledWith(
 			expect.objectContaining({
 				pluginId: 'network',

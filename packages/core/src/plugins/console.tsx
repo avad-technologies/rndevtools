@@ -105,6 +105,7 @@ export type ConsoleLogEvent = {
 };
 
 export type ConsoleLogSource = {
+	description?: string;
 	subscribe: (listener: (event: ConsoleLogInput) => void) => () => void;
 };
 
@@ -457,6 +458,9 @@ export function createConsolePlugin(
 	options: ConsolePluginOptions,
 ): ConsolePlugin {
 	const title = options.title ?? 'Console';
+	const footer =
+		options.source.description ??
+		'Subscribes to the app logger. Sensitive values are redacted before storage.';
 	const id = options.id ?? 'console';
 	const maxEvents = options.maxEvents ?? 300;
 	const maxEventBytes = options.maxEventBytes ?? 512 * 1024;
@@ -506,8 +510,9 @@ export function createConsolePlugin(
 		Object.freeze([]),
 	);
 	const reconcileBookmarks = (): void => {
-		const retained = new Set(eventStore.getSnapshot().map((event) => event.id));
 		const current = bookmarksStore.getSnapshot();
+		if (!current.length) return;
+		const retained = new Set(eventStore.getSnapshot().map((event) => event.id));
 		const next = current.filter((eventId) => retained.has(eventId));
 		if (next.length !== current.length) bookmarksStore.set(Object.freeze(next));
 	};
@@ -751,13 +756,7 @@ export function createConsolePlugin(
 								/>
 							</Section>
 							<Section
-								footer={
-									<UIText>
-										This view subscribes to the app logger; it does not replace
-										or monkey-patch the global console. Credentials and common
-										identifiers are redacted before storage.
-									</UIText>
-								}
+								footer={<UIText>{footer}</UIText>}
 								title={`Logs · ${visibleEvents.length}`}
 							>
 								{visibleEvents.length === 0 ? (
@@ -867,7 +866,7 @@ export function createConsolePlugin(
 							value={search}
 						/>
 						<AndroidPanelSection
-							footer="Subscribes to the app logger without patching the global console. Sensitive values are redacted before storage."
+							footer={footer}
 							title={`Logs · ${visibleEvents.length}`}
 						>
 							{visibleEvents.length === 0 ? (
@@ -916,12 +915,11 @@ export function createConsolePlugin(
 	const plugin: DevToolsPanelPlugin = {
 		id,
 		title,
-		description:
-			options.description ??
-			'Search bounded events from the structured app logger',
+		description: options.description ?? 'Search captured log groups and levels',
 		systemImage: options.systemImage ?? 'terminal.fill',
 		tint: Platform.OS === 'ios' ? PlatformColor('systemGrayColor') : '#8E8E93',
 		section: options.section,
+		aliases: ['logs', 'warnings', 'errors'],
 		Panel: ConsolePanel,
 		install,
 	};

@@ -25,8 +25,14 @@ import {
 	pickerStyle,
 	tag,
 } from '@expo/ui/swift-ui/modifiers';
-import { useMemo, useState, useSyncExternalStore } from 'react';
-import { Platform, PlatformColor } from 'react-native';
+import {
+	memo,
+	useLayoutEffect,
+	useMemo,
+	useState,
+	useSyncExternalStore,
+} from 'react';
+import { Platform, PlatformColor, View } from 'react-native';
 import {
 	AndroidPanelRow,
 	AndroidPanelScroll,
@@ -66,6 +72,7 @@ import {
 import type {
 	DevToolsActionServices,
 	DevToolsPanelPlugin,
+	DevToolsPanelProps,
 	DevToolsSystemImage,
 } from '../types';
 import {
@@ -1052,7 +1059,39 @@ function installGlobalFetchLayer(
 	});
 }
 
+export type NetworkOutcome = Readonly<{
+	status?: number;
+	failure?: 'cancelled' | 'timeout' | 'offline' | 'transport';
+}>;
+export type NetworkObservation = Readonly<{
+	resourceId: string;
+	/** False if this observation has already finished, expired or been cleared. */
+	finish: (outcome: NetworkOutcome) => boolean;
+}>;
+
+const observedMethods = new Set([
+	'GET',
+	'HEAD',
+	'POST',
+	'PUT',
+	'DELETE',
+	'PATCH',
+	'OPTIONS',
+]);
+const failureCategories = {
+	cancelled: 'Cancelled',
+	offline: 'Offline',
+	timeout: 'Timeout',
+	transport: 'Transport error',
+} as const;
+
 export type NetworkPluginOptions = {
+	/** Only host-assigned, static operation names in this list may enter observe(). */
+	operations?: readonly string[];
+	/** Explain which transports the host actually instruments. */
+	coverage?: string;
+	/** Replace exceptions with closed categories even on fetch instrumentation. */
+	errorMode?: 'category' | 'redacted';
 	captureBody?: boolean;
 	/** Dynamic owner/session token. A null/invalid token fails capture closed. */
 	captureAuthority?: () => string | null;
@@ -1198,6 +1237,15 @@ export type NetworkSimulationState = Readonly<{
 
 export type NetworkPlugin = {
 	plugin: DevToolsPanelPlugin;
+	/** App-owned transport boundary. Requires no Request, Response, error, body or URL. */
+	observe: (
+		operation: string | undefined,
+		method?: string,
+		attempt?: number,
+	) => NetworkObservation | undefined;
+	/** Select an existing resource before navigating into the panel. */
+	selectRequest: (resourceId: string) => boolean;
+	subscribe: (listener: () => void) => () => void;
 	instrumentFetch: (
 		fetchImplementation: FetchImplementation,
 		options?: NetworkFetchInstrumentationOptions,
@@ -1228,6 +1276,7 @@ export type NetworkPlugin = {
 
 import {
 	NetworkEventDetail,
+	ObservedRequestDetail,
 	secondarySmall,
 	statusColor,
 } from './network-detail';
@@ -1255,6 +1304,12 @@ export function createNetworkPlugin(
 	options: NetworkPluginOptions = {},
 ): NetworkPlugin {
 	const captureBody = options.captureBody ?? false;
+	const operations = new Set(
+		(options.operations ?? []).filter((name) =>
+			/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(name),
+		),
+	);
+	const selection = new ExternalStore<string | null>(null);
 	const simulationEnabled = options.enableSimulation ?? false;
 	const requestReplayEnabled =
 		options.enableRequestReplay === true && options.patchGlobalFetch === true;
@@ -1322,8 +1377,12 @@ export function createNetworkPlugin(
 	const store = new BoundedEventStore<NetworkEvent>({
 		maxEvents,
 		maxBytes: maxStoreBytes,
+		// Observations are immutable, closed projections of primitive fields. They
+		// never contain host headers, bodies, URLs or arbitrary error objects.
 		estimateBytes: (event) =>
-			serializeValue(event, Number.MAX_SAFE_INTEGER).estimatedBytes,
+			event.observation
+				? utf8ByteLength(JSON.stringify(event, null, 2))
+				: serializeValue(event, Number.MAX_SAFE_INTEGER).estimatedBytes,
 	});
 	type ActiveBodyCapture = Readonly<{
 		controller: AbortController;
@@ -1350,6 +1409,7 @@ export function createNetworkPlugin(
 		for (const key of [...activeBodyCaptures.keys()]) cancelBodyCapture(key);
 	};
 	const cancelUnretainedBodyCaptures = (): void => {
+		if (!activeBodyCaptures.size) return;
 		const retainedResourceIds = new Set(
 			store.getSnapshot().map(networkEventResourceId),
 		);
@@ -1451,16 +1511,9 @@ export function createNetworkPlugin(
 				: {}),
 			...(event.timing ? { timing: Object.freeze({ ...event.timing }) } : {}),
 		});
-	let exposedEventSource: readonly NetworkEvent[] | undefined;
-	let exposedEvents: readonly NetworkEvent[] = Object.freeze([]);
-	const getExposedEvents = (): readonly NetworkEvent[] => {
-		const sourceEvents = store.getSnapshot();
-		if (sourceEvents !== exposedEventSource) {
-			exposedEventSource = sourceEvents;
-			exposedEvents = Object.freeze([...sourceEvents]);
-		}
-		return exposedEvents;
-	};
+	// BoundedEventStore publishes a new array for each mutation. Freeze that
+	// snapshot on demand instead of keeping a second history alive after clear.
+	const getExposedEvents = () => Object.freeze(store.getSnapshot());
 	const pausedStore = new ExternalStore(false);
 	const noSimulationProfile: NetworkSimulationProfile = Object.freeze(
 		getNetworkSimulationProfile('none'),
@@ -2050,7 +2103,7 @@ export function createNetworkPlugin(
 							? 'warn'
 							: 'info',
 				title: `${event.method} ${networkEventLabel(event).label}`,
-				summary: `${event.status === undefined ? event.state : `HTTP ${event.status}`} · ${Math.round(event.durationMs)} ms`,
+				summary: `${event.status === undefined ? (event.state === 'success' ? 'Unknown' : event.state) : `HTTP ${event.status}`} · ${Math.round(event.durationMs)} ms`,
 				correlationId: event.correlationId,
 				...(event.parentEventId ? { parentEventId: event.parentEventId } : {}),
 				resourceRef: {
@@ -2092,6 +2145,7 @@ export function createNetworkPlugin(
 		lastPolledCaptureAuthority = nextAuthority;
 		resetNetworkSessionCounters();
 		captureSessionResetting = true;
+		selection.set(null);
 		try {
 			const expiredSimulationEpoch = simulationEpochController;
 			simulationEpochController = new AbortController();
@@ -2177,21 +2231,17 @@ export function createNetworkPlugin(
 			resetCaptureSession(nextAuthority);
 		}, CAPTURE_AUTHORITY_POLL_INTERVAL_MS);
 	};
-	const replaceAndPublish = (event: NetworkEvent): void => {
+	const replaceAndPublish = (event: NetworkEvent): boolean => {
 		const retainedEvent = immutableEvent(event);
-		const resourceId = networkEventResourceId(retainedEvent);
-		if (
+		const kept =
 			store.replace(
-				(candidate) => networkEventResourceId(candidate) === resourceId,
+				(candidate) =>
+					candidate.id === event.id && candidate.sessionId === event.sessionId,
 				retainedEvent,
-			) &&
-			store
-				.getSnapshot()
-				.some((candidate) => networkEventResourceId(candidate) === resourceId)
-		) {
-			publishTimelineEvent(retainedEvent);
-		}
+			) && store.getSnapshot().includes(retainedEvent);
+		if (kept) publishTimelineEvent(retainedEvent);
 		cancelUnretainedBodyCaptures();
+		return kept;
 	};
 	const replaceRetainedDetail = (event: NetworkEvent): void => {
 		if (
@@ -2208,6 +2258,98 @@ export function createNetworkPlugin(
 		);
 		cancelUnretainedBodyCaptures();
 		pruneTimelineEvents();
+	};
+
+	// The caller supplies only a projection. Late completions must not restore
+	// cleared, expired or revoked entries, even when event IDs have been reused.
+	const observe: NetworkPlugin['observe'] = (name, verb, attempt) => {
+		if (
+			!collectorActive ||
+			captureSessionResetting ||
+			!synchronizeCaptureAuthority() ||
+			pausedStore.getSnapshot()
+		)
+			return;
+		const generation = collectorGeneration;
+		const start = monotonicNow();
+		const operation =
+			typeof name === 'string' && name.length <= 64 && operations.has(name)
+				? name
+				: undefined;
+		const method =
+			typeof verb === 'string' &&
+			verb.length <= 7 &&
+			observedMethods.has(verb.toUpperCase())
+				? verb.toUpperCase()
+				: 'Unknown';
+		const pending = immutableEvent({
+			sessionId: networkSessionId,
+			id: nextEventId++,
+			startedAt: Date.now(),
+			method,
+			observation: Object.freeze({
+				operation,
+				...(typeof attempt === 'number' &&
+				Number.isSafeInteger(attempt) &&
+				attempt > 0 &&
+				attempt <= 10000
+					? { attempt }
+					: {}),
+			}),
+			url: '[URL omitted]',
+			state: 'pending',
+			durationMs: 0,
+			requestHeaders: {},
+			source: 'App client',
+			requestProjectionComplete: false,
+			bodyCaptureEnabled: false,
+		});
+		store.append(pending);
+		cancelUnretainedBodyCaptures();
+		pruneTimelineEvents();
+		const resourceId = networkEventResourceId(pending);
+		if (!store.getSnapshot().includes(pending)) return;
+		let settled = false;
+		return {
+			resourceId,
+			finish: ({ status, failure }) => {
+				if (settled) return false;
+				settled = true;
+				if (
+					!collectorActive ||
+					!synchronizeCaptureAuthority() ||
+					generation !== collectorGeneration ||
+					!store.getSnapshot().includes(pending)
+				)
+					return false;
+				const durationMs = Math.max(0, Math.round(monotonicNow() - start));
+				const error =
+					failure === undefined
+						? undefined
+						: typeof failure === 'string' &&
+								Object.hasOwn(failureCategories, failure)
+							? failureCategories[failure]
+							: failureCategories.transport;
+				return replaceAndPublish({
+					...pending,
+					state:
+						failure === 'cancelled' ? 'aborted' : error ? 'error' : 'success',
+					...(!error &&
+					typeof status === 'number' &&
+					Number.isInteger(status) &&
+					status >= 100 &&
+					status <= 599
+						? { status }
+						: {}),
+					...(error ? { error } : {}),
+					durationMs,
+					timing: Object.freeze({
+						transportMs: durationMs,
+						totalMs: durationMs,
+					}),
+				});
+			},
+		};
 	};
 
 	const createInstrumentedFetch = (
@@ -2377,7 +2519,7 @@ export function createNetworkPlugin(
 				const id = nextEventId++;
 				const startedAt = Date.now();
 				let rawUrl = '[URL unavailable]';
-				let method = 'GET';
+				let method = 'Unknown';
 				let methodComplete = false;
 				let capturedRequestHeaders: Record<string, string> =
 					Object.create(null);
@@ -2418,6 +2560,9 @@ export function createNetworkPlugin(
 					// Continue the real fetch even when its diagnostic projection is hostile.
 				}
 				try {
+					// Only the transport can default an opaque init or Request to GET.
+					if (!initInspection.safeToRead || !canonicalInput)
+						throw new TypeError('Opaque request method');
 					const originalMethod =
 						diagnosticInit?.method ??
 						(canonicalInput &&
@@ -2434,7 +2579,7 @@ export function createNetworkPlugin(
 					const methodWithinLimit =
 						originalMethod.length > 0 && originalMethod.length <= 16;
 					const requestedMethod = originalMethod.slice(0, 16).toUpperCase();
-					method = requestedMethod || 'GET';
+					method = requestedMethod || 'Unknown';
 					methodComplete =
 						methodWithinLimit &&
 						originalMethod === requestedMethod &&
@@ -2726,8 +2871,8 @@ export function createNetworkPlugin(
 						responseStatus =
 							typeof rawStatus === 'number' &&
 							Number.isInteger(rawStatus) &&
-							rawStatus >= 0 &&
-							rawStatus <= 999
+							rawStatus >= 100 &&
+							rawStatus <= 599
 								? rawStatus
 								: undefined;
 					} catch {
@@ -2853,7 +2998,17 @@ export function createNetworkPlugin(
 				} catch {
 					// Hostile thrown values are ordinary request errors.
 				}
-				const boundedErrorText = boundedNetworkErrorText(error);
+				const boundedErrorText =
+					options.errorMode === 'category'
+						? {
+								omitted: true,
+								text: aborted
+									? 'Cancelled'
+									: safelyInspectErrorName(error) === 'TimeoutError'
+										? 'Timeout'
+										: 'Transport error',
+							}
+						: boundedNetworkErrorText(error);
 				const errorText = boundedErrorText.omitted
 					? boundedErrorText.text
 					: redactCapturedBody(boundedErrorText.text, {
@@ -3405,14 +3560,272 @@ export function createNetworkPlugin(
 	function NetworkPanel({
 		actions,
 		onBack,
+		registerBackHandler,
+	}: DevToolsPanelProps) {
+		const selectedId = useSyncExternalStore(
+			selection.subscribe,
+			selection.getSnapshot,
+			selection.getServerSnapshot,
+		);
+		const readSelected = () =>
+			selectedId ? retainedNetworkEvent(selectedId) : undefined;
+		const selected = useSyncExternalStore(
+			store.subscribe,
+			readSelected,
+			readSelected,
+		);
+		const [expired, setExpired] = useState(false);
+		// A deep link shouldn't have to render a hidden list. Once visited,
+		// preserve the mounted list and its scroll offset while reading a detail.
+		const [hasVisitedList, setHasVisitedList] = useState(!selected);
+		useLayoutEffect(() => {
+			if (!selected) setHasVisitedList(true);
+			if (selectedId && !selected) {
+				setExpired(true);
+				selection.set(null);
+			}
+			if (selected) {
+				setExpired(false);
+				return registerBackHandler?.(closeDetail);
+			}
+		}, [selected, selectedId, registerBackHandler]);
+		useLayoutEffect(() => () => selection.set(null), []);
+		return (
+			<>
+				<View
+					style={{ flex: 1, display: selected ? 'none' : 'flex' }}
+					accessibilityElementsHidden={!!selected}
+					importantForAccessibility={selected ? 'no-hide-descendants' : 'auto'}
+				>
+					{!selected || hasVisitedList ? (
+						<NetworkList
+							actions={actions}
+							onBack={onBack}
+							suspended={!!selected}
+							expired={expired}
+						/>
+					) : null}
+				</View>
+				{selected ? (
+					<Detail selectedEvent={selected} actions={actions} />
+				) : null}
+			</>
+		);
+	}
+	const closeDetail = () => selection.set(null);
+
+	function Detail({
+		selectedEvent,
+		actions,
+	}: {
+		selectedEvent: NetworkEvent;
+		actions: DevToolsActionServices;
+	}) {
+		if (selectedEvent.observation) {
+			const resourceId = networkEventResourceId(selectedEvent);
+			return (
+				<ObservedRequestDetail
+					event={selectedEvent}
+					listTitle={title}
+					onBack={closeDetail}
+					actions={actions}
+					pluginId={pluginId}
+					canShare={() =>
+						collectorActive &&
+						synchronizeCaptureAuthority() &&
+						selection.getSnapshot() === resourceId &&
+						retainedNetworkEvent(resourceId) === selectedEvent
+					}
+				/>
+			);
+		}
+		const captureReplaySession = (): (() => Readonly<{
+			init: RequestInit;
+			url: string;
+		}>) => {
+			const requestedGeneration = collectorGeneration;
+			const requestedCaptureAuthority = activeCaptureAuthority;
+			const replayLayer = installedReplayLayer;
+			const resourceId = networkEventResourceId(selectedEvent);
+			const expectedSessionId = selectedEvent.sessionId;
+			const expectedCaptureLayerId = selectedEvent.captureLayerId;
+			const assertCurrentReplaySession = () => {
+				let captureAuthorityCurrent = true;
+				if (options.captureAuthority !== undefined) {
+					const currentAuthority = readCaptureAuthority();
+					captureAuthorityCurrent =
+						currentAuthority !== undefined &&
+						currentAuthority === requestedCaptureAuthority &&
+						currentAuthority === activeCaptureAuthority;
+					if (!captureAuthorityCurrent) {
+						resetCaptureSession(currentAuthority);
+					}
+				}
+				const retainedEvent = store
+					.getSnapshot()
+					.find(
+						(candidate) => networkEventResourceId(candidate) === resourceId,
+					);
+				if (
+					!captureAuthorityCurrent ||
+					!collectorActive ||
+					collectorGeneration !== requestedGeneration ||
+					expectedSessionId !== networkSessionId ||
+					!retainedEvent ||
+					installedReplayLayer !== replayLayer ||
+					expectedCaptureLayerId !== replayLayer?.currentWrapperId() ||
+					replayLayer?.isOwned() !== true
+				) {
+					throw new Error(
+						'The network tools session changed, or the owned fetch transport was replaced before replay ran.',
+					);
+				}
+				if (networkReplayBlockReason(retainedEvent)) {
+					throw new Error(
+						'The retained request is no longer complete enough to replay.',
+					);
+				}
+				const replayInit: RequestInit = {
+					method: retainedEvent.method,
+					headers: Object.fromEntries(
+						Object.entries(retainedEvent.requestHeaders),
+					),
+				};
+				if (
+					retainedEvent.requestBody !== undefined &&
+					retainedEvent.method !== 'GET' &&
+					retainedEvent.method !== 'HEAD'
+				) {
+					replayInit.body = retainedEvent.requestBody;
+				}
+				return Object.freeze({
+					init: Object.freeze(replayInit),
+					url: retainedEvent.url,
+				});
+			};
+			assertCurrentReplaySession();
+			return assertCurrentReplaySession;
+		};
+		return (
+			<NetworkEventDetail
+				actions={actions}
+				captureReplaySession={captureReplaySession}
+				event={selectedEvent}
+				listTitle={title}
+				maxBodyBytes={maxBodyBytes}
+				onBack={closeDetail}
+				pluginId={pluginId}
+				replayEnabled={requestReplayEnabled}
+			/>
+		);
+	}
+
+	const RequestRow = memo(function RequestRow({
+		event,
+		count,
+	}: {
+		event: NetworkEvent;
+		count: number;
+	}) {
+		const status = networkStatusPresentation(event);
+		const onPress = () => selection.set(networkEventResourceId(event));
+		if (Platform.OS !== 'ios') {
+			return (
+				<AndroidPanelRow
+					label={
+						event.method === 'Unknown'
+							? networkEventLabel(event).label
+							: `${event.method} ${networkEventLabel(event).label}`
+					}
+					detail={networkRowSubtitle(event)}
+					onPress={onPress}
+					tone={status.tone === 'info' ? 'default' : status.tone}
+					value={`${status.text}${count > 1 ? ` ×${count}` : ''}`}
+				/>
+			);
+		}
+		const rowModifiers =
+			count > 1
+				? [buttonStyle('plain'), badge(`×${count}`)]
+				: [buttonStyle('plain')];
+		return (
+			<Button
+				modifiers={rowModifiers}
+				onPress={onPress}
+				testID={`devtools-network-row-${event.id}`}
+			>
+				<HStack alignment="center" spacing={12}>
+					<UIText
+						modifiers={[
+							font({
+								design: 'monospaced',
+								size: 13,
+								weight: 'semibold',
+							}),
+							foregroundStyle(statusColor(status.tone)),
+							frame({ minWidth: 36, alignment: 'leading' }),
+						]}
+					>
+						{status.text}
+					</UIText>
+					<VStack alignment="leading" spacing={2}>
+						<HStack alignment="firstTextBaseline" spacing={5}>
+							{event.method !== 'Unknown' ? (
+								<UIText
+									modifiers={[
+										font({
+											design: 'monospaced',
+											size: 15,
+											weight: 'bold',
+										}),
+										foregroundStyle(PlatformColor('labelColor')),
+									]}
+								>
+									{event.method}
+								</UIText>
+							) : null}
+							<UIText
+								modifiers={[foregroundStyle(PlatformColor('labelColor'))]}
+							>
+								{networkEventLabel(event).label}
+							</UIText>
+						</HStack>
+						<UIText modifiers={secondarySmall()}>
+							{networkRowSubtitle(event)}
+						</UIText>
+					</VStack>
+					<Spacer />
+					<Image
+						color={PlatformColor('tertiaryLabelColor')}
+						size={12}
+						systemName="chevron.right"
+					/>
+				</HStack>
+			</Button>
+		);
+	});
+	const NetworkList = memo(function NetworkList({
+		actions,
+		onBack,
+		suspended,
+		expired,
 	}: {
 		actions: DevToolsActionServices;
 		onBack: () => void;
+		suspended: boolean;
+		expired: boolean;
 	}) {
+		// Preserve the native search field and scroll position while a detail is on
+		// top. Only changes to that request should cause work behind the detail.
+		const readEvents = useMemo(() => {
+			if (!suspended) return store.getSnapshot;
+			const snapshot = store.getSnapshot();
+			return () => snapshot;
+		}, [suspended]);
 		const events = useSyncExternalStore(
 			store.subscribe,
-			store.getSnapshot,
-			store.getServerSnapshot,
+			readEvents,
+			readEvents,
 		);
 		const paused = useSyncExternalStore(
 			pausedStore.subscribe,
@@ -3424,15 +3837,22 @@ export function createNetworkPlugin(
 			getSimulationState,
 			getSimulationState,
 		);
-		const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+		const [visibleCount, setVisibleCount] = useState(10);
+		const [cleared, setCleared] = useState(false);
 		const [search, setSearch] = useState('');
-		const [segment, setSegment] = useState<NetworkSegment>('all');
+		const [segment, setSegment] = useState<NetworkSegment | 'unknown'>('all');
 		const [hideSystemTraffic, setHideSystemTraffic] = useState(true);
 
 		// URL parsing per event is the hot path here; recompute only when the
 		// inputs actually change instead of on every render. Hooks stay above
 		// the detail early-return.
-		const { systemCount, rows, summary, insights } = useMemo(() => {
+		const {
+			systemCount,
+			rows: allRows,
+			summary,
+			insights,
+			hasBackend,
+		} = useMemo(() => {
 			const needle = search.trim().toLowerCase();
 			const matching = [...events]
 				.reverse()
@@ -3444,113 +3864,41 @@ export function createNetworkPlugin(
 			const systemEvents: NetworkEvent[] = [];
 			const appEvents: NetworkEvent[] = [];
 			for (const candidate of matching) {
-				(isSystemNetworkEvent(candidate) ? systemEvents : appEvents).push(
-					candidate,
-				);
+				(!candidate.observation && isSystemNetworkEvent(candidate)
+					? systemEvents
+					: appEvents
+				).push(candidate);
 			}
 			const visibleEvents = hideSystemTraffic ? appEvents : matching;
 			return {
 				systemCount: systemEvents.length,
 				rows: collapseNetworkEvents(visibleEvents),
 				summary: summarizeNetworkEvents(visibleEvents, Date.now()),
-				insights: summarizeNetworkInsights(visibleEvents),
+				insights: summarizeNetworkInsights(appEvents),
+				hasBackend: events.some(
+					(event) =>
+						!event.observation && matchesNetworkSegment(event, 'supabase'),
+				),
 			};
 		}, [events, search, segment, hideSystemTraffic]);
 
-		// The search field is native-owned and unmounts with the list, so a query
-		// that outlived it would filter the list behind an empty search box.
-		const openEvent = (event: NetworkEvent) => {
-			setSearch('');
-			setSelectedEventId(networkEventResourceId(event));
-		};
-
-		const selectedEvent =
-			selectedEventId === null
-				? undefined
-				: events.find(
-						(event) => networkEventResourceId(event) === selectedEventId,
-					);
-		if (selectedEvent) {
-			const captureReplaySession = (): (() => Readonly<{
-				init: RequestInit;
-				url: string;
-			}>) => {
-				const requestedGeneration = collectorGeneration;
-				const requestedCaptureAuthority = activeCaptureAuthority;
-				const replayLayer = installedReplayLayer;
-				const resourceId = networkEventResourceId(selectedEvent);
-				const expectedSessionId = selectedEvent.sessionId;
-				const expectedCaptureLayerId = selectedEvent.captureLayerId;
-				const assertCurrentReplaySession = () => {
-					let captureAuthorityCurrent = true;
-					if (options.captureAuthority !== undefined) {
-						const currentAuthority = readCaptureAuthority();
-						captureAuthorityCurrent =
-							currentAuthority !== undefined &&
-							currentAuthority === requestedCaptureAuthority &&
-							currentAuthority === activeCaptureAuthority;
-						if (!captureAuthorityCurrent) {
-							resetCaptureSession(currentAuthority);
-						}
-					}
-					const retainedEvent = store
-						.getSnapshot()
-						.find(
-							(candidate) => networkEventResourceId(candidate) === resourceId,
-						);
-					if (
-						!captureAuthorityCurrent ||
-						!collectorActive ||
-						collectorGeneration !== requestedGeneration ||
-						expectedSessionId !== networkSessionId ||
-						!retainedEvent ||
-						installedReplayLayer !== replayLayer ||
-						expectedCaptureLayerId !== replayLayer?.currentWrapperId() ||
-						replayLayer?.isOwned() !== true
-					) {
-						throw new Error(
-							'The network tools session changed, or the owned fetch transport was replaced before replay ran.',
-						);
-					}
-					if (networkReplayBlockReason(retainedEvent)) {
-						throw new Error(
-							'The retained request is no longer complete enough to replay.',
-						);
-					}
-					const replayInit: RequestInit = {
-						method: retainedEvent.method,
-						headers: Object.fromEntries(
-							Object.entries(retainedEvent.requestHeaders),
-						),
-					};
-					if (
-						retainedEvent.requestBody !== undefined &&
-						retainedEvent.method !== 'GET' &&
-						retainedEvent.method !== 'HEAD'
-					) {
-						replayInit.body = retainedEvent.requestBody;
-					}
-					return Object.freeze({
-						init: Object.freeze(replayInit),
-						url: retainedEvent.url,
-					});
-				};
-				assertCurrentReplaySession();
-				return assertCurrentReplaySession;
-			};
-			return (
-				<NetworkEventDetail
-					actions={actions}
-					captureReplaySession={captureReplaySession}
-					event={selectedEvent}
-					listTitle={title}
-					maxBodyBytes={maxBodyBytes}
-					onBack={() => setSelectedEventId(null)}
-					pluginId={pluginId}
-					replayEnabled={requestReplayEnabled}
-				/>
-			);
-		}
+		const rows = allRows.slice(0, visibleCount);
+		const more = () => setVisibleCount((count) => count + 20);
+		const emptyTitle = events.length
+			? 'No matches'
+			: cleared
+				? 'Requests cleared'
+				: paused
+					? 'Capture paused'
+					: 'No requests';
+		const coverage =
+			options.coverage ??
+			(options.patchGlobalFetch
+				? 'Global and instrumented fetch clients.'
+				: 'Instrumented app clients only.');
+		const emptyText = events.length
+			? 'Try a different search or filter.'
+			: coverage;
 		const headerText = paused ? `Paused · ${summary}` : summary;
 		const clearRequests = () => {
 			synchronizeCaptureAuthority();
@@ -3567,12 +3915,14 @@ export function createNetworkPlugin(
 					confirmLabel: 'Clear',
 					destructive: true,
 				},
-				action: () =>
+				action: () => {
 					clearConfirmed(
 						requestedCaptureAuthority,
 						requestedGeneration,
 						confirmedIds,
-					),
+					);
+					setCleared(true);
+				},
 			});
 		};
 		const togglePaused = () => {
@@ -3639,40 +3989,11 @@ export function createNetworkPlugin(
 				{Platform.OS === 'ios' ? (
 					<Host style={{ flex: 1 }}>
 						<List modifiers={[listStyle('insetGrouped')]}>
-							<Section
-								footer={
-									<UIText>{`${simulationFooter} No native SDK, WebSocket, or other-app traffic is intercepted.`}</UIText>
-								}
-								title="Network conditions"
-							>
-								<LabeledContent label="Active profile">
-									<UIText testID="devtools-network-active-profile">
-										{simulationState.profile.name}
-									</UIText>
-								</LabeledContent>
-								{simulationState.capability.availability === 'available' ? (
-									<Picker
-										onSelectionChange={selectSimulationProfile}
-										selection={simulationState.profile.id}
-										testID="devtools-network-profile-picker"
-									>
-										{NETWORK_SIMULATION_PROFILE_IDS.map((profileId) => (
-											<UIText key={profileId} modifiers={[tag(profileId)]}>
-												{getNetworkSimulationProfile(profileId).name}
-											</UIText>
-										))}
-									</Picker>
-								) : (
-									<LabeledContent label="Simulation">
-										<UIText>Unavailable</UIText>
-									</LabeledContent>
-								)}
-							</Section>
 							<Section>
 								<TextField
 									modifiers={[autocorrectionDisabled()]}
 									onTextChange={setSearch}
-									placeholder="Search URL, table, or status"
+									placeholder="Search requests or status"
 									testID="devtools-network-search"
 								/>
 								<Picker
@@ -3682,11 +4003,46 @@ export function createNetworkPlugin(
 									testID="devtools-network-filter"
 								>
 									<UIText modifiers={[tag('all')]}>All</UIText>
-									<UIText modifiers={[tag('supabase')]}>Supabase</UIText>
+									{hasBackend || segment === 'supabase' ? (
+										<UIText modifiers={[tag('supabase')]}>Supabase</UIText>
+									) : null}
 									<UIText modifiers={[tag('errors')]}>Errors</UIText>
 									<UIText modifiers={[tag('slow')]}>Slow</UIText>
+									<UIText modifiers={[tag('unknown')]}>Unknown</UIText>
 								</Picker>
 							</Section>
+							{simulationEnabled &&
+							simulationState.capability.availability === 'available' ? (
+								<Section
+									footer={
+										<UIText>{`${simulationFooter} No native SDK, WebSocket, or other-app traffic is intercepted.`}</UIText>
+									}
+									title="Network conditions"
+								>
+									<LabeledContent label="Active profile">
+										<UIText testID="devtools-network-active-profile">
+											{simulationState.profile.name}
+										</UIText>
+									</LabeledContent>
+									{simulationState.capability.availability === 'available' ? (
+										<Picker
+											onSelectionChange={selectSimulationProfile}
+											selection={simulationState.profile.id}
+											testID="devtools-network-profile-picker"
+										>
+											{NETWORK_SIMULATION_PROFILE_IDS.map((profileId) => (
+												<UIText key={profileId} modifiers={[tag(profileId)]}>
+													{getNetworkSimulationProfile(profileId).name}
+												</UIText>
+											))}
+										</Picker>
+									) : (
+										<LabeledContent label="Simulation">
+											<UIText>Unavailable</UIText>
+										</LabeledContent>
+									)}
+								</Section>
+							) : null}
 							{insights.length > 0 ? (
 								<Section title="Insights">
 									{insights.map((insight) => (
@@ -3699,144 +4055,107 @@ export function createNetworkPlugin(
 							{rows.length === 0 ? (
 								<Section>
 									<ContentUnavailableView
-										description={
-											events.length === 0
-												? 'Captured requests will appear here.'
-												: 'No requests match the current filters.'
-										}
+										description={emptyText}
 										systemImage="network"
 										testID="devtools-network-empty"
-										title={events.length === 0 ? 'No requests' : 'No matches'}
+										title={emptyTitle}
 									/>
 								</Section>
 							) : (
 								<Section title={headerText}>
-									{rows.map(({ event, count }) => {
-										const status = networkStatusPresentation(event);
-										const rowModifiers =
-											count > 1
-												? [buttonStyle('plain'), badge(`×${count}`)]
-												: [buttonStyle('plain')];
-										return (
-											<Button
-												key={networkEventResourceId(event)}
-												modifiers={rowModifiers}
-												onPress={() => openEvent(event)}
-												testID={`devtools-network-row-${event.id}`}
-											>
-												<HStack alignment="center" spacing={12}>
-													<UIText
-														modifiers={[
-															font({
-																design: 'monospaced',
-																size: 13,
-																weight: 'semibold',
-															}),
-															foregroundStyle(statusColor(status.tone)),
-															frame({ minWidth: 36, alignment: 'leading' }),
-														]}
-													>
-														{status.text}
-													</UIText>
-													<VStack alignment="leading" spacing={2}>
-														<HStack alignment="firstTextBaseline" spacing={5}>
-															<UIText
-																modifiers={[
-																	font({
-																		design: 'monospaced',
-																		size: 15,
-																		weight: 'bold',
-																	}),
-																	foregroundStyle(PlatformColor('labelColor')),
-																]}
-															>
-																{event.method}
-															</UIText>
-															<UIText
-																modifiers={[
-																	foregroundStyle(PlatformColor('labelColor')),
-																]}
-															>
-																{networkEventLabel(event).label}
-															</UIText>
-														</HStack>
-														<UIText modifiers={secondarySmall()}>
-															{networkRowSubtitle(event)}
-														</UIText>
-													</VStack>
-													<Spacer />
-													<Image
-														color={PlatformColor('tertiaryLabelColor')}
-														size={12}
-														systemName="chevron.right"
-													/>
-												</HStack>
-											</Button>
-										);
-									})}
+									{rows.map(({ event, count }) => (
+										<RequestRow
+											key={networkEventResourceId(event)}
+											event={event}
+											count={count}
+										/>
+									))}
 								</Section>
 							)}
-							<Section>
-								<Toggle
-									isOn={hideSystemTraffic}
-									onIsOnChange={setHideSystemTraffic}
-									testID="devtools-network-hide-system"
-								>
-									<UIText>Hide system traffic</UIText>
-									<UIText>
-										{hideSystemTraffic
-											? `${systemCount} hidden`
-											: `${systemCount} shown`}
-									</UIText>
-								</Toggle>
-							</Section>
+							{rows.length < allRows.length ? (
+								<Section>
+									<Button label="Show more requests" onPress={more} />
+								</Section>
+							) : null}
+							{expired ? (
+								<Section>
+									<UIText>The previous request has expired.</UIText>
+								</Section>
+							) : null}
+							{systemCount > 0 ? (
+								<Section>
+									<Toggle
+										isOn={hideSystemTraffic}
+										onIsOnChange={setHideSystemTraffic}
+										testID="devtools-network-hide-system"
+									>
+										<UIText>Hide system traffic</UIText>
+										<UIText>
+											{hideSystemTraffic
+												? `${systemCount} hidden`
+												: `${systemCount} shown`}
+										</UIText>
+									</Toggle>
+								</Section>
+							) : null}
+							{rows.length ? (
+								<Section>
+									<UIText modifiers={secondarySmall()}>{coverage}</UIText>
+								</Section>
+							) : null}
 						</List>
 					</Host>
 				) : (
 					<AndroidPanelScroll>
-						<AndroidPanelSection
-							footer={`${simulationFooter} No native SDK, WebSocket, or other-app traffic is intercepted.`}
-							title="Network conditions"
-						>
-							<AndroidPanelRow
-								label="Active profile"
-								value={simulationState.profile.name}
-							/>
-							{simulationState.capability.availability === 'available' ? (
-								NETWORK_SIMULATION_PROFILE_IDS.map((profileId) => {
-									const profile = getNetworkSimulationProfile(profileId);
-									return (
-										<AndroidPanelRow
-											key={profileId}
-											label={profile.name}
-											onPress={() => selectSimulationProfile(profileId)}
-											value={
-												profileId === simulationState.profile.id
-													? 'Active'
-													: undefined
-											}
-										/>
-									);
-								})
-							) : (
-								<AndroidPanelRow label="Simulation" value="Unavailable" />
-							)}
-						</AndroidPanelSection>
 						<AndroidPanelSearch
 							onChangeText={setSearch}
-							placeholder="Search URL, table, or status"
+							placeholder="Search requests or status"
 							value={search}
 						/>
 						<AndroidPanelTabs
 							onSelect={setSegment}
 							options={[
 								{ label: 'All', value: 'all' },
-								{ label: 'Supabase', value: 'supabase' },
+								...(hasBackend || segment === 'supabase'
+									? [{ label: 'Supabase', value: 'supabase' as const }]
+									: []),
 								{ label: 'Errors', value: 'errors' },
 								{ label: 'Slow', value: 'slow' },
+								{ label: 'Unknown', value: 'unknown' },
 							]}
 							selected={segment}
 						/>
+						{simulationEnabled &&
+						simulationState.capability.availability === 'available' ? (
+							<AndroidPanelSection
+								footer={`${simulationFooter} No native SDK, WebSocket, or other-app traffic is intercepted.`}
+								title="Network conditions"
+							>
+								<AndroidPanelRow
+									label="Active profile"
+									value={simulationState.profile.name}
+								/>
+								{simulationState.capability.availability === 'available' ? (
+									NETWORK_SIMULATION_PROFILE_IDS.map((profileId) => {
+										const profile = getNetworkSimulationProfile(profileId);
+										return (
+											<AndroidPanelRow
+												key={profileId}
+												label={profile.name}
+												onPress={() => selectSimulationProfile(profileId)}
+												value={
+													profileId === simulationState.profile.id
+														? 'Active'
+														: undefined
+												}
+											/>
+										);
+									})
+								) : (
+									<AndroidPanelRow label="Simulation" value="Unavailable" />
+								)}
+							</AndroidPanelSection>
+						) : null}
 						{insights.length > 0 ? (
 							<AndroidPanelSection title="Insights">
 								{insights.map((insight) => (
@@ -3849,44 +4168,44 @@ export function createNetworkPlugin(
 								))}
 							</AndroidPanelSection>
 						) : null}
-						<AndroidPanelSection title={headerText}>
+						<AndroidPanelSection title={rows.length ? headerText : undefined}>
 							{rows.length === 0 ? (
-								<AndroidPanelRow
-									label={events.length === 0 ? 'No requests' : 'No matches'}
-									detail="Captured app requests appear here."
-								/>
+								<AndroidPanelRow label={emptyTitle} detail={emptyText} />
 							) : (
-								rows.map(({ event, count }) => {
-									const status = networkStatusPresentation(event);
-									return (
-										<AndroidPanelRow
-											key={networkEventResourceId(event)}
-											label={`${event.method} ${networkEventLabel(event).label}`}
-											detail={networkRowSubtitle(event)}
-											onPress={() => openEvent(event)}
-											tone={status.tone === 'info' ? 'default' : status.tone}
-											value={`${status.text}${count > 1 ? ` ×${count}` : ''}`}
-										/>
-									);
-								})
+								rows.map(({ event, count }) => (
+									<RequestRow
+										key={networkEventResourceId(event)}
+										event={event}
+										count={count}
+									/>
+								))
 							)}
 						</AndroidPanelSection>
-						<AndroidPanelSection>
-							<AndroidPanelRow
-								label={
-									hideSystemTraffic
-										? 'Show system traffic'
-										: 'Hide system traffic'
-								}
-								detail={`${systemCount} system request${systemCount === 1 ? '' : 's'}`}
-								onPress={() => setHideSystemTraffic((hidden) => !hidden)}
-							/>
-						</AndroidPanelSection>
+						{rows.length < allRows.length ? (
+							<AndroidPanelRow label="Show more requests" onPress={more} />
+						) : null}
+						{expired ? (
+							<AndroidPanelRow label="The previous request has expired." />
+						) : null}
+						{rows.length ? <AndroidPanelSection footer={coverage} /> : null}
+						{systemCount > 0 ? (
+							<AndroidPanelSection>
+								<AndroidPanelRow
+									label={
+										hideSystemTraffic
+											? 'Show system traffic'
+											: 'Hide system traffic'
+									}
+									detail={`${systemCount} system request${systemCount === 1 ? '' : 's'}`}
+									onPress={() => setHideSystemTraffic((hidden) => !hidden)}
+								/>
+							</AndroidPanelSection>
+						) : null}
 					</AndroidPanelScroll>
 				)}
 			</PanelShell>
 		);
-	}
+	});
 
 	const plugin: DevToolsPanelPlugin = {
 		id: pluginId,
@@ -3898,6 +4217,8 @@ export function createNetworkPlugin(
 				: 'Requests made through explicit fetch clients'),
 		systemImage: options.systemImage ?? 'network',
 		section: options.section,
+		aliases: ['requests', 'http', 'api', 'errors', 'traffic'],
+		preferredSheetSize: 'large',
 		Panel: NetworkPanel,
 		install,
 	};
@@ -3916,6 +4237,18 @@ export function createNetworkPlugin(
 			return getExposedEvents();
 		},
 		instrumentFetch,
+		observe,
+		subscribe: store.subscribe,
+		selectRequest: (resourceId) => {
+			if (
+				!collectorActive ||
+				!synchronizeCaptureAuthority() ||
+				!retainedNetworkEvent(resourceId)
+			)
+				return false;
+			selection.set(resourceId);
+			return true;
+		},
 		isPaused: () => {
 			synchronizeCaptureAuthority();
 			return pausedStore.getSnapshot();

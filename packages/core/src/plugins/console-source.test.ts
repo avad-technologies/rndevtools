@@ -103,6 +103,53 @@ describe('optional console method source', () => {
 		dispose();
 	});
 
+	it('groups by safe labels without inspecting values or arguments, even across reinstalls', () => {
+		const trap = jest.fn(() => {
+			throw Error('private');
+		});
+		const value = new Proxy(
+			{},
+			{
+				get: trap,
+				ownKeys: trap,
+				getOwnPropertyDescriptor: trap,
+				getPrototypeOf: trap,
+			},
+		);
+		const log = jest.fn();
+		const target: ConsoleMethodTarget = { log };
+		const source = createConsoleMethodSource({
+			target,
+			enabled: true,
+			development: true,
+			categories: { '[http]': 'Network' },
+		});
+		const listener = jest.fn();
+		const first = source.subscribe(() => {
+			throw Error('ignored');
+		});
+		const dispose = source.subscribe(listener);
+		const stale = target.log;
+		target.log?.('[http] secret', value);
+		target.log?.(value, 'secret');
+		expect(trap).not.toHaveBeenCalled();
+		expect(listener.mock.calls.map(([event]) => event.message)).toEqual([
+			'Network',
+			'Console message',
+		]);
+		expect(JSON.stringify(listener.mock.calls)).not.toContain('secret');
+		expect(log.mock.calls[0]?.[1]).toBe(value);
+		first();
+		dispose();
+		const last = source.subscribe(listener);
+		stale?.('forward only');
+		target.log?.('normal');
+		expect(log).toHaveBeenCalledTimes(4);
+		expect(listener).toHaveBeenCalledTimes(3);
+		last();
+		expect(target.log).toBe(log);
+	});
+
 	it('does not overwrite a method another owner installed later', () => {
 		const error = jest.fn();
 		const replacement = jest.fn();

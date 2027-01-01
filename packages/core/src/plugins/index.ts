@@ -134,6 +134,8 @@ export {
 	type NetworkEvent,
 	type NetworkEventState,
 	type NetworkFetchInstrumentationOptions,
+	type NetworkObservation,
+	type NetworkOutcome,
 	type NetworkPlugin,
 	type NetworkPluginOptions,
 	type NetworkSimulationState,
@@ -228,6 +230,12 @@ export {
 	type ScenarioRepositoryOptions,
 	type ScenarioRepositorySnapshot,
 } from './scenario-repository';
+export { createTimelinePlugin, type TimelinePluginOptions } from './timeline';
+export {
+	createVisualChecks,
+	type VisualChecks,
+	type VisualChecksOptions,
+} from './visual-checks';
 // The storage plugin is deliberately absent from this barrel and lives at
 // `@rndevtools/core/plugins/storage`. It edits, deletes, and clears host
 // storage, so a host opts in to that editor by importing it, and the barrel
