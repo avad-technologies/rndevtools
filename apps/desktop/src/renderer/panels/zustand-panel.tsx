@@ -274,6 +274,7 @@ export function ZustandPanel() {
 												</span>
 											) : null}
 											<ConfirmAction
+												key={JSON.stringify([selected.id, patchDraft])}
 												confirmLabel="Apply patch"
 												description="The connected app validates the patch, applies it to the live store and verifies it. The current state is checkpointed first, so Restore can undo it."
 												isDisabled={
@@ -311,6 +312,7 @@ export function ZustandPanel() {
 																{snapshot.stateBytes} B
 															</span>
 															<ConfirmAction
+																key={JSON.stringify([selected.id, snapshot.id])}
 																ariaLabel={`Restore the state captured at ${formatClock(snapshot.createdAt)}`}
 																confirmLabel="Restore"
 																description={`Restore the state captured at ${formatClock(snapshot.createdAt)}? The current state is checkpointed first.`}

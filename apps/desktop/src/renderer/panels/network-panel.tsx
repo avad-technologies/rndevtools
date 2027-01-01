@@ -22,13 +22,16 @@ import {
 	WifiOff,
 	X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { InspectorSplit } from '@/components/inspector-split';
+import { ReviewDialog } from '@/components/review-dialog';
 import {
 	Badge,
 	CodePreview,
 	ConfirmAction,
 	DetailPlaceholder,
 	EmptyPanel,
+	InfoPopover,
 	KeyValue,
 	PanelHeader,
 	PanelNotice,
@@ -40,19 +43,22 @@ import {
 	useAppTraffic,
 	useNetworkFilterIntent,
 } from '@/lib/app-traffic';
+import { entryIndex } from '@/lib/entry-index';
 import {
 	formatBytes,
 	formatClock,
 	formatDuration,
 	truncateMiddle,
 } from '@/lib/format';
+import { useInspectionPreference } from '@/lib/session-identity';
+import { traceRequest } from '@/lib/session-trace';
 import {
 	type NetworkTargetBadge,
 	type NetworkTargetFilter,
 	networkTargetFilter,
 	networkTargetKey,
 } from '@/simulator/app-traffic-model';
-import { useDesktopRuntime } from '@/state/desktop-runtime';
+import { sessionKey, useDesktopRuntime } from '@/state/desktop-runtime';
 import { useSupabaseNavigation } from '@/state/supabase-runtime';
 import type { NetworkEntry } from '../../shared/protocol';
 import type { SupabaseTrafficTarget } from '../../shared/supabase-traffic';
@@ -246,6 +252,9 @@ export function NetworkPanel() {
 			: null;
 	const entries = pausedEntries ?? liveEntries;
 	const [query, setQuery] = useState('');
+	const pref = useInspectionPreference('network');
+	const [filtersOpen, setFiltersOpen] = useState(false);
+	const [baseline, compare] = useState<NetworkEntry | null>(null);
 	const [filter, setFilter] = useState<NetworkFilter>('all');
 	const [selectedId, setSelectedId] = useState<string | null>(
 		entries[0]?.id ?? null
@@ -282,35 +291,36 @@ export function NetworkPanel() {
 		}
 	}, [deviceId, pausedSnapshot]);
 	useEffect(() => {
-		if (currentProfile?.id && currentProfile.id !== 'none') {
-			setProfileId(currentProfile.id);
-		}
+		setProfileId(
+			currentProfile?.id && currentProfile.id !== 'none'
+				? currentProfile.id
+				: 'lte'
+		);
 	}, [currentProfile?.id]);
 
-	const filtered = useMemo(() => {
-		const needle = query.trim().toLowerCase();
-		return entries
-			.filter((entry) => {
-				if (!matchesNetworkSegment(entry, filter)) return false;
-				if (!matchesNetworkTarget(targetFor(entry), targetFilter)) return false;
-				return (
-					!needle ||
-					[
-						entry.method,
-						entry.url,
-						entry.host,
-						entry.path,
-						entry.status,
-						entry.source,
-					]
-						.join(' ')
-						.toLowerCase()
-						.includes(needle)
-				);
-			})
-			.sort((left, right) => right.at - left.at);
-	}, [entries, filter, query, targetFilter, targetFor]);
-
+	const index = useMemo(
+		() =>
+			entryIndex(entries, (e) => [
+				e.method,
+				e.url,
+				e.host,
+				e.path,
+				e.status,
+				e.source,
+			]),
+		[entries]
+	);
+	const needle = useDeferredValue(query.trim().toLowerCase());
+	const filtered = useMemo(
+		() =>
+			index.ordered.filter(
+				(e) =>
+					matchesNetworkSegment(e, filter) &&
+					matchesNetworkTarget(targetFor(e), targetFilter) &&
+					index.matches(e, needle)
+			),
+		[index, needle, filter, targetFilter, targetFor]
+	);
 	const segmentCounts = useMemo(() => networkSegmentCounts(entries), [entries]);
 	const selected =
 		filtered.find((entry) => entry.id === selectedId) ?? filtered[0] ?? null;
@@ -476,6 +486,21 @@ export function NetworkPanel() {
 				actions={
 					<>
 						<Button
+							variant="ghost"
+							size="sm"
+							onPress={() => setFiltersOpen(true)}
+						>
+							Saved filters
+						</Button>
+						<InfoPopover label="Fetch profiles">
+							{setProfileReason ??
+								'Set a pending profile, then confirm to apply.'}{' '}
+							Active profile ·{' '}
+							{currentProfile?.active ? currentProfile.name : 'None'}. Only
+							instrumented fetch is affected. Simulator networking and native
+							SDK traffic stay unchanged.
+						</InfoPopover>
+						<Button
 							aria-pressed={paused}
 							size="sm"
 							variant="secondary"
@@ -584,76 +609,117 @@ export function NetworkPanel() {
 								</NativeSelect.Trigger>
 							</NativeSelect>
 						</div>
-						<Button
-							{...(setProfileReason
-								? { 'aria-describedby': 'network-set-reason' }
-								: {})}
-							isDisabled={!canRunAction('network', 'setProfile')}
-							size="sm"
-							variant="secondary"
-							onPress={() =>
+						<ConfirmAction
+							triggerLabel="Apply"
+							triggerIcon={<Wifi size={14} />}
+							tone="warning"
+							triggerVariant="secondary"
+							key={JSON.stringify([profileId, currentProfile?.id])}
+							isDisabled={!!setProfileReason}
+							title="Apply fetch profile?"
+							description={
+								'Active · ' +
+								(currentProfile?.active ? currentProfile.name : 'None') +
+								' → ' +
+								(NETWORK_PROFILES.find((p) => p.id === profileId)?.name ??
+									profileId) +
+								'. Only instrumented fetch is affected.'
+							}
+							confirmLabel="Apply profile"
+							onConfirm={() =>
 								void runAction(
 									'network',
 									'setProfile',
 									{ profileId },
-									`${NETWORK_PROFILES.find((profile) => profile.id === profileId)?.name ?? profileId} fetch profile applied.`
+									'Fetch profile applied.'
 								)
 							}
-						>
-							<Wifi className="h-3.5 w-3.5" /> Set
-						</Button>
-						<Button
-							{...(currentProfile?.active
-								? {}
-								: { 'aria-describedby': 'network-clear-reason' })}
-							isDisabled={
-								!canRunAction('network', 'clearProfile') ||
-								!currentProfile?.active
-							}
-							size="sm"
-							variant="ghost"
-							onPress={() =>
-								void runAction(
-									'network',
-									'clearProfile',
-									{},
-									'Instrumented fetch profile cleared.'
-								)
-							}
-						>
-							<WifiOff className="h-3.5 w-3.5" /> Clear profile
-						</Button>
-						{setProfileReason ? (
-							<span className="sr-only" id="network-set-reason">
-								{setProfileReason}
-							</span>
-						) : !currentProfile?.active ? (
-							<span className="sr-only" id="network-clear-reason">
-								No profile active
-							</span>
-						) : null}
+						/>
+						{currentProfile?.active && (
+							<ConfirmAction
+								key={`clear-${currentProfile.id}`}
+								triggerIcon={<WifiOff size={14} />}
+								triggerLabel={`Clear ${currentProfile.name}`}
+								title="Clear active profile?"
+								description={
+									'Stop simulating ' +
+									currentProfile.name +
+									' for instrumented requests.'
+								}
+								confirmLabel="Clear profile"
+								tone="warning"
+								isDisabled={!canRunAction('network', 'clearProfile')}
+								onConfirm={() =>
+									void runAction(
+										'network',
+										'clearProfile',
+										{},
+										'Fetch profile cleared.'
+									)
+								}
+							/>
+						)}
 					</div>
 				) : null}
 			</Toolbar>
-			<PanelNotice
-				title={
-					setProfileReason
-						? 'Fetch profiles unavailable'
-						: currentProfile?.active
-							? `${currentProfile.name} is active · instrumented requests only`
-							: 'Network simulation is off'
+			{filtersOpen && selectedDevice && (
+				<FilterLibrary
+					session={sessionKey(selectedDevice)}
+					pref={pref}
+					query={query}
+					segment={filter}
+					close={() => setFiltersOpen(false)}
+					apply={(segment, query) => {
+						setFilter(segment);
+						setQuery(query);
+						setTargetChip(null);
+						setFiltersOpen(false);
+					}}
+				/>
+			)}
+			<InspectorSplit
+				detail={
+					selected && selectedDevice ? (
+						<div className="flex h-full flex-col">
+							<div className="flex items-center gap-1 px-2 py-1 border-b border-foreground/10">
+								<Button
+									size="sm"
+									variant="ghost"
+									isDisabled={
+										paused && !liveEntries.some((e) => e.id === selected.id)
+									}
+									onPress={() =>
+										traceRequest(sessionKey(selectedDevice), selected.id)
+									}
+								>
+									Open trace
+								</Button>
+								<Button
+									size="sm"
+									variant="secondary"
+									onPress={() => compare(baseline ? null : selected)}
+								>
+									{baseline ? 'End comparison' : 'Compare'}
+								</Button>
+							</div>
+							<div className="min-h-0 flex-1 overflow-auto">
+								{baseline ? (
+									<RequestComparison a={baseline} b={selected} />
+								) : (
+									<NetworkDetail
+										backend={selectedBackend}
+										entry={selected}
+										tab={detailTab}
+										onTabChange={setDetailTab}
+									/>
+								)}
+							</div>
+						</div>
+					) : (
+						<DetailPlaceholder />
+					)
 				}
-				tone="info"
 			>
-				{setProfileReason ? `${setProfileReason} ` : null}
-				{currentProfile?.active
-					? `${currentProfile.name} is active for instrumented fetch only. `
-					: ''}
-				Profiles do not change Simulator-wide networking, native SDK traffic,
-				WebSockets, or requests from other apps.
-			</PanelNotice>
-
-			<div className="split-panel">
 				<div className="min-w-0 overflow-hidden" ref={list}>
 					{filtered.length === 0 ? (
 						<EmptyPanel
@@ -677,19 +743,7 @@ export function NetworkPanel() {
 						/>
 					)}
 				</div>
-				<aside className="detail-pane">
-					{selected ? (
-						<NetworkDetail
-							backend={selectedBackend}
-							entry={selected}
-							tab={detailTab}
-							onTabChange={setDetailTab}
-						/>
-					) : (
-						<DetailPlaceholder />
-					)}
-				</aside>
-			</div>
+			</InspectorSplit>
 		</section>
 	);
 }
@@ -917,6 +971,162 @@ function BodyPreview({
 					on the device before reaching RN Devtools.
 				</p>
 			) : null}
+		</div>
+	);
+}
+
+type FilterPreset = { query: string; segment: NetworkFilter };
+const filters = new Map<string, FilterPreset[]>();
+function FilterLibrary({
+	pref,
+	session,
+	query,
+	segment,
+	close,
+	apply,
+}: FilterPreset & {
+	pref: ReturnType<typeof useInspectionPreference>;
+	session: string;
+	close: () => void;
+	apply: (segment: NetworkFilter, query: string) => void;
+}) {
+	const [list, update] = useState(() => filters.get(session) ?? []);
+	const [message, report] = useState('');
+	function change(next: FilterPreset[]) {
+		if (filters.size >= 16) filters.delete(filters.keys().next().value ?? '');
+		filters.set(session, next);
+		update(next);
+	}
+	const saved = NETWORK_FILTERS.filter((f) =>
+		pref.value?.split(',').includes(f.id)
+	);
+	const exists = saved.some((f) => f.id === segment);
+	return (
+		<ReviewDialog title="Saved filters" close={close}>
+			<p>
+				Search text stays in memory for this connection. Backend selections are
+				never saved.
+			</p>
+			<div className="review-options">
+				<Button
+					size="sm"
+					isDisabled={!query.trim() || query.length > 300}
+					onPress={() =>
+						change(
+							[
+								{ query, segment },
+								...list.filter(
+									(f) => f.query !== query || f.segment !== segment
+								),
+							].slice(0, 8)
+						)
+					}
+				>
+					Save search
+				</Button>
+				<Button
+					variant="secondary"
+					size="sm"
+					isDisabled={!pref.ready}
+					onPress={() => {
+						const ids = saved.filter((f) => f.id !== segment).map((f) => f.id);
+						if (!exists) ids.push(segment);
+						report(
+							pref.save(ids.join(','))
+								? 'Saved for this app, repository and environment.'
+								: 'Saved for this connection only.'
+						);
+					}}
+				>
+					{exists ? 'Remove' : 'Save'} {segment} segment
+				</Button>
+			</div>
+			<output>{message}</output>
+			<div className="review-options">
+				{saved.map((f) => (
+					<Button
+						size="sm"
+						key={f.id}
+						variant="secondary"
+						onPress={() => apply(f.id, '')}
+					>
+						{f.label}
+					</Button>
+				))}
+			</div>
+			{list.map((f) => (
+				<div key={`${f.segment}/${f.query}`} className="review-options">
+					<button
+						type="button"
+						className="trace-link"
+						onClick={() => apply(f.segment, f.query)}
+					>
+						<span>{f.segment}</span>
+						<strong>{f.query}</strong>
+					</button>
+					<Button
+						size="sm"
+						variant="ghost"
+						onPress={() => change(list.filter((p) => p !== f))}
+					>
+						Remove
+					</Button>
+				</div>
+			))}
+		</ReviewDialog>
+	);
+}
+function RequestComparison({ a, b }: { a: NetworkEntry; b: NetworkEntry }) {
+	const cells = (entry: NetworkEntry) => [
+		formatClock(entry.at),
+		entry.method,
+		entry.status ?? entry.state,
+		formatDuration(entry.durationMs),
+		formatBytes(entry.requestBytes),
+		formatBytes(entry.responseBytes),
+		Object.keys(entry.requestHeaders ?? {}).length,
+		Object.keys(entry.responseHeaders ?? {}).length,
+	];
+	const first = cells(a),
+		second = cells(b);
+	return (
+		<div className="trace-detail">
+			<h2>Compare requests</h2>
+			<p>
+				{a.id === b.id
+					? 'Choose another row to compare with this snapshot.'
+					: 'Local metadata only. Header values, URLs and bodies are excluded.'}
+			</p>
+			<table className="w-full mt-3 text-left tabular-nums">
+				<thead>
+					<tr>
+						<th>Field</th>
+						<th>Pinned</th>
+						<th>Selected</th>
+					</tr>
+				</thead>
+				<tbody>
+					{[
+						'Time',
+						'Method',
+						'Status',
+						'Duration',
+						'Sent',
+						'Received',
+						'Headers out',
+						'Headers in',
+					].map((field, i) => (
+						<tr
+							key={field}
+							className={first[i] !== second[i] ? 'text-brand-text' : ''}
+						>
+							<td className="py-1.5">{field}</td>
+							<td>{first[i]}</td>
+							<td>{second[i]}</td>
+						</tr>
+					))}
+				</tbody>
+			</table>
 		</div>
 	);
 }

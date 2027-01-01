@@ -12,7 +12,7 @@ import {
 	TerminalSquare,
 	Trash2,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
 	CodePreview,
 	ConfirmAction,
@@ -24,6 +24,7 @@ import {
 	StatusPill,
 	Toolbar,
 } from '@/components/ui';
+import { entryIndex } from '@/lib/entry-index';
 import { boundedTextExport, copyText, formatClock } from '@/lib/format';
 import { useDesktopRuntime } from '@/state/desktop-runtime';
 import type { ConsoleEntry } from '../../shared/protocol';
@@ -82,30 +83,31 @@ export function ConsolePanel() {
 		entries[0]?.id ?? null
 	);
 
-	const filtered = useMemo(() => {
-		const needle = query.trim().toLowerCase();
-		return entries
-			.filter(
-				(entry) =>
-					(!bookmarksOnly || bookmarkedIds.has(entry.id)) &&
-					(level === 'all' || entry.level === level) &&
-					(!needle ||
-						[
-							entry.message,
-							entry.attributesText,
-							entry.source,
-							entry.scope,
-							entry.correlationId,
-							entry.errorName,
-							entry.errorStack,
-							entry.level,
-						]
-							.join(' ')
-							.toLowerCase()
-							.includes(needle))
-			)
-			.sort((left, right) => right.at - left.at);
-	}, [bookmarkedIds, bookmarksOnly, entries, level, query]);
+	const index = useMemo(
+		() =>
+			entryIndex(entries, (e) => [
+				e.message,
+				e.attributesText,
+				e.source,
+				e.scope,
+				e.correlationId,
+				e.errorName,
+				e.errorStack,
+				e.level,
+			]),
+		[entries]
+	);
+	const needle = useDeferredValue(query.trim().toLowerCase());
+	const filtered = useMemo(
+		() =>
+			index.ordered.filter(
+				(e) =>
+					(!bookmarksOnly || bookmarkedIds.has(e.id)) &&
+					(level === 'all' || e.level === level) &&
+					index.matches(e, needle)
+			),
+		[index, needle, bookmarksOnly, bookmarkedIds, level]
+	);
 	const selected =
 		filtered.find((entry) => entry.id === selectedId) ?? filtered[0] ?? null;
 	const [lastCopy, setLastCopy] = useState<{
