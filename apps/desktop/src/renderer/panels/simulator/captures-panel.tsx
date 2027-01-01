@@ -37,6 +37,11 @@ import {
 	SearchControl,
 	Toolbar,
 } from '@/components/ui';
+import {
+	availablePair,
+	requestedComparison,
+	settleComparison,
+} from '@/lib/evidence-comparison';
 import { errorText } from '@/lib/runtime-action';
 import {
 	type CaptureCompositionFields,
@@ -167,6 +172,27 @@ export function CapturesPanel() {
 		() => state.captures.filter((capture) => capture.kind === 'screenshot'),
 		[state.captures]
 	);
+	const [comparison] = useState(requestedComparison);
+	useEffect(() => {
+		if (!comparison || requestedComparison() !== comparison) return;
+		settleComparison(comparison);
+		if (!availablePair(comparison, screenshotCaptures)) {
+			setOperationFeedback({
+				tone: 'danger',
+				title: 'Comparison unavailable',
+				message:
+					'Both screenshots from this target must still be in the capture gallery.',
+			});
+			return;
+		}
+		setSelectedCaptureId(comparison.first);
+		setCompositionFields({
+			...DEFAULT_CAPTURE_COMPOSITION_FIELDS,
+			enabled: true,
+			secondaryCaptureId: comparison.last,
+			comparisonMode: 'side_by_side',
+		});
+	}, [comparison, screenshotCaptures]);
 	const parsedComposition = useMemo(
 		() => parseCaptureCompositionFields(compositionFields),
 		[compositionFields]

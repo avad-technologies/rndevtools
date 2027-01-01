@@ -31,7 +31,10 @@ import type {
 export type RecipeRunInput = WithoutActionId<RecipeRunRequest>;
 export type RecipeFileOperationInput = WithoutActionId<RecipeFileOperation>;
 
+import { useRecipeEditor } from './recipe-editor';
+
 type RecipeRuntimeValue = {
+	editor: ReturnType<typeof useRecipeEditor>;
 	state: RecipeState;
 	isLoading: boolean;
 	isBridgeAvailable: boolean;
@@ -162,6 +165,7 @@ export function pendingRecipeApprovalRequest(
 
 export function RecipeRuntimeProvider({ children }: { children: ReactNode }) {
 	const bridge = useMemo(getRecipeBridge, []);
+	const editor = useRecipeEditor();
 	const [state, setState] = useState<RecipeState>(EMPTY_RECIPE_STATE);
 	const [isLoading, setIsLoading] = useState(Boolean(bridge));
 	const [runtimeError, setRuntimeError] = useState<string | null>(() =>
@@ -479,6 +483,7 @@ export function RecipeRuntimeProvider({ children }: { children: ReactNode }) {
 
 	const value = useMemo<RecipeRuntimeValue>(
 		() => ({
+			editor,
 			state,
 			isLoading,
 			isBridgeAvailable: Boolean(bridge),
@@ -495,6 +500,7 @@ export function RecipeRuntimeProvider({ children }: { children: ReactNode }) {
 			runFileOperation,
 		}),
 		[
+			editor,
 			actionStatus,
 			approveRun,
 			bridge,

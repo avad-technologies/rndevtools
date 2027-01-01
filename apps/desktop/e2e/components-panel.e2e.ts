@@ -34,7 +34,9 @@ test('components panel selects targets from the list and coordinate map', async 
 	await expect(
 		harness.window.getByText('Accessibility semantics')
 	).toBeVisible();
-	await expect(harness.window.getByText('Source')).toBeVisible();
+	await expect(
+		harness.window.getByText('Source', { exact: true })
+	).toBeVisible();
 
 	await harness.screenshot('components-selected');
 });

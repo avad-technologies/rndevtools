@@ -29,8 +29,11 @@ import {
 	StatusPill,
 	Toolbar,
 } from '@/components/ui';
+import { identityFor } from '@/lib/session-identity';
 import { useDesktopRuntime } from '@/state/desktop-runtime';
+import { useLaneRuntime } from '@/state/lane-runtime';
 import type { ComponentTarget } from '../../shared/protocol';
+import { MAX_RECIPE_STEPS } from '../../shared/recipe-protocol';
 
 const MAX_RENDERED_TARGETS = 250;
 
@@ -71,7 +74,12 @@ function boundsStyle(
 	};
 }
 
+import { useRecipeRuntime } from '@/state/recipe-runtime';
 export function ComponentsPanel() {
+	const { editor } = useRecipeRuntime();
+	const current = editor.selectedRecipeId
+		? editor.drafts[editor.selectedRecipeId]
+		: null;
 	const { canRunAction, actionUnavailableReason, selectedDevice, runAction } =
 		useDesktopRuntime();
 	const targets = selectedDevice?.tools.components ?? [];
@@ -110,6 +118,12 @@ export function ComponentsPanel() {
 					.includes(needle)
 		);
 	}, [query, targets]);
+	const { state: laneState } = useLaneRuntime();
+	const [sourceStatus, reportSource] = useState('');
+	const openSource = window.rnDevtools?.openComponentSource;
+	const verified =
+		selectedDevice?.status === 'online' &&
+		identityFor(selectedDevice, laneState).scope;
 	const visibleTargets = filtered.slice(0, MAX_RENDERED_TARGETS);
 	const selected =
 		visibleTargets.find((target) => target.id === selectedId) ??
@@ -373,6 +387,30 @@ export function ComponentsPanel() {
 								<Badge tone={selected.isFocused ? 'success' : 'default'}>
 									{selected.isFocused ? 'Focused' : 'Background'}
 								</Badge>
+							</div>
+							<div className="flex flex-wrap gap-2">
+								<Button
+									size="sm"
+									variant="secondary"
+									isDisabled={editor.full}
+									onPress={() => editor.addAssertion(selected.id, false)}
+								>
+									New assertion recipe
+								</Button>
+								{current ? (
+									<Button
+										size="sm"
+										variant="secondary"
+										isDisabled={
+											current.recipe.steps.length +
+												current.recipe.teardown.length >=
+											MAX_RECIPE_STEPS
+										}
+										onPress={() => editor.addAssertion(selected.id, true)}
+									>
+										Add assertion to {current.recipe.name.slice(0, 28)}
+									</Button>
+								) : null}
 							</div>
 							<SectionCard>
 								<dl>
@@ -717,11 +755,40 @@ export function ComponentsPanel() {
 									<span className="text-xs text-(--text-3)">Not reported</span>
 								) : (
 									<div className="space-y-1.5">
-										{selected.sourceFiles.map((file) => (
-											<InlineCode className="block" key={file}>
-												{file}
-											</InlineCode>
+										{selected.sourceFiles.map((file, index) => (
+											<div key={file}>
+												<InlineCode className="block">{file}</InlineCode>
+												{openSource && verified && selectedDevice && (
+													<Button
+														size="sm"
+														variant="secondary"
+														onPress={async () => {
+															const result = await openSource({
+																deviceId: selectedDevice.info.id,
+																connectedAt: selectedDevice.connectedAt,
+																sequence: selectedDevice.sequence,
+																componentId: selected.id,
+																index,
+															}).catch(() => 'unavailable');
+															reportSource(
+																result === 'unavailable'
+																	? 'Source or connection changed, file unavailable, or VS Code unavailable. Refresh and try again.'
+																	: ''
+															);
+														}}
+													>
+														Open in VS Code
+													</Button>
+												)}
+											</div>
 										))}
+										{!verified && (
+											<p className="text-xs text-muted">
+												Source navigation requires a connected app with a
+												matching registered Simulator lane and bundle.
+											</p>
+										)}
+										<output>{sourceStatus}</output>
 									</div>
 								)}
 							</SectionCard>
