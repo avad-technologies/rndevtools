@@ -1,6 +1,6 @@
 {
 	"name": "@rndevtools/react-native",
-	"version": "0.2.0",
+	"version": "0.3.0-rc.0",
 	"description": "React Native host runtime for RN Devtools: desktop broker client, authorization, and adapters",
 	"license": "MIT",
 	"repository": {

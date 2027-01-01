@@ -7,6 +7,51 @@ on Android.
 The package is a greenfield implementation. It does not contain code or visual
 assets from React Buoy or the current `@buoy-gg/*` packages.
 
+## A host-configured inspector
+
+With no branding, the launcher uses a tool symbol and the sheet says “Developer Tools”. A host can supply its own local artwork, name, accent, launcher symbol and a short subtitle. Existing explicit `title` and `launcherLabel` props take precedence. Keep identifiers and route parameters out of the subtitle. The plugin list, quick actions, status rows and report destination all belong to the host.
+
+```tsx
+import { InternalTools, DevtoolsEventStore } from '@rndevtools/core';
+import {
+  createConsoleMethodSource, createConsolePlugin, createNetworkPlugin,
+  createPerformancePlugin, createTimelinePlugin, createVisualChecks,
+} from '@rndevtools/core/plugins';
+
+// Create these once per authorized host instance.
+const store = new DevtoolsEventStore({ maxEvents: 120, maxBytes: 128 * 1024 });
+const network = createNetworkPlugin({
+  operations: ['refresh', 'save'],
+  coverage: 'App API client only',
+  maxEvents: 100,
+  errorMode: 'category',
+});
+const logs = createConsolePlugin({
+  source: createConsoleMethodSource({
+    target: console, development: __DEV__, enabled: true,
+    categories: { '[api]': 'Network', '[router]': 'Navigation' },
+  }),
+});
+const performance = createPerformancePlugin({ maxSamples: 120 });
+const timeline = createTimelinePlugin({ store });
+const checks = createVisualChecks({targets: ['Card']});
+const plugins = [network.plugin, logs.plugin, performance.plugin, timeline, checks.plugin];
+
+<>
+  {__DEV__ && <checks.Overlay />}
+  <InternalTools enabled={__DEV__} plugins={plugins}
+    branding={{name: 'ExampleApp', logo: require('./icon.png'), subtitle: 'Preview · 1.0', accent: '#2565C2'}}
+    bottomObstructionInset={96} />
+</>
+```
+
+- Pass `primaryActionId` to pin an already installed action. Omit an action entirely when the user lacks permission. Set `aliases` and `status` on plugin metadata for local search terms and a short live value. Mark one `homeStatus` row as `featured` and set its `onPressPluginId` to spotlight an incident.
+- Call `const pending = network.observe('save', 'POST', 1)` at the transport boundary. Call `pending?.finish({status: response.status})` on headers or `pending?.finish({failure: 'cancelled'})` on cancellation. Preserve the original transport result. No headers, URLs, exceptions or bodies are required. Only configured operations survive. Avoid wrapping the same transport twice.
+- Append safe events to `store` using `store.createCorrelationId()` per interaction. Reference requests with `{toolId: network.plugin.id, resourceId: pending.resourceId}`. In the timeline’s `openResource` callback, call `network.selectRequest(resourceId)` before `ref.current?.openPlugin(network.plugin.id)` and return false on eviction. Use `initialInteraction` to focus on a selected action. Reset the store and unmount collectors when the host changes accounts or access.
+- Performance totals cover the entire foreground run. The chart shows up to 120 active seconds of retained samples. Timed comparisons default to 5 seconds of warmup and 30 measured seconds. Configure `benchmark` or disable it with `false`. `launcherHidden` hides only the idle control. `visible={false}` suppresses the entire overlay during sensitive UI such as an explicit screenshot.
+- With highlights enabled, call `checks.rendered('Card', viewRef.current)` after a render. Measurements are throttled and restricted to registered targets. An optional `pickReference` callback may return local file metadata for an overlay. The host owns that file. Backgrounding resets the visual checks.
+- Keep this code behind the development-only Metro boundary described below. Avoid importing plugins into release feature code.
+
 ## Usage
 
 ```tsx
