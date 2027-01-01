@@ -2,6 +2,7 @@ import {
 	Activity,
 	BoxSelect,
 	Camera,
+	ChartNoAxesGantt,
 	Database,
 	FileClock,
 	Logs,
@@ -15,8 +16,10 @@ import {
 	Workflow,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
-import type { DeviceSession, ToolId } from '../shared/protocol';
+import type { DeviceSession, ToolId as WireToolId } from '../shared/protocol';
 
+export type ConnectedToolId = WireToolId | 'trace';
+type ToolId = ConnectedToolId;
 type ToolDefinition = {
 	id: ToolId;
 	label: string;
@@ -38,6 +41,12 @@ export const toolGroups: ToolGroup[] = [
 				label: 'Network',
 				icon: Network,
 				count: (device) => device?.tools.network.length,
+			},
+			{
+				id: 'trace',
+				label: 'Session trace',
+				icon: ChartNoAxesGantt,
+				count: () => undefined,
 			},
 			{
 				id: 'console',

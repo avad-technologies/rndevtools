@@ -42,6 +42,7 @@ import {
 	isSimulatorKeptAwake,
 	useIdleSimulatorShutdown,
 } from '@/lib/idle-simulator-shutdown';
+import { matchesLane } from '@/lib/session-identity';
 import {
 	laneDeviceState,
 	laneLaunchPendingMessage,
@@ -66,6 +67,7 @@ import {
 	supabaseStateClock,
 } from '@/simulator/supabase-model';
 import { useAgentRuntime } from '@/state/agent-runtime';
+import { useDesktopRuntime } from '@/state/desktop-runtime';
 import { resolveLaneFocus, useLaneRuntime } from '@/state/lane-runtime';
 import { useSimulatorRuntime } from '@/state/simulator-runtime';
 import { useSlimmingRuntime } from '@/state/slimming-runtime';
@@ -1333,6 +1335,44 @@ function LaneBackendSection({
 	);
 }
 
+function LaneSessions({ lane }: { lane: LaneView }) {
+	const { state, selectedDevice, setSelectedDeviceId } = useDesktopRuntime();
+	const devices = state?.devices.filter((d) => matchesLane(d, lane)) ?? [];
+	return (
+		<div className="my-2 text-xs text-muted">
+			<p>
+				Metro {lane.metro} · Client{' '}
+				{devices.length
+					? devices.map((d) => d.status).join(', ')
+					: 'unverified'}{' '}
+				· Agent {lane.agent ? 'assigned' : 'unassigned'} · Backend{' '}
+				{lane.backend?.status ?? 'unlinked'}
+			</p>
+			{devices.length ? (
+				devices.map((d) => (
+					<Button
+						className="mt-2"
+						variant="secondary"
+						size="sm"
+						key={d.info.id}
+						isDisabled={d.status === 'offline'}
+						onPress={() => {
+							setSelectedDeviceId(d.info.id);
+							window.location.hash = 'connected/trace';
+						}}
+					>
+						{d.info.id === selectedDevice?.info.id
+							? 'Open trace'
+							: 'Pin and open trace'}{' '}
+						· {d.info.name} · {d.info.id.slice(-8)}
+					</Button>
+				))
+			) : (
+				<p>Connect the matching Simulator and bundle to pin this session.</p>
+			)}
+		</div>
+	);
+}
 function LaneDetail({
 	lane,
 	device,
@@ -1390,6 +1430,7 @@ function LaneDetail({
 				</div>
 				<LaneChip lane={lane} compact />
 			</div>
+			<LaneSessions lane={lane} />
 			<div className="sim-action-row">
 				<Button
 					isDisabled={isBusy || lane.metro === 'stopped' || !lane.scheme}

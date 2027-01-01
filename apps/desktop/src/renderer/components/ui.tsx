@@ -15,7 +15,9 @@ import {
 } from 'lucide-react';
 import {
 	type ComponentType,
+	createContext,
 	type ReactNode,
+	useContext,
 	useEffect,
 	useId,
 	useState,
@@ -331,6 +333,7 @@ export function KeyValue({
 	);
 }
 
+export const ConfirmationTarget = createContext<string | null>(null);
 export function ConfirmAction({
 	triggerLabel,
 	title,
@@ -367,6 +370,7 @@ export function ConfirmAction({
 	/** Names the trigger when its label alone is ambiguous, e.g. `Stop feat-x`. */
 	ariaLabel?: string;
 }) {
+	const target = useContext(ConfirmationTarget);
 	const reasonId = useId();
 	const Icon = tone === 'danger' ? CircleX : AlertTriangle;
 	const disabled = isDisabled || disabledReason !== undefined;
@@ -412,7 +416,14 @@ export function ConfirmAction({
 							</AlertDialog.Icon>
 							<AlertDialog.Heading>{title}</AlertDialog.Heading>
 						</AlertDialog.Header>
-						<AlertDialog.Body>{description}</AlertDialog.Body>
+						<AlertDialog.Body>
+							{description}
+							{target ? (
+								<strong className="mt-2 block break-words">
+									Target · {target}
+								</strong>
+							) : null}
+						</AlertDialog.Body>
 						<AlertDialog.Footer>
 							<Button size="sm" slot="close" variant="ghost">
 								Cancel
