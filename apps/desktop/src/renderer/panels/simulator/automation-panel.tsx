@@ -42,6 +42,7 @@ import {
 	useState,
 } from 'react';
 import { RecipeStepEditor } from '@/components/recipe-step-editor';
+import { ReviewDialog } from '@/components/review-dialog';
 import { DenseVirtualList } from '@/components/simulator-ui';
 import {
 	ConfirmAction,
@@ -53,6 +54,7 @@ import {
 	SearchControl,
 	Toolbar,
 } from '@/components/ui';
+import { compareEvidence } from '@/lib/evidence-comparison';
 import {
 	acknowledgeThenApproveRecipe,
 	recipeSlimmingAcknowledgementBinding,
@@ -73,6 +75,8 @@ import {
 	stripRecipeAcknowledgements,
 	validateRecipeDefinition,
 } from '@/simulator/recipe-model';
+import { useDesktopRuntime } from '@/state/desktop-runtime';
+import { visualCheck } from '@/state/recipe-editor';
 import { useRecipeRuntime } from '@/state/recipe-runtime';
 import { useSimulatorRuntime } from '@/state/simulator-runtime';
 import { useSlimmingRuntime } from '@/state/slimming-runtime';
@@ -92,7 +96,6 @@ import {
 	type SlimmingSimulatorStatus,
 } from '../../../shared/slimming-protocol';
 
-type DraftEntry = { recipe: RecipeDefinition; dirty: boolean };
 type DefinitionLoadState =
 	| { kind: 'idle' }
 	| { kind: 'loading'; recipeId: string }
@@ -119,16 +122,28 @@ export function AutomationPanel() {
 	const simulatorRuntime = useSimulatorRuntime();
 	const slimmingRuntime = useSlimmingRuntime();
 	const [query, setQuery] = useState('');
-	const [selectedRecipeId, setSelectedRecipeId] = useState<string | null>(null);
-	const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({});
+	const { selectedDevice } = useDesktopRuntime();
+	const {
+		drafts,
+		setDrafts,
+		selectedRecipeId,
+		setSelectedRecipeId,
+		selectedStepId,
+		setSelectedStepId,
+		selectedLane,
+		setSelectedLane,
+		localError,
+		setLocalError,
+		full,
+		create,
+	} = recipeRuntime.editor;
 	const [definitionLoad, setDefinitionLoad] = useState<DefinitionLoadState>({
 		kind: 'idle',
 	});
-	const [selectedLane, setSelectedLane] = useState<RecipeLane>('steps');
-	const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
+	const [reviewId, review] = useState<string | null>(null);
 	const [paletteKind, setPaletteKind] = useState<RecipeStepKind>('simulator');
 	const [view, setView] = useState<EditorView>('definition');
-	const [targetUdids, setTargetUdids] = useState<string[]>([]);
+	const { targetUdids, setTargetUdids } = recipeRuntime.editor;
 	const [concurrency, setConcurrency] = useState(
 		DEFAULT_RECIPE_RUN_CONCURRENCY
 	);
@@ -136,7 +151,7 @@ export function AutomationPanel() {
 	const [evidenceLoad, setEvidenceLoad] = useState<EvidenceLoadState>({
 		kind: 'idle',
 	});
-	const [localError, setLocalError] = useState<string | null>(null);
+
 	const definitionRequestRef = useRef(0);
 	const evidenceRequestRef = useRef(0);
 
@@ -227,26 +242,45 @@ export function AutomationPanel() {
 				slimmingRuntime.state.statusBySimulator
 			)
 		: [];
-	const canSave = Boolean(
-		draft &&
-			selectedEntry?.dirty &&
-			validationIssues.length === 0 &&
-			recipeRuntime.isBridgeAvailable
-	);
+	const revisionConflict =
+		!!selectedEntry?.original &&
+		selectedEntry.original.revision !==
+			persistedById.get(selectedEntry.recipe.id)?.revision;
+	const canSave =
+		!revisionConflict &&
+		Boolean(
+			draft &&
+				selectedEntry?.dirty &&
+				validationIssues.length === 0 &&
+				recipeRuntime.isBridgeAvailable
+		);
 	const concurrencyValid =
 		Number.isInteger(concurrency) &&
 		concurrency >= 1 &&
 		concurrency <= MAX_RECIPE_CONCURRENCY;
-	const canRun = Boolean(
-		draft &&
-			persistedById.has(draft.id) &&
-			!selectedEntry?.dirty &&
-			validationIssues.length === 0 &&
-			targetUdids.length >= 1 &&
-			targetUdids.length <= MAX_RECIPE_TARGETS &&
-			concurrencyValid &&
-			recipeRuntime.isBridgeAvailable
+	const componentsNeeded =
+		draft?.steps.flatMap((s) =>
+			s.kind === 'assert' &&
+			s.assertion.condition === 'component.exists' &&
+			s.assertion.expected
+				? [s.assertion.componentId]
+				: []
+		) ?? [];
+	const missing = componentsNeeded.filter(
+		(id) => !selectedDevice?.tools.components.some((c) => c.id === id)
 	);
+	const canRun =
+		!revisionConflict &&
+		Boolean(
+			draft &&
+				persistedById.has(draft.id) &&
+				!selectedEntry?.dirty &&
+				validationIssues.length === 0 &&
+				targetUdids.length >= 1 &&
+				targetUdids.length <= MAX_RECIPE_TARGETS &&
+				concurrencyValid &&
+				recipeRuntime.isBridgeAvailable
+		);
 
 	useEffect(() => {
 		if (selectedRecipeId || recipeSummaries.length === 0) return;
@@ -260,6 +294,10 @@ export function AutomationPanel() {
 			!persistedById.has(selectedRecipeId)
 		)
 			return;
+		if (full) {
+			setLocalError('Save or discard an open draft first.');
+			return;
+		}
 		const requestId = definitionRequestRef.current + 1;
 		definitionRequestRef.current = requestId;
 		setDefinitionLoad({ kind: 'loading', recipeId: selectedRecipeId });
@@ -277,8 +315,14 @@ export function AutomationPanel() {
 				}
 				const sanitized = stripRecipeAcknowledgements(recipe);
 				setDrafts((current) => ({
-					...current,
-					[recipe.id]: { recipe: sanitized.recipe, dirty: sanitized.removed },
+					...Object.fromEntries(
+						Object.entries(current).filter(([, value]) => value.dirty)
+					),
+					[recipe.id]: {
+						recipe: sanitized.recipe,
+						dirty: sanitized.removed,
+						original: recipe,
+					},
 				}));
 				setConcurrency(sanitized.recipe.defaultConcurrency);
 				if (sanitized.removed) {
@@ -296,7 +340,18 @@ export function AutomationPanel() {
 					error: errorText(error),
 				});
 			});
-	}, [persistedById, recipeRuntime, selectedEntry, selectedRecipeId]);
+		return () => {
+			definitionRequestRef.current++;
+		};
+	}, [
+		full,
+		setLocalError,
+		setDrafts,
+		persistedById,
+		recipeRuntime,
+		selectedEntry,
+		selectedRecipeId,
+	]);
 
 	useEffect(() => {
 		const currentSteps = draft?.[selectedLane] ?? [];
@@ -315,7 +370,11 @@ export function AutomationPanel() {
 			}
 			return arraysEqual(current, filtered) ? current : filtered;
 		});
-	}, [simulatorRuntime.selectedDevice, simulatorRuntime.state.devices]);
+	}, [
+		simulatorRuntime.selectedDevice,
+		simulatorRuntime.state.devices,
+		setTargetUdids,
+	]);
 
 	useEffect(() => {
 		if (!selectedRun) {
@@ -351,15 +410,18 @@ export function AutomationPanel() {
 			});
 	}, [recipeRuntime, selectedRun, selectedRunId]);
 
-	const updateDraft = useCallback((recipe: RecipeDefinition) => {
-		setDrafts((current) => ({
-			...current,
-			[recipe.id]: { recipe, dirty: true },
-		}));
-	}, []);
+	const updateDraft = useCallback(
+		(recipe: RecipeDefinition) => {
+			setDrafts((current) => ({
+				...current,
+				[recipe.id]: { ...current[recipe.id], recipe, dirty: true },
+			}));
+		},
+		[setDrafts]
+	);
 
 	const saveDraft = async () => {
-		if (!draft || validationIssues.length > 0) return;
+		if (!draft || !canSave) return;
 		setLocalError(null);
 		const persisted = persistedById.get(draft.id);
 		const prepared = prepareRecipeForSave(draft, {
@@ -372,17 +434,26 @@ export function AutomationPanel() {
 		}
 		try {
 			const summary = await recipeRuntime.saveRecipe(prepared.recipe);
-			setDrafts((current) => ({
-				...current,
-				[summary.id]: {
-					dirty: false,
-					recipe: {
-						...prepared.recipe,
-						revision: summary.revision,
-						updatedAt: summary.updatedAt,
+			setDrafts((current) => {
+				const entry = current[summary.id];
+				if (!entry) return current;
+				const original = {
+					...prepared.recipe,
+					revision: summary.revision,
+					updatedAt: summary.updatedAt,
+				};
+				const dirty = entry.recipe !== draft;
+				return {
+					...current,
+					[summary.id]: {
+						original,
+						dirty,
+						recipe: dirty
+							? { ...entry.recipe, revision: summary.revision }
+							: original,
 					},
-				},
-			}));
+				};
+			});
 		} catch (error) {
 			setLocalError(errorText(error));
 		}
@@ -391,7 +462,8 @@ export function AutomationPanel() {
 	const createRecipe = () => {
 		const id = `recipe-${crypto.randomUUID()}`;
 		const recipe = createRecipeDefinition({ id, now: Date.now() });
-		setDrafts((current) => ({ ...current, [id]: { recipe, dirty: true } }));
+		if (full) return;
+		create(recipe);
 		setSelectedRecipeId(id);
 		setSelectedLane('steps');
 		setSelectedStepId(recipe.steps[0]?.id ?? null);
@@ -401,6 +473,7 @@ export function AutomationPanel() {
 	};
 
 	const duplicateRecipe = () => {
+		if (full) return;
 		if (!draft) return;
 		const id = `${draft.id.slice(0, 210)}-copy-${crypto.randomUUID().slice(0, 8)}`;
 		const copy = duplicateRecipeDefinition(draft, { id, now: Date.now() });
@@ -558,6 +631,7 @@ export function AutomationPanel() {
 			<Button
 				size="sm"
 				variant={isEmpty ? 'primary' : 'secondary'}
+				isDisabled={full}
 				onPress={createRecipe}
 			>
 				<Plus className="h-3.5 w-3.5" /> New recipe
@@ -576,25 +650,140 @@ export function AutomationPanel() {
 		<section className="panel-root recipe-panel">
 			<PanelHeader
 				actions={
-					<Button
-						aria-label="Refresh recipe catalog"
-						isDisabled={
-							!recipeRuntime.isBridgeAvailable || recipeRuntime.isLoading
-						}
-						isIconOnly
-						size="sm"
-						variant="secondary"
-						onPress={() => void recipeRuntime.refresh()}
-					>
-						<RefreshCw
-							className={`h-3.5 w-3.5 ${recipeRuntime.isLoading ? 'animate-spin' : ''}`}
-						/>
-					</Button>
+					<>
+						<Button
+							size="sm"
+							variant="secondary"
+							isDisabled={full}
+							onPress={() => {
+								create(
+									visualCheck(
+										`recipe-${crypto.randomUUID()}`,
+										Date.now(),
+										selectedDevice?.info.platform === 'android'
+											? undefined
+											: selectedDevice?.info.bundleIdentifier
+									)
+								);
+								setView('definition');
+							}}
+						>
+							Visual check
+						</Button>
+						<Button
+							aria-label="Refresh recipe catalog"
+							isDisabled={
+								!recipeRuntime.isBridgeAvailable || recipeRuntime.isLoading
+							}
+							isIconOnly
+							size="sm"
+							variant="secondary"
+							onPress={() => void recipeRuntime.refresh()}
+						>
+							<RefreshCw
+								className={`h-3.5 w-3.5 ${recipeRuntime.isLoading ? 'animate-spin' : ''}`}
+							/>
+						</Button>
+					</>
 				}
 				description="Combine simulator actions into reusable recipes. Choose your simulators, review the steps, and run. Execution history and captured results stay on this Mac."
 				meta={`${recipeRuntime.state.recipes.length} saved · ${recipeRuntime.state.runs.length} runs`}
 				title="Automation"
 			/>
+			{revisionConflict ? (
+				<PanelNotice title="Saved revision changed" tone="warning">
+					Duplicate this draft to keep your edits or discard them and reload.
+				</PanelNotice>
+			) : null}
+			{missing.length ? (
+				<PanelNotice
+					title="Component unavailable in current snapshot"
+					tone="warning"
+				>
+					Review {missing.slice(0, 3).join(', ')}. Each run verifies its own
+					target.
+				</PanelNotice>
+			) : null}
+			{selectedEntry?.original && (selectedEntry.dirty || revisionConflict) ? (
+				<div className="flex items-center gap-2 px-4 py-1 text-xs">
+					<span>
+						Based on revision {selectedEntry.original.revision} ·{' '}
+						{selectedEntry.original.steps.length} → {draft?.steps.length} steps
+						· {selectedEntry.original.teardown.length} →{' '}
+						{draft?.teardown.length} cleanup
+					</span>
+					<Button
+						variant="secondary"
+						size="sm"
+						onPress={() => review(selectedRecipeId)}
+					>
+						Review changes
+					</Button>
+					{reviewId === selectedRecipeId && draft && (
+						<ReviewDialog
+							title="Review recipe changes"
+							close={() => review(null)}
+						>
+							<p>
+								Compared with the version opened for editing. Values and
+								payloads are hidden.
+							</p>
+							{(['steps', 'teardown'] as const).map((lane) => {
+								const original = selectedEntry.original?.[lane] ?? [],
+									now = draft[lane];
+								const ids = new Set([...original, ...now].map((s) => s.id));
+								return (
+									<section key={lane} className="my-3">
+										<h3 className="font-semibold">
+											{lane === 'steps' ? 'Run' : 'Cleanup'}
+										</h3>
+										{[...ids].map((id) => {
+											const prior = original.findIndex((s) => s.id === id),
+												next = now.findIndex((s) => s.id === id);
+											const status =
+												prior === -1
+													? 'Added'
+													: next === -1
+														? 'Removed'
+														: JSON.stringify(original[prior]) !==
+																JSON.stringify(now[next])
+															? 'Edited'
+															: prior !== next
+																? 'Moved'
+																: 'Unchanged';
+											return (
+												<p key={id}>
+													{status} · {prior === -1 ? '—' : prior + 1} →{' '}
+													{next === -1 ? '—' : next + 1} ·{' '}
+													{now[next]?.kind ?? original[prior]?.kind} ·{' '}
+													{id.slice(0, 48)}
+												</p>
+											);
+										})}
+										{!ids.size && <p>No steps</p>}
+									</section>
+								);
+							})}
+						</ReviewDialog>
+					)}
+					<ConfirmAction
+						triggerLabel="Discard edits"
+						title="Discard edits?"
+						description="Reload the stored version without changing it."
+						confirmLabel="Discard edits"
+						onConfirm={() => {
+							if (!selectedRecipeId) return;
+							setDrafts((prev) => {
+								const next = { ...prev };
+								delete next[selectedRecipeId];
+								return next;
+							});
+							if (!persistedById.has(selectedRecipeId))
+								setSelectedRecipeId(null);
+						}}
+					/>
+				</div>
+			) : null}
 			{!recipeRuntime.isBridgeAvailable ? (
 				<PanelNotice title="Recipe provider unavailable." tone="warning">
 					Update and reopen the installed desktop app. The renderer cannot save,
@@ -635,7 +824,7 @@ export function AutomationPanel() {
 						<div className="sim-toolbar-spacer" />
 						{recipeActions}
 						<Button
-							isDisabled={!draft}
+							isDisabled={!draft || full}
 							size="sm"
 							variant="secondary"
 							onPress={duplicateRecipe}
@@ -855,7 +1044,12 @@ export function AutomationPanel() {
 							) : (
 								<EmptyPanel
 									action={
-										<Button size="sm" variant="primary" onPress={createRecipe}>
+										<Button
+											size="sm"
+											variant="primary"
+											isDisabled={full}
+											onPress={createRecipe}
+										>
 											<Plus className="h-3.5 w-3.5" /> Create recipe
 										</Button>
 									}
@@ -877,7 +1071,11 @@ export function AutomationPanel() {
 									concurrency={concurrency}
 									concurrencyValid={concurrencyValid}
 									draft={draft}
-									isDirty={selectedEntry?.dirty ?? false}
+									isDirty={
+										revisionConflict ||
+										!!selectedEntry?.dirty ||
+										validationIssues.length > 0
+									}
 									runs={runsForRecipe}
 									selectedRun={selectedRun}
 									summary={selectedSummary}
@@ -1265,7 +1463,9 @@ function RunInspector({
 					<p>Save this definition before running or exporting it.</p>
 				) : null}
 				{isDirty && summary ? (
-					<p>Save the current revision before running it.</p>
+					<p>
+						Resolve edits or conflicts and save before running or exporting.
+					</p>
 				) : null}
 			</section>
 			<ActiveRunCard
@@ -1662,6 +1862,22 @@ function EvidenceView({
 					<Download className="h-3.5 w-3.5" /> Export bundle
 				</Button>
 			</header>
+			{evidence.targets.map((target) => {
+				const first = target.captureIds[0],
+					last = target.captureIds.at(-1);
+				return first && last && first !== last ? (
+					<Button
+						key={target.udid}
+						variant="secondary"
+						size="sm"
+						onPress={() =>
+							compareEvidence({ target: target.udid, first, last })
+						}
+					>
+						Compare first and last capture · {target.udid.slice(0, 8)}
+					</Button>
+				) : null;
+			})}
 			<div className="recipe-evidence-stats">
 				<EvidenceMetric
 					icon={Activity}

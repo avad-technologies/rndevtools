@@ -344,6 +344,10 @@ export function StoragePanel() {
 													</span>
 												) : null}
 												<ConfirmAction
+													key={JSON.stringify([
+														selected.id,
+														selected.updatedAt,
+													])}
 													confirmLabel="Write value"
 													description={`This will replace ${selected.key} in ${selected.adapterTitle}. The change is immediate and is not included in developer-state restore points.`}
 													isDisabled={blockReason !== null}
@@ -429,6 +433,7 @@ export function StoragePanel() {
 														</Button>
 														{event.undoAvailable ? (
 															<ConfirmAction
+																key={JSON.stringify([event.id])}
 																confirmLabel="Undo change"
 																description="Restore the bounded previous value captured on the device."
 																isDisabled={!canRunAction('storage', 'undo')}

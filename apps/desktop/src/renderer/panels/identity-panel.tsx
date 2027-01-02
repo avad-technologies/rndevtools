@@ -150,6 +150,7 @@ export function IdentityPanel() {
 											</p>
 										</div>
 										<ConfirmAction
+											key={JSON.stringify([persona.id])}
 											confirmLabel="Start identity"
 											description={`Secure the current actor on-device, clear owner-bound caches, and continue as ${persona.label}.`}
 											isDisabled={

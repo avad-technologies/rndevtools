@@ -204,6 +204,7 @@ export function ScenariosPanel() {
 						/>
 					) : runtime.active ? (
 						<ConfirmAction
+							key={JSON.stringify([runtime.active.receiptId])}
 							triggerLabel="Undo active"
 							triggerIcon={<RotateCcw className="h-3.5 w-3.5" />}
 							title={`Undo ${runtime.active.scenarioName}?`}
@@ -350,6 +351,11 @@ export function ScenariosPanel() {
 								<div className="flex gap-2">
 									{!selected.bundled ? (
 										<ConfirmAction
+											key={JSON.stringify([
+												selected.id,
+												selected.version,
+												selected.definitionToken,
+											])}
 											triggerLabel="Delete"
 											triggerIcon={<Trash2 className="h-3.5 w-3.5" />}
 											title="Delete this user scenario?"
@@ -371,6 +377,11 @@ export function ScenariosPanel() {
 										/>
 									) : null}
 									<ConfirmAction
+										key={JSON.stringify([
+											selected.id,
+											selected.version,
+											selected.definitionToken,
+										])}
 										triggerLabel="Run"
 										triggerIcon={<Play className="h-3.5 w-3.5" />}
 										triggerVariant="primary"

@@ -24,6 +24,7 @@ import {
 	StatusPill,
 } from '@/components/ui';
 import { formatBytes, formatRelativeTime } from '@/lib/format';
+import { useInspectionPreference } from '@/lib/session-identity';
 import { useDesktopRuntime } from '@/state/desktop-runtime';
 
 export function RestorePanel() {
@@ -48,10 +49,25 @@ export function RestorePanel() {
 	>({});
 	const selected =
 		points.find((point) => point.id === selectedId) ?? points[0] ?? null;
+	const pref = useInspectionPreference('restore');
+	const excluded = new Set(pref.value?.split(',') ?? []);
+	const [savedMessage, report] = useState('');
+	const [beforeId, setBefore] = useState('');
+	const before = points.find((p) => p.id === beforeId && p.id !== selected?.id);
+	const selectionKey = JSON.stringify([
+		pref.key,
+		selected?.id,
+		selected?.createdAt,
+	]);
 	const selectedSourceIds = selected
-		? (sourceSelections[selected.id] ??
-			selected.sources.map((source) => source.id))
+		? selected.sources
+				.map((s) => s.id)
+				.filter(
+					(id) =>
+						sourceSelections[selectionKey]?.includes(id) ?? !excluded.has(id)
+				)
 		: [];
+	const safeKey = (id: string) => /^[a-z][a-z0-9_.-]{0,79}$/i.test(id);
 	const unavailable = new Map<string, string[]>();
 	for (const command of ['rename', 'duplicate', 'remove', 'restore']) {
 		const reason = actionUnavailableReason('restore', command);
@@ -265,6 +281,7 @@ export function RestorePanel() {
 										<Copy className="h-3.5 w-3.5" /> Duplicate
 									</Button>
 									<ConfirmAction
+										key={JSON.stringify([selected.id, selected.createdAt])}
 										triggerLabel="Delete"
 										triggerIcon={<Trash2 className="h-3.5 w-3.5" />}
 										title="Delete this restore point?"
@@ -282,6 +299,11 @@ export function RestorePanel() {
 										}}
 									/>
 									<ConfirmAction
+										key={JSON.stringify([
+											selected.id,
+											selected.createdAt,
+											selectedSourceIds,
+										])}
 										triggerLabel="Restore"
 										triggerIcon={<ArchiveRestore className="h-3.5 w-3.5" />}
 										triggerVariant="secondary"
@@ -290,6 +312,7 @@ export function RestorePanel() {
 										description={`The app will preflight ${selectedSourceIds.length} selected source${selectedSourceIds.length === 1 ? '' : 's'}, include required dependencies, capture rollback data, then apply in dependency order. User data, authentication, and secure storage remain excluded.`}
 										confirmLabel="Restore selected"
 										isDisabled={
+											!pref.ready ||
 											selectedSourceIds.length === 0 ||
 											!canRunAction('restore', 'restore')
 										}
@@ -336,7 +359,73 @@ export function RestorePanel() {
 								</div>
 							</div>
 							<div className="space-y-4">
+								<div className="space-y-2 rounded-lg border border-foreground/10 p-3 text-xs">
+									<label className="block">
+										Compare saved previews against
+										<select
+											className="tool-search"
+											value={before?.id ?? ''}
+											onChange={(e) => setBefore(e.currentTarget.value)}
+										>
+											<option value="">No comparison</option>
+											{points
+												.filter((p) => p.id !== selected.id)
+												.map((p) => (
+													<option key={p.id} value={p.id}>
+														{p.label} · {formatRelativeTime(p.createdAt)}
+													</option>
+												))}
+										</select>
+									</label>
+									<p>
+										These previews can be truncated. Live values and protected
+										storage are unavailable. Required dependencies may be added
+										during preflight.
+									</p>
+									{before?.sources
+										.filter((b) => !selected.sources.some((a) => a.id === b.id))
+										.map((b) => (
+											<p key={b.id}>
+												Only in comparison · {b.title} · {formatBytes(b.bytes)}
+											</p>
+										))}
+									<Button
+										size="sm"
+										variant="secondary"
+										isDisabled={
+											!pref.ready ||
+											selected.sources.some(
+												(s) =>
+													!safeKey(s.id) && !selectedSourceIds.includes(s.id)
+											)
+										}
+										onPress={() => {
+											const next = new Set(
+												[...excluded].filter((id) => safeKey(id))
+											);
+											for (const s of selected.sources) {
+												if (selectedSourceIds.includes(s.id)) next.delete(s.id);
+												else if (safeKey(s.id)) next.add(s.id);
+											}
+											report(
+												pref.save([...next].join(','))
+													? 'Remembered for this app, repository and environment.'
+													: 'Remembered for this connection only.'
+											);
+											setSourceSelections({});
+										}}
+									>
+										Remember exclusions
+									</Button>{' '}
+									<span>
+										{pref.persistent ? 'App defaults' : 'Session defaults'} ·{' '}
+										{selected.sources.length - selectedSourceIds.length}{' '}
+										excluded
+									</span>
+									<output className="block">{savedMessage}</output>
+								</div>
 								{selected.sources.map((source) => {
+									const prior = before?.sources.find((s) => s.id === source.id);
 									const isSelected = selectedSourceIds.includes(source.id);
 									return (
 										<div
@@ -363,7 +452,7 @@ export function RestorePanel() {
 														onPress={() =>
 															setSourceSelections((current) => ({
 																...current,
-																[selected.id]: isSelected
+																[selectionKey]: isSelected
 																	? selectedSourceIds.filter(
 																			(id) => id !== source.id
 																		)
@@ -378,8 +467,35 @@ export function RestorePanel() {
 													</Button>
 												</div>
 											</div>
+											{before && (
+												<div className="mb-2 text-xs">
+													{prior ? (
+														<>
+															<p className="mb-2">
+																{prior.preview === source.preview &&
+																prior.bytes === source.bytes
+																	? 'Same preview and size'
+																	: 'Preview or size changed'}{' '}
+																· {formatBytes(prior.bytes)} →{' '}
+																{formatBytes(source.bytes)}
+															</p>
+															<CodePreview
+																label="Comparison checkpoint"
+																value={prior.preview}
+																maxHeight={150}
+															/>
+														</>
+													) : (
+														'Only in selected checkpoint'
+													)}
+												</div>
+											)}
 											<CodePreview
-												label="Canonical JSON preview"
+												label={
+													before
+														? 'Selected checkpoint'
+														: 'Canonical JSON preview'
+												}
 												value={source.preview}
 												maxHeight={320}
 											/>

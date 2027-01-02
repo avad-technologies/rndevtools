@@ -48,7 +48,6 @@
 		"@heroui/react": "catalog:",
 		"@heroui/styles": "catalog:",
 		"@playwright/test": "catalog:",
-		"@react-aria/ssr": "catalog:",
 		"@react-aria/utils": "catalog:",
 		"lucide-react": "catalog:",
 		"motion": "catalog:",

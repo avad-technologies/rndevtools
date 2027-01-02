@@ -12,11 +12,17 @@ blockExoticSubdeps: true
 overrides:
   # Keep build tooling on patched versions. Older glob clients use the callback API.
   'cross-spawn@7.0.6': 7.1.1
-  'tar@7': 8.1.2
+  'tar@>=7 <8.2.1': 8.2.1
   'glob@>=9 <14.0.6': 14.0.7
-  'minimatch@>=7 <11.0.8': 11.0.10
+  'minimatch@>=7 <11.0.26': 11.0.26
+  'semver@>=7 <7.8.6': 7.8.6
+  'js-yaml@>=4 <4.3.3': 4.3.3
   'css-what@6': 8.1.0
-  '@types/react': 19.3.3
+  # Share one copy with Pro until HeroUI's exact pins catch up to the catalog.
+  '@heroui/react>tailwind-variants@4.1.0': 'catalog:'
+  '@heroui/styles>tailwind-variants@4.1.0': 'catalog:'
+  '@heroui/styles>tw-animate-css@1.4.0': 'catalog:'
+  '@types/react': 19.3.4
   'react-dom': 19.3.0
   '@react-native/jest-preset': 0.88.1
   '@react-native/metro-config': 0.88.1
@@ -33,27 +39,26 @@ catalog:
   "@electron/fuses": 2.1.3
   "@expo/material-symbols": 0.1.1
   "@expo/ui": 58.1.0
-  "@fontsource-variable/geist": 5.3.0
-  "@fontsource-variable/geist-mono": 5.3.0
-  "@heroui-pro/react": 1.0.1
-  "@heroui/react": 3.2.8
-  "@heroui/styles": 3.2.8
+  "@fontsource-variable/geist": 6.0.0
+  "@fontsource-variable/geist-mono": 6.0.0
+  "@heroui-pro/react": 1.1.1
+  "@heroui/react": 3.2.9
+  "@heroui/styles": 3.2.9
   "@hugeicons/core-free-icons": 4.5.1
   "@hugeicons/react-native": 1.0.18
-  "@playwright/test": 1.65.2
-  "@react-aria/ssr": 3.10.1
+  "@playwright/test": 1.66.1
   "@react-aria/utils": 3.34.1
   "@tailwindcss/vite": 4.3.5
   "@tanstack/react-query": 5.108.4
   "@testing-library/react-native": 14.1.1
   "@types/jest": 30.0.0
-  "@types/react": 19.3.3
+  "@types/react": 19.3.4
   "@types/react-dom": 19.3.0
   "@types/ws": 8.18.2
-  "@vitejs/plugin-react": 6.3.1
+  "@vitejs/plugin-react": 6.4.0
   electron-builder: 26.18.0
   electron-vite: 6.0.0
-  electron: 45.6.1
+  electron: 45.8.2
   expo-constants: 58.0.16
   expo-dev-client: 58.0.22
   expo-device: 58.0.5
@@ -61,9 +66,9 @@ catalog:
   expo: 58.1.1
   jest-expo: 58.0.16
   jest: 30.5.2
-  knip: 6.51.1
-  lucide-react: 1.87.0
-  motion: 15.0.1
+  knip: 6.58.0
+  lucide-react: 1.96.0
+  motion: 15.0.3
   react-aria-components: 1.23.0
   react-aria: 3.54.0
   react-dom: 19.3.0
@@ -76,20 +81,20 @@ catalog:
   # Match the exact React version used by Expo SDK 58 and its native renderer.
   react: 19.3.0
   supabase: 3.6.0
-  tailwind-variants: 4.1.0
+  tailwind-variants: 4.2.1
   tailwindcss: 4.3.5
   test-renderer: 1.3.2
   turbo: 2.11.13
-  tw-animate-css: 1.4.0
-  typescript: 7.0.2
-  vite: 8.4.1
+  tw-animate-css: 1.5.0
+  typescript: 7.1.2
+  vite: 8.4.6
   vitest: 5.1.2
-  ws: 8.23.1
+  ws: 8.23.4
   zod: 4.6.7
 catalogs:
   # Electron 45 embeds Node 24, so its main-process types stay on 24.x.
   node24:
-    "@types/node": 24.19.4
+    "@types/node": 24.19.5
 # Exact release verified by RN Devtools' native Supabase integration suites.
 minimumReleaseAgeExclude:
   - '@supabase/cli-darwin-arm64@3.6.0'

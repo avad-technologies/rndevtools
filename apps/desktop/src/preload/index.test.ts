@@ -141,17 +141,21 @@ describe('preload bridge', () => {
 
 		electron.invoke.mockResolvedValueOnce({ ok: true });
 		await expect(
-			bridge.runAction?.({
-				actionId: 'action-1',
-				deviceId: 'device-1',
-				tool: 'console',
-				command: 'clear',
-				payload: {},
-			})
+			bridge.runAction?.(
+				{
+					actionId: 'action-1',
+					deviceId: 'device-1',
+					tool: 'console',
+					command: 'clear',
+					payload: {},
+				},
+				123
+			)
 		).rejects.toThrow();
 		expect(electron.invoke).toHaveBeenLastCalledWith(
 			IPC_CHANNELS.runAction,
-			expect.objectContaining({ tool: 'console', command: 'clear' })
+			expect.objectContaining({ tool: 'console', command: 'clear' }),
+			123
 		);
 	});
 

@@ -728,7 +728,7 @@ export class DesktopBroker {
 		const device: DeviceSession = {
 			info,
 			status: 'online',
-			connectedAt: now,
+			connectedAt: Math.max(now, (existing?.device.connectedAt ?? -1) + 1),
 			lastSeenAt: now,
 			sequence: 0,
 			latencyMs: 0,

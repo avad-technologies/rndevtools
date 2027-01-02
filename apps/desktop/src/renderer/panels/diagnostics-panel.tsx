@@ -63,6 +63,7 @@ export function trafficHealthTone(
 }
 
 export function DiagnosticsPanel() {
+	const { timing } = useDesktopRuntime();
 	const { bootstrap, selectedDevice, state } = useDesktopRuntime();
 	const [query, setQuery] = useState('');
 	const entries = useMemo(
@@ -138,6 +139,16 @@ export function DiagnosticsPanel() {
 				</PanelNotice>
 			) : null}
 			<div className="panel-scroll p-5">
+				{state?.stream && (
+					<div className="mb-3 text-xs text-muted tabular-nums">
+						Stream #{state.stream.revision} ·{' '}
+						{Math.round((state.stream.bytes ?? 0) / 1024)} KiB sampled · last
+						IPC send {state.stream.sendMs?.toFixed(1) ?? '—'} ms · validation{' '}
+						{state.stream.parseMs?.toFixed(1)} ms · previous React commit{' '}
+						{timing.commitMs.toFixed(1)} ms · {timing.pending} in flight ·{' '}
+						{timing.gaps} missed revisions
+					</div>
+				)}
 				<div
 					className={`mb-4 grid gap-3 ${traffic.enabled ? 'grid-cols-5 max-[1180px]:grid-cols-3' : 'grid-cols-4 max-[1180px]:grid-cols-2'}`}
 				>

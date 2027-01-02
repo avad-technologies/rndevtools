@@ -29,8 +29,10 @@ import {
 import { PanelErrorBoundary } from '@/components/error-boundary';
 import { GetStartedCard, useGetStarted } from '@/components/get-started';
 import { IdleShutdownNotice } from '@/components/idle-shutdown-notice';
+import { SessionMenu } from '@/components/session-menu';
 import { SetupFlow } from '@/components/setup-flow';
 import { ActionNotice, StatusPill } from '@/components/status-ui';
+import { ConfirmationTarget } from '@/components/ui';
 import { UpdateButton } from '@/components/update-button';
 import {
 	type ActionNoticeRuntime,
@@ -51,7 +53,7 @@ import {
 	simulatorToolSections,
 	simulatorTools,
 } from '@/simulator/simulator-config';
-import { useDesktopRuntime } from '@/state/desktop-runtime';
+import { sessionKey, useDesktopRuntime } from '@/state/desktop-runtime';
 import { useLaneRuntime } from '@/state/lane-runtime';
 import { useRecipeRuntime } from '@/state/recipe-runtime';
 import { useSimulatorRuntime } from '@/state/simulator-runtime';
@@ -62,8 +64,12 @@ import {
 	useSupabaseNavigation,
 	useSupabaseSidebarBadge,
 } from '@/state/supabase-runtime';
-import { isToolId, toolGroups } from '@/tool-config';
-import type { DeviceSession, ToolId } from '../shared/protocol';
+import {
+	isToolId,
+	type ConnectedToolId as ToolId,
+	toolGroups,
+} from '@/tool-config';
+import type { DeviceSession } from '../shared/protocol';
 import type { SupabaseSidebarBadge } from '../shared/supabase-protocol';
 
 type WorkspaceId = 'simulator' | 'connected';
@@ -222,6 +228,7 @@ const SimulatorSettingsPanel = lazy(() =>
 
 const TOOL_PANELS: Record<ToolId, LazyExoticComponent<ComponentType>> = {
 	network: NetworkPanel,
+	trace: lazy(() => import('@/panels/trace-panel')),
 	console: ConsolePanel,
 	storage: StoragePanel,
 	query: QueryPanel,
@@ -321,6 +328,10 @@ export function App() {
 	const lanes = useLaneRuntime();
 	const supabase = useSupabaseActions();
 	const [route, setRoute] = useState<WorkspaceRoute>(routeFromHash);
+	const needsTraffic =
+		route.workspace === 'simulator' && route.simulatorTool === 'supabase';
+	const { includeTraffic } = desktop;
+	useEffect(() => includeTraffic(needsTraffic), [includeTraffic, needsTraffic]);
 	const [sidebarOpen, setSidebarOpen] = useState(true);
 	const [statusOrder] = useState(createActionStatusOrder);
 	const [successTimers] = useState(createSuccessNoticeTimers);
@@ -361,6 +372,7 @@ export function App() {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (
 				event.defaultPrevented ||
+				document.querySelector('dialog[open]') ||
 				event.repeat ||
 				event.altKey ||
 				isEditableTarget(event.target)
@@ -585,6 +597,7 @@ function Titlebar({
 					/>
 				</div>
 				<div className="titlebar-trail">
+					<SessionMenu workspace={workspace} />
 					{android ? (
 						<span className="titlebar-readout">
 							{androidConnections ? (
@@ -721,8 +734,8 @@ function Titlebar({
 											key={device.info.id}
 											value={device.info.id}
 										>
-											{device.info.name} ·{' '}
-											{device.info.simulatorUdid?.slice(0, 8) ?? device.status}
+											{device.info.name} · {device.info.id.slice(-8)} ·{' '}
+											{device.status}
 										</NativeSelect.Option>
 									))}
 									<NativeSelect.Indicator>
@@ -1168,7 +1181,9 @@ const ConnectedContent = memo(function ConnectedContent({
 	return (
 		<>
 			{runtimeError ? <RuntimeBanner message={runtimeError} /> : null}
-			{!state ? (
+			{!state ||
+			(state.stream &&
+				(selectedDevice?.info.id ?? null) !== state.stream.deviceId) ? (
 				<DesktopLoading />
 			) : selectedDevice ? (
 				<>
@@ -1180,7 +1195,16 @@ const ConnectedContent = memo(function ConnectedContent({
 					) : null}
 					<AppTrafficBanner />
 					<div className="min-h-0 flex-1">
-						<ConnectedToolPanel tool={activeTool} />
+						<ConfirmationTarget.Provider
+							key={sessionKey(selectedDevice)}
+							value={
+								selectedDevice.info.name +
+								' · ' +
+								selectedDevice.info.id.slice(-8)
+							}
+						>
+							<ConnectedToolPanel tool={activeTool} />
+						</ConfirmationTarget.Provider>
 					</div>
 				</>
 			) : (

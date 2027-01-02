@@ -26,27 +26,7 @@ function average(values: number[]): number | undefined {
 		: values.reduce((total, value) => total + value, 0) / values.length;
 }
 
-function sparklinePoints(
-	values: number[],
-	width: number,
-	height: number,
-	minValue?: number,
-	maxValue?: number
-): string {
-	if (values.length === 0) return '';
-	const min = minValue ?? Math.min(...values);
-	const max = maxValue ?? Math.max(...values);
-	const range = Math.max(1, max - min);
-	return values
-		.map((value, index) => {
-			const x =
-				values.length === 1 ? width / 2 : (index / (values.length - 1)) * width;
-			const boundedValue = Math.max(min, Math.min(max, value));
-			const y = height - ((boundedValue - min) / range) * height;
-			return `${x.toFixed(1)},${y.toFixed(1)}`;
-		})
-		.join(' ');
-}
+import { fpsCeiling, seriesPath } from '@/lib/performance-series';
 
 // Series palette: JS FPS is the headline metric and uses the brand green; lag,
 // CPU, and memory are distinct secondary series (amber / green / violet) so the
@@ -79,7 +59,8 @@ function MetricCard({
 	value,
 	suffix,
 	icon,
-	values,
+	samples,
+	metric,
 	tone = 'brand',
 	description,
 	maxValue,
@@ -88,7 +69,8 @@ function MetricCard({
 	value: string;
 	suffix?: string | undefined;
 	icon: React.ReactNode;
-	values: number[];
+	samples: PerformanceSample[];
+	metric: Parameters<typeof seriesPath>[1];
 	tone?: keyof typeof SERIES;
 	description: string;
 	maxValue?: number;
@@ -124,9 +106,9 @@ function MetricCard({
 				preserveAspectRatio="none"
 			>
 				<line x1="0" x2="180" y1="39.5" y2="39.5" stroke="var(--separator)" />
-				<polyline
+				<path
 					fill="none"
-					points={sparklinePoints(values, 180, 36, 0, maxValue)}
+					d={seriesPath(samples, metric, 180, 36, maxValue)}
 					stroke={color.line}
 					strokeLinecap="round"
 					strokeLinejoin="round"
@@ -152,6 +134,9 @@ export function PerformancePanel() {
 	const review = selectedDevice?.tools.performance;
 	const samples = review?.samples ?? [];
 	const latest = samples.at(-1);
+	const ceiling = fpsCeiling(samples);
+	const tail = samples.slice(-60);
+	const hasUI = samples.some((s) => s.uiFps !== undefined);
 	const summary = review?.summary;
 	const routeStats = useMemo(() => {
 		const byRoute = new Map<string, PerformanceSample[]>();
@@ -238,14 +223,15 @@ export function PerformancePanel() {
 				</PanelNotice>
 			) : null}
 			<div className="panel-scroll p-5">
-				<div className="mb-4 grid grid-cols-4 gap-3">
+				<div className="mb-4 grid grid-cols-[repeat(auto-fit,minmax(143px,1fr))] gap-3">
 					<MetricCard
 						label="JS FPS"
 						value={latest ? Math.round(latest.jsFps).toString() : '—'}
 						suffix="fps"
 						icon={<Gauge className="h-4 w-4" />}
-						values={samples.slice(-60).map((sample) => sample.jsFps)}
-						maxValue={60}
+						samples={tail}
+						metric="jsFps"
+						maxValue={ceiling}
 						tone="brand"
 						description="Animation-frame cadence on the JavaScript runtime."
 					/>
@@ -254,20 +240,31 @@ export function PerformancePanel() {
 						value={latest ? latest.eventLoopLagMs.toFixed(1) : '—'}
 						suffix="ms"
 						icon={<TimerReset className="h-4 w-4" />}
-						values={samples.slice(-60).map((sample) => sample.eventLoopLagMs)}
+						samples={tail}
+						metric="eventLoopLagMs"
 						tone="amber"
 						description="Scheduler drift that reveals blocked JS interactions."
 					/>
+					{hasUI ? (
+						<MetricCard
+							label="UI FPS"
+							value={latest?.uiFps?.toFixed(0) ?? '—'}
+							suffix="fps"
+							icon={<Activity className="h-4 w-4" />}
+							samples={tail}
+							metric="uiFps"
+							maxValue={ceiling}
+							tone="green"
+							description="Native UI frame rate. Gaps indicate missing readings."
+						/>
+					) : null}
 					{samples.some((sample) => sample.cpuPercent !== undefined) ? (
 						<MetricCard
 							label="CPU"
 							value={formatPercent(latest?.cpuPercent)}
 							icon={<Cpu className="h-4 w-4" />}
-							values={samples
-								.slice(-60)
-								.flatMap((sample) =>
-									sample.cpuPercent === undefined ? [] : [sample.cpuPercent]
-								)}
+							samples={tail}
+							metric="cpuPercent"
 							maxValue={100}
 							tone="green"
 							description="Native process CPU when the host exposes it."
@@ -283,18 +280,15 @@ export function PerformancePanel() {
 							}
 							suffix={latest?.memoryMb === undefined ? undefined : 'MB'}
 							icon={<MemoryStick className="h-4 w-4" />}
-							values={samples
-								.slice(-60)
-								.flatMap((sample) =>
-									sample.memoryMb === undefined ? [] : [sample.memoryMb]
-								)}
+							samples={tail}
+							metric="memoryMb"
 							tone="violet"
 							description="Resident memory when native instrumentation is installed."
 						/>
 					) : null}
 				</div>
 
-				<div className="mb-4 grid grid-cols-[minmax(0,1.6fr)_minmax(320px,.8fr)] gap-4 max-[1120px]:grid-cols-1">
+				<div className="mb-4 grid grid-cols-[minmax(0,1.6fr)_minmax(248px,.8fr)] gap-3">
 					<SectionCard
 						title="Interaction trace"
 						actions={
@@ -307,9 +301,13 @@ export function PerformancePanel() {
 						}
 					>
 						<p className="m-0 mb-3 text-xs text-(--text-3)">
-							JS FPS and event-loop lag over the current review
+							{formatDuration(
+								(latest?.at ?? 0) -
+									(samples.at(-120)?.at ?? samples[0]?.at ?? 0)
+							)}{' '}
+							· {hasUI ? 'Native UI included' : 'No UI FPS reported'}
 						</p>
-						<PerformanceTrace samples={samples.slice(-120)} />
+						<PerformanceTrace ceiling={ceiling} samples={samples.slice(-120)} />
 					</SectionCard>
 					<SectionCard icon={<Activity />} title="Review summary">
 						<div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-foreground/8 bg-foreground/8">
@@ -427,32 +425,39 @@ export function PerformancePanel() {
 	);
 }
 
-function PerformanceTrace({ samples }: { samples: PerformanceSample[] }) {
+function PerformanceTrace({
+	samples,
+	ceiling,
+}: {
+	samples: PerformanceSample[];
+	ceiling: number;
+}) {
 	const width = 720;
 	const height = 190;
-	const jsPoints = sparklinePoints(
-		samples.map((sample) => sample.jsFps),
+	const lagMax = Math.max(80, ...samples.map((s) => s.eventLoopLagMs));
+	const lagPoints = seriesPath(
+		samples,
+		'eventLoopLagMs',
 		width,
 		height - 20,
-		0,
-		60
+		lagMax
 	);
-	const lagPoints = sparklinePoints(
-		samples.map((sample) => sample.eventLoopLagMs),
-		width,
-		height - 20,
-		0,
-		Math.max(80, ...samples.map((sample) => sample.eventLoopLagMs))
-	);
+	const jsPoints = seriesPath(samples, 'jsFps', width, height - 20, ceiling);
+	const uiPoints = seriesPath(samples, 'uiFps', width, height - 20, ceiling);
 	return (
 		<div>
-			<div className="mb-3 flex items-center gap-4 text-xs uppercase tracking-[0.06em] text-(--text-3)">
+			<div className="mb-3 flex items-center flex-wrap gap-2 text-xs text-(--text-3)">
 				<span className="flex items-center gap-1.5">
-					<span className="h-1.5 w-3 rounded-full bg-(--brand)" /> JS FPS
+					<span className="h-1.5 w-3 rounded-full bg-(--brand)" /> JS FPS · 0–
+					{ceiling}
 				</span>
 				<span className="flex items-center gap-1.5">
-					<span className="h-1.5 w-3 rounded-full bg-warning" /> Loop lag
+					<span className="h-1.5 w-3 rounded-full bg-warning" /> Lag · 0–
+					{Math.ceil(lagMax)} ms
 				</span>
+				{uiPoints ? (
+					<span style={{ color: 'var(--chart-cpu)' }}>– – UI FPS</span>
+				) : null}
 			</div>
 			<svg
 				aria-label="Performance trace"
@@ -461,6 +466,18 @@ function PerformanceTrace({ samples }: { samples: PerformanceSample[] }) {
 				viewBox={`0 0 ${width} ${height}`}
 				preserveAspectRatio="none"
 			>
+				<title>
+					Frame rate 0–{ceiling} fps and loop lag 0–{lagMax} ms
+				</title>
+				{uiPoints ? (
+					<path
+						fill="none"
+						d={uiPoints}
+						stroke="var(--chart-cpu)"
+						strokeWidth="1.8"
+						strokeDasharray="5 3"
+					/>
+				) : null}
 				{[0, 1, 2, 3, 4].map((line) => (
 					<line
 						key={line}
@@ -472,9 +489,9 @@ function PerformanceTrace({ samples }: { samples: PerformanceSample[] }) {
 						strokeDasharray="3 5"
 					/>
 				))}
-				<polyline
+				<path
 					fill="none"
-					points={lagPoints}
+					d={lagPoints}
 					stroke="var(--warning)"
 					strokeLinecap="round"
 					strokeLinejoin="round"
@@ -482,9 +499,9 @@ function PerformanceTrace({ samples }: { samples: PerformanceSample[] }) {
 					strokeWidth="1.25"
 					vectorEffect="non-scaling-stroke"
 				/>
-				<polyline
+				<path
 					fill="none"
-					points={jsPoints}
+					d={jsPoints}
 					stroke="var(--brand)"
 					strokeLinecap="round"
 					strokeLinejoin="round"

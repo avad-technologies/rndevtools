@@ -24,6 +24,7 @@ const LOOPBACK = '127.0.0.1';
  */
 export const connectedToolIds = [
 	'network',
+	'trace',
 	'console',
 	'storage',
 	'query',
@@ -73,6 +74,7 @@ export const allPanelIds: PanelId[] = [
  */
 export const panelHeadings: Record<PanelId, string> = {
 	network: 'Network',
+	trace: 'Session trace',
 	console: 'Console',
 	storage: 'Storage',
 	query: 'React Query',

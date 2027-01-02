@@ -67,7 +67,7 @@ const rawLongTextSchema = z.string().max(LONG_TEXT_MAX_LENGTH);
 const longTextSchema = rawLongTextSchema.transform((value) =>
 	redactWithinLength(value, LONG_TEXT_MAX_LENGTH)
 );
-const timestampSchema = z
+export const timestampSchema = z
 	.number()
 	.finite()
 	.nonnegative()
@@ -103,6 +103,12 @@ const bundleIdentifierSchema = z
 	.min(1)
 	.max(255)
 	.regex(/^[A-Za-z0-9][A-Za-z0-9.-]*$/);
+export const displayDescriptorSchema = z.strictObject({
+	version: z.literal(1),
+	shortName: shortTextSchema.pipe(z.string().max(40)).optional(),
+	environment: shortTextSchema.pipe(z.string().max(32)).optional(),
+	icon: z.enum(['box', 'globe', 'phone', 'layers', 'terminal']).optional(),
+});
 const deviceInfoObjectSchema = z.strictObject({
 	id: identifierSchema,
 	name: shortTextSchema,
@@ -113,6 +119,7 @@ const deviceInfoObjectSchema = z.strictObject({
 	buildVersion: shortTextSchema.optional(),
 	runtimeVersion: shortTextSchema.optional(),
 	variant: shortTextSchema.optional(),
+	display: displayDescriptorSchema.optional(),
 	simulatorUdid: simulatorUdidSchema.optional(),
 	bundleIdentifier: z.string().trim().min(1).max(255).optional(),
 	processId: z.number().int().positive().max(2_147_483_647).optional(),
@@ -1165,7 +1172,36 @@ const brokerInfoSchema = z.strictObject({
 	error: longTextSchema.optional(),
 });
 const MAX_DESKTOP_DEVICES = 50;
+export const sourceSelectionSchema = z.strictObject({
+	deviceId: identifierSchema,
+	connectedAt: timestampSchema,
+	sequence: z.number().int().nonnegative(),
+	componentId: identifierSchema,
+	index: z
+		.number()
+		.int()
+		.nonnegative()
+		.max(RNDEVTOOLS_SNAPSHOT_LIMITS.componentSourceFiles - 1),
+});
+export type SourceSelection = z.infer<typeof sourceSelectionSchema>;
+export const sourceResultSchema = z.enum([
+	'opened',
+	'cancelled',
+	'unavailable',
+]);
+export const desktopInterestSchema = z.strictObject({
+	deviceId: identifierSchema.nullable(),
+	includeTraffic: z.boolean(),
+});
+export type DesktopInterest = z.infer<typeof desktopInterestSchema>;
+const streamSchema = desktopInterestSchema.extend({
+	revision: z.number().int().positive(),
+	bytes: z.number().int().nonnegative().optional(),
+	sendMs: z.number().nonnegative().optional(),
+	parseMs: z.number().nonnegative().optional(),
+});
 export const desktopStateSchema = z.strictObject({
+	stream: streamSchema.optional(),
 	protocolVersion: z.literal(DESKTOP_PROTOCOL_VERSION),
 	broker: brokerInfoSchema,
 	devices: z.array(deviceSessionSchema).max(MAX_DESKTOP_DEVICES),
@@ -1181,6 +1217,7 @@ const desktopStateEnvelopeSchema = desktopStateSchema.extend({
 });
 
 type AcceptedDeviceTools = {
+	scope: 'detail' | 'traffic' | 'summary';
 	connectedAt: number;
 	sequence: number;
 	tools: DeviceTools;
@@ -1191,14 +1228,9 @@ type DesktopStateParseResult =
 	| { success: false; error: z.ZodError };
 
 /**
- * Accepts and returns what `desktopStateSchema` would, but parses a device's
- * tools only when they changed. The broker re-sends every device's tools on
- * each emit, up to several MiB each with every text field redacted again,
- * although main replaces a session's tools only together with a higher
- * sequence and starts a reconnected session with a new `connectedAt`. A device
- * whose id, `connectedAt` and `sequence` match the last accepted state reuses
- * the tools parsed then; the incoming copy is discarded, so nothing reaches the
- * listener unvalidated.
+ * Reject invalid frames as a whole. Only reuse previously validated tools
+ * while the session, sequence AND projection match. This prevents a device's
+ * summary from replacing its detail when an operator changes selection.
  */
 export function createDesktopStateParser(): (
 	value: unknown
@@ -1210,10 +1242,18 @@ export function createDesktopStateParser(): (
 		const next = new Map<string, AcceptedDeviceTools>();
 		const devices: DeviceSession[] = [];
 		for (const [index, device] of envelope.data.devices.entries()) {
+			const { stream } = envelope.data;
+			const scope =
+				!stream || stream.deviceId === device.info.id
+					? 'detail'
+					: stream.includeTraffic
+						? 'traffic'
+						: 'summary';
 			const previous = accepted.get(device.info.id);
 			let tools: DeviceTools;
 			if (
 				previous?.connectedAt === device.connectedAt &&
+				previous.scope === scope &&
 				previous.sequence === device.sequence
 			) {
 				tools = previous.tools;
@@ -1233,6 +1273,7 @@ export function createDesktopStateParser(): (
 				tools = parsed.data;
 			}
 			next.set(device.info.id, {
+				scope,
 				connectedAt: device.connectedAt,
 				sequence: device.sequence,
 				tools,
@@ -1327,6 +1368,14 @@ export type DesktopBootstrap = z.infer<typeof desktopBootstrapSchema>;
 
 export type DesktopBridge = {
 	getBootstrap: () => Promise<DesktopBootstrap>;
+	openComponentSource?: (
+		request: SourceSelection
+	) => Promise<z.infer<typeof sourceResultSchema>>;
+	setRecipeDirty?: (dirty: boolean) => Promise<void>;
+	setDesktopInterest?: (interest: DesktopInterest) => Promise<void>;
 	subscribe: (listener: (state: DesktopState) => void) => () => void;
-	runAction: (action: DesktopAction) => Promise<DesktopActionResult>;
+	runAction: (
+		action: DesktopAction,
+		connectedAt: number
+	) => Promise<DesktopActionResult>;
 };

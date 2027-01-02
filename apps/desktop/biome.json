@@ -10,7 +10,8 @@
 			"scripts/**/*.{cjs,mjs}",
 			"e2e/**/*.ts",
 			"*.json",
-			"*.ts"
+			"*.ts",
+			"*.mts"
 		]
 	},
 	"css": {

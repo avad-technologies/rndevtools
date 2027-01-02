@@ -22,7 +22,8 @@ to start, the installer attempts to reopen the previous version.
 
 Connected app diagnostics:
 
-- Network request history and request/response details
+- Network request history, saved filters and request comparisons
+- Session trace with device-relative timing and a reviewable handoff
 - Logger-backed, redacted console events
 - Explicit storage adapters with protected values hidden
 - TanStack Query queries, bounded sanitized payload previews, mutations, invalidate, and refetch actions
@@ -129,6 +130,79 @@ app-scoped network conditions, request/recipe correlation, and development camer
 fixtures. Protocol v1 diagnostics remain accepted.
 
 The app starts in a connection-ready state and shows real development devices as they connect. Set `RNDEVTOOLS_DEMO=true` when you deliberately want a simulated device for UI exploration. Multiple connected and recently disconnected devices are retained in the device picker.
+
+### Inspect a session
+
+Press **⌘K** or **Ctrl K** in either workspace to pin an app, open a tool or
+find an action advertised by the connected client. Picking an action takes you
+to its panel for review. Pinning the app leaves the Simulator control target
+alone. In **Lanes**, a client must report both the matching Simulator UDID
+and bundle identifier before it can be pinned from its checkout. The picker
+still works for Android, physical devices and apps without a backend.
+
+Use **Customize selected app label** to choose a name, icon and environment
+label locally. A client speaking directly to this desktop can optionally
+include a display hint in the hello message's `device` object.
+
+```json
+{
+  "display": {
+    "version": 1,
+    "shortName": "Example",
+    "environment": "Development",
+    "icon": "layers"
+  }
+}
+```
+
+Only the version is required within `display`. The limits are 40 characters
+for the short name and 32 for the environment. The icon can be `box`, `globe`,
+`phone`, `layers` or `terminal`. Omit the descriptor for older desktop builds.
+Labels affect presentation only. Desktop local settings take precedence.
+
+- **Network → Open trace** freezes the selected request alongside route events,
+  logs, the most recent query updates and frame samples. Select a mark or row
+  to inspect it. An exact match requires a shared correlation ID. The next
+  request to the same method, host and path within a minute is a possible
+  retry. Nearby events use a two-second window on the device clock.
+- **Handoff** previews up to 24 events before copying. Choose whether to include
+  log levels and frame metrics. Paths, identifiers, bodies, headers and log
+  messages stay out of the preview. Inspect the original details locally.
+- **Network → Compare** pins a request. Choose another row to compare status,
+  timing, byte counts and header counts. Drag the divider or focus it and
+  use the arrow keys. **Saved filters** keeps up to eight text searches in
+  memory for this connection. Segment presets can persist without search text.
+- **Restore points** compares saved source previews and sizes. A matching
+  preview cannot establish equality of the underlying values. **Remember
+  exclusions** saves eligible source IDs only. The app controls dependencies,
+  preflight and rollback. Protected storage and live data are unavailable here.
+- Labels, saved segments and source exclusions use a local scope derived from
+  the repository, bundle identifier, lane environment and app variant. Without
+  a verified scope they last only for the session. Reconnecting resets live
+  selections, pending confirmations and fetch profile drafts.
+- **Diagnostics** reports the stream revision, sampled JSON size, IPC send,
+  validation and renderer commit times. The initial snapshot is complete.
+  Subsequent frames include the selected session and summaries for others.
+  The Supabase view can request additional traffic metadata. Each revision is
+  self-contained. A gap requests a new projection.
+
+### Build a check from the app
+
+1. In **Components**, inspect a registered target and create an assertion
+   recipe or add the assertion to the open recipe. **Open in VS Code** needs
+   a matching registered lane and confirmation. Only existing repository-relative
+   JavaScript or TypeScript files inside the checkout are eligible.
+2. Switch between tools while editing. Up to twelve dirty recipes stay in
+   memory. Review changes to run and cleanup steps before saving. If another
+   editor saves a new revision, duplicate your draft or discard edits and
+   reload. Save before exporting or running.
+3. For a visual check, use **Automation → Visual check** on a disposable
+   Simulator. Review the exact targets and steps. The template captures a
+   light baseline and a dark, larger-text variant. With a selected iOS app
+   identifier it also relaunches in French. Cleanup sets Light and Large
+   and relaunches without locale overrides when needed. It does not restore
+   arbitrary previous settings. Select the first and last captures from one
+   evidence target to compare them in the local gallery.
 
 ### Managing your Simulator pool
 
@@ -402,7 +476,7 @@ into `node_modules/electron/dist`; every later run reuses it. `package` and
 `make` never use that copy: electron-builder downloads the same zip through its
 own `@electron/get`, reuses one already in Electron's cache
 (`~/Library/Caches/electron` on macOS), and still fetches `SHASUMS256.txt` on
-every run. Packaging offline therefore needs a seeded `SHASUMS256.txt-45.6.1`
+every run. Packaging offline therefore needs a seeded `SHASUMS256.txt-45.8.2`
 (named for the pinned version) in that cache root, or electron-builder's
 `electronDist` option. On an offline machine or behind a proxy, set
 `ELECTRON_MIRROR` before the first run; it applies to both downloads.
